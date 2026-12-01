@@ -51,11 +51,11 @@ python check_model.py --dataset cirr --data-root ../CIR_data/datasets --model-pa
 ### 1. 评测原始 2B 模型
 
 ```bash
-python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --dataset fashioniq --split val --mode base --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
-python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --dataset cirr --split val --mode base --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
@@ -65,33 +65,33 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
 ### 2. 训练 LoRA 和三个模块
 
 ```bash
-python -m torch.distributed.run --standalone --nproc_per_node=8 train.py \
-  --dataset fashioniq --mode full --run main --limit 0 --epochs 3 --global-batch 32 \
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
+  --dataset fashioniq --mode full --run main --limit 0 --epochs 3 --global-batch 32 --encoder-microbatch 0 \
   --layer 14 --visual-dim 256 --rank 16 --lora-rank 8 --lora-alpha 16 \
   --lora-lr 2e-5 --editor-lr 1e-4 --warmup-ratio 0.05 --temperature 0.05 --align-weight 0.1 \
   --save-every 50 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
-python -m torch.distributed.run --standalone --nproc_per_node=8 train.py \
-  --dataset cirr --mode full --run main --limit 0 --epochs 3 --global-batch 32 \
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
+  --dataset cirr --mode full --run main --limit 0 --epochs 3 --global-batch 32 --encoder-microbatch 0 \
   --layer 14 --visual-dim 256 --rank 16 --lora-rank 8 --lora-alpha 16 \
   --lora-lr 2e-5 --editor-lr 1e-4 --warmup-ratio 0.05 --temperature 0.05 --align-weight 0.1 \
   --save-every 50 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-全局 batch 为 32，跨卡共享候选，重复目标共享概率质量。24 GB 单卡训练 FashionIQ 时加 `--checkpoint-decoder`；CIRR 图片较大，再加 `--encoder-microbatch 4`。后者每次编码 4 对，使用全部 32 个候选计算一次 InfoNCE，随后分块回传梯度。启动日志列出重算层、干预层和每卡编码对数。[GradCache 实现](https://github.com/luyug/GradCache)
+全局 batch 为 32，跨卡共享候选，重复目标共享概率质量。24 GB 单卡训练时加 `--checkpoint-decoder`。FashionIQ 使用 `--encoder-microbatch 0`，CIRR 改为 `--encoder-microbatch 4`。后者每次编码 4 对，使用全部 32 个候选计算一次 InfoNCE，随后分块回传梯度。启动日志列出重算层、干预层和每卡编码对数。[GradCache 实现](https://github.com/luyug/GradCache)
 
 `train/full/` 保存权重、断点、`history.json` 和损失曲线 `loss.png`。`mechanism.png` 在同一批样本上比较原始视觉特征与变换后特征到目标的匹配损失，并显示相对改变量。正的匹配增益表示这一批预测特征更接近目标。
 
 ### 3. 评测微调后的模型
 
 ```bash
-python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --dataset fashioniq --split val --mode full --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
-python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --dataset cirr --split val --mode full --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
@@ -108,7 +108,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
 - **CIRR · 表 2**。排除参考图，打印全库 R@1/5/10/50、组内 R@1/2/3 和 Avg. = (R@5 + Rs@1) / 2。论文行来自 test1，val 实测值单独标明。
 
 ```bash
-python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --dataset cirr --split test1 --mode full --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
