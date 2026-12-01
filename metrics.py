@@ -29,7 +29,9 @@ def normalized_features(features) -> np.ndarray:
     array = np.asarray(features, dtype=np.float32, order="C")
     if array.ndim != 2:
         raise ValueError("Expected an embedding matrix of shape [images or queries, features].")
-    norms = np.linalg.norm(array, axis=1, keepdims=True)
+    # Upstream calls 1-D linalg.norm on each row (a BLAS dot). The vectorized
+    # axis reduction may differ by a float32 ulp near a tied recall cutoff.
+    norms = np.asarray([np.linalg.norm(row) for row in array], dtype=np.float32)[:, None]
     if not (np.isfinite(norms) & (norms > 0)).all():
         raise ValueError("Retrieval embeddings must be finite and have nonzero norms.")
     return array / norms
