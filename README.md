@@ -80,7 +80,9 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 train.py \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-全局 batch 为 32，跨卡共享候选，重复目标共享概率质量。`train/full/` 保存权重、断点、`history.json` 和损失曲线 `loss.png`。`mechanism.png` 在同一批样本上比较原始视觉特征与变换后特征到目标的匹配损失，并显示相对改变量。正的匹配增益表示这一批预测特征更接近目标。
+全局 batch 为 32，跨卡共享候选，重复目标共享概率质量。单卡显存紧张时可在训练命令加 `--checkpoint-decoder`，反向传播时重新计算解码层，保留同一批负样本。启动日志列出参与重算的层和保留原始计算图的干预层。
+
+`train/full/` 保存权重、断点、`history.json` 和损失曲线 `loss.png`。`mechanism.png` 在同一批样本上比较原始视觉特征与变换后特征到目标的匹配损失，并显示相对改变量。正的匹配增益表示这一批预测特征更接近目标。
 
 ### 3. 评测微调后的模型
 

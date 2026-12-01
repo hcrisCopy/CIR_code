@@ -96,6 +96,12 @@ def train(args, rank, world, device):
     with stage_directory(path, config, args.clean, rank):
         model = CIRModel(args.model_path, **model_args).to(device)
         model.train()
+        if args.checkpoint_decoder:
+            blocks = model.enable_decoder_checkpointing()
+            if rank == 0:
+                hook_block = str(model.layer + 1) if model.editor is not None else "none"
+                print(f"Non-reentrant decoder activation checkpointing | blocks={blocks} | "
+                      f"excluded intervention block={hook_block}", flush=True)
         network = (DistributedDataParallel(model, device_ids=[device.index], broadcast_buffers=False)
                    if world > 1 else model)
         group_lr = [(model.backbone, args.lora_lr)]
@@ -224,6 +230,8 @@ def main():
     parser.add_argument("--lora-rank", type=int, default=8)
     parser.add_argument("--lora-alpha", type=int, default=16)
     parser.add_argument("--global-batch", type=int, default=32)
+    parser.add_argument("--checkpoint-decoder", action="store_true",
+                        help="Recompute language decoder activations during backward to reduce training memory.")
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--lora-lr", type=float, default=2e-5)
     parser.add_argument("--editor-lr", type=float, default=1e-4)

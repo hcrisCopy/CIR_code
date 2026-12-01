@@ -7,6 +7,7 @@ The intervention uses the native Qwen3-VL decoder from Transformers 4.57.1.
 
 import os
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -14,7 +15,9 @@ import torch.nn.functional as F
 from peft import LoraConfig, inject_adapter_in_model
 from qwen_vl_utils import process_vision_info
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+from transformers.modeling_layers import GradientCheckpointingLayer
 
 from method import VisualEdit
 
@@ -95,6 +98,21 @@ class CIRModel(nn.Module):
                     parameter.data = parameter.data.float()
         self.editor = VisualEdit(self.hidden_size, visual_dim, rank) if mode == "full" else None
         self._reported = set()
+
+    def enable_decoder_checkpointing(self):
+        """Use the native Transformers 4.57.1 decoder-layer checkpoint mechanism."""
+        recompute = partial(checkpoint, use_reentrant=False)
+        active = []
+        for number, block in enumerate(self.backbone.language_model.layers, start=1):
+            if not isinstance(block, GradientCheckpointingLayer):
+                raise TypeError(f"Decoder block {number} does not support native activation checkpointing")
+            # The intervention pre-hook is removed before backward. Keep its original
+            # autograd graph so replay never sees a different query or target forward.
+            block.gradient_checkpointing = self.editor is None or number != self.layer + 1
+            if block.gradient_checkpointing:
+                block._gradient_checkpointing_func = recompute
+                active.append(number)
+        return active
 
     def describe(self):
         trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
