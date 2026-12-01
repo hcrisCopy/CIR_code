@@ -9,13 +9,14 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
 from data import load_split
 import metrics
-from runtime import (atomic_file, digest_file, distributed, inputs_signature, read_json,
-                     save_tensor, stage_directory, synchronize, write_json)
+from runtime import atomic_file, digest_file, distributed, inputs_signature, stage_directory, synchronize
+from .checkpoints import EpochCheckpoints, state_bytes
 from .engine import create_model, Images, TrainingObjective
 from .evaluate import evaluate
 from .prepare import REVISION
@@ -109,9 +110,24 @@ def fit(args, rank, world, device):
                   val_inputs=inputs_signature(args, val) if rank == 0 else "",
                   clip_sha256=digest_file(args.clip_path) if rank == 0 else "", seed=42)
     with stage_directory(args.output_dir, config, args.clean, rank):
+        checkpoints = EpochCheckpoints(args.output_dir)
+        if rank == 0:
+            checkpoints.recover()
+        synchronize()
+        if checkpoints.complete.is_file():
+            return
+        if not args.save_restart and (args.output_dir / "history.json").exists():
+            raise RuntimeError("This interrupted run saved best weights only. Use --clean to restart.")
         model, train_transform, val_transform = create_model(args.clip_path, **architecture)
         model = model.to(device)
-        model.backbone.clip.set_grad_checkpointing(args.checkpoint_encoder)
+        if args.checkpoint_encoder:
+            # OpenCLIP 2.24 uses reentrant checkpointing. The same visual block is
+            # invoked for both images; non-reentrant wrappers also support DDP's
+            # unused-parameter detection and preserve the upstream state-dict keys.
+            clip = model.backbone.clip
+            for tower in (clip.visual.transformer, clip.transformer):
+                for i, block in enumerate(tower.resblocks):
+                    tower.resblocks[i] = checkpoint_wrapper(block)
         dataset = Images(bench, bench.queries, train_transform, "triplet")
         groups = [{"params": [p for n,p in model.named_parameters() if "clip" in n], "lr":args.clip_lr},
                   {"params": [p for n,p in model.named_parameters() if "clip" not in n], "lr":args.lr}]
@@ -121,24 +137,14 @@ def fit(args, rank, world, device):
         if world > 1:
             objective = DistributedDataParallel(objective, device_ids=[device.index], find_unused_parameters=True,
                                                gradient_as_bucket_view=True)
-        start_epoch, history, best = 0, [], float("-inf")
-        resume = args.output_dir / "restart.pt"
-        if resume.exists():
-            state = torch.load(resume, weights_only=True, map_location="cpu", mmap=True)
-            model.load_state_dict(state["model"])
-            optimizer.load_state_dict(state["optimizer"])
-            scaler.load_state_dict(state["scaler"])
-            start_epoch, history, best = state["epoch"], state["history"], state["best"]
-            del state
+        start_epoch, history = checkpoints.restore(model, optimizer, scaler)
         if rank == 0:
+            if history:
+                plot(history, args.output_dir / "loss.png")
             print(f"TIP26 COMBINER | {args.dataset} train={len(dataset)} val={len(val.queries)} | "
                   f"ViT-H-14 | global batch={args.batch_size} | encoder microbatch={args.encoder_microbatch} "
                   f"| block checkpoint={args.checkpoint_encoder} | epoch={start_epoch}/{args.epochs} | "
                   f"k-means={args.clusters} | pairing=release (independent shuffles)", flush=True)
-        if (args.output_dir / "complete.json").is_file():
-            return
-        if not args.save_restart and (args.output_dir / "history.json").exists():
-            raise RuntimeError("This interrupted run saved best weights only. Use --clean to restart.")
         for epoch in range(start_epoch, args.epochs):
             # Epoch-based seeds make restarting independent of prior data-loader workers.
             random.seed(42 + epoch + rank)
@@ -170,6 +176,12 @@ def fit(args, rank, world, device):
                 if rank == 0 and (i == 0 or (i + 1) % 10 == 0):
                     bar.set_postfix(loss=f"{loss.item():.4f}", gpu_GiB=f"{torch.cuda.max_memory_allocated()/2**30:.1f}")
             optimizer.zero_grad(set_to_none=True)
+            if rank == 0 and epoch == start_epoch:
+                weight_bytes = state_bytes(model.state_dict())
+                moment_bytes = state_bytes(optimizer.state_dict()["state"])
+                print(f"Checkpoint size | model={weight_bytes/2**30:.2f} GiB, AdamW={moment_bytes/2**30:.2f} GiB "
+                      f"| two restart epochs + distinct best model up to "
+                      f"{(3*weight_bytes+2*moment_bytes)/2**30:.2f} GiB in this run", flush=True)
             # Recompute a partially written validation if the epoch has to replay.
             eval_dir = args.output_dir / "validation" / f"epoch-{epoch+1}"
             result = evaluate(model, val_transform, val, eval_dir, dict(config, epoch=epoch+1),
@@ -181,17 +193,8 @@ def fit(args, rank, world, device):
                                     **dict(zip(("loss","rank","cls","kl_p","kl_c"), means, strict=True))))
                 weights = dict(source=REVISION, dataset=args.dataset, architecture=architecture,
                                model=model.state_dict(), epoch=epoch+1)
-                if score > best:
-                    best = score
-                    save_tensor(args.output_dir / "best.pt", weights)
-                if args.save_restart and epoch+1 < args.epochs:
-                    save_tensor(resume, dict(weights, optimizer=optimizer.state_dict(), scaler=scaler.state_dict(),
-                                             history=history, best=best))
-                write_json(args.output_dir / "history.json", history)
                 plot(history, args.output_dir / "loss.png")
-                if epoch+1 == args.epochs:
-                    write_json(args.output_dir / "complete.json", dict(epochs=args.epochs, best_score=best))
-                    resume.unlink(missing_ok=True)
+                checkpoints.publish(weights, optimizer, scaler, history, args.save_restart, epoch+1 == args.epochs)
             synchronize()
 
 

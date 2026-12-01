@@ -60,7 +60,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-两个数据集的运行目录分别是 `../CIR_data/runs/fashioniq/main/` 和 `../CIR_data/runs/cirr/main/`。基线指标保存在各自的 `eval/base/val/all/metrics.json`。
+两个数据集的运行目录分别是 `../CIR_data/runs/fashioniq/main/` 和 `../CIR_data/runs/cirr/main/`。基线指标保存在各自的 `eval_combiner/base/val/all/metrics.json`。
 
 ### 2. 训练 LoRA 和三个模块
 
@@ -96,16 +96,28 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-各数据集的 `eval/full/val/all/` 保存 `metrics.json`、`comparison.md` 和 `retrieval_examples.png`。样例图展示固定查询的参考图、修改文本、目标图、检索第一名和目标名次。有同设置基线时，图中并排列出微调前后的第一名。
+各数据集的 `eval_combiner/full/val/all/` 保存 `metrics.json`、`comparison.md` 和 `retrieval_examples.png`。样例图展示固定查询的参考图、修改文本、目标图、检索第一名和目标名次。有同设置基线时，图中并排列出微调前后的第一名。
 
 仅 LoRA 对照将步骤 2、3 的 `--mode full` 改为 `--mode lora`。消融视觉监督时，两步均用 `--run no_alignment`，训练时设 `--align-weight 0`。中断后重跑原命令即可续跑。同一实验仅调整评测 `--limit` 时复用已编码的完整图库。`--clean` 重建当前查询结果，`--clean-gallery` 同时重建对应的图库缓存。
 
-## 对照论文
+## 对照 TIP 2026 COMBINER
 
-终端前两行是本次实测与 **Factorized MLLM (FactEmbed, paper)**。同一设置已有原始 2B 实测值时，第三行列出基线。完整同划分才打印百分点差。[Factorized MLLM 表 2、表 3](https://arxiv.org/html/2611.05193v1)
+作者代码、独立环境、训练和验证命令见 [COMBINER 复现说明](combiner/README.md)。两套模型使用同一批查询、候选图和召回计算。结果写入 `eval_combiner/`。
 
-- **FashionIQ · 表 3**。分别在 Dress、Shirt、Top&Tee 的完整类别图库排序，保留参考图。打印各类的 R@10/50 和三类宏平均。
-- **CIRR · 表 2**。排除参考图，打印全库 R@1/5/10/50、组内 R@1/2/3 和 Avg. = (R@5 + Rs@1) / 2。论文行来自 test1，val 实测值单独标明。
+- **FashionIQ（论文表 II）**。每类候选取验证标注中所有参考图和目标图的并集，Dress、Shirt、Top&Tee 各有 2,628、3,089、2,902 张。查询文本按类别词典纠错。排序排除当前参考图，报告各类 R@10/50 和宏平均。
+- **CIRR（论文表 III）**。rc2 全库和组内均排除参考图，报告 R@1/5/10/50、Rs@1/2/3 及 Avg. = (R@5 + Rs@1) / 2。验证集有 4,181 条标注，论文数值来自隐藏标签的 4,148 条 test1 查询。
+
+COMBINER 复现的验证指标生成后，用下面的命令更新对照表。程序校验查询、划分和图库后，逐行打印 Ours、COMBINER 复现实测、论文参考值和同设置的原始 2B。
+
+```bash
+python report.py --run-dir ../CIR_data/runs/fashioniq/main/eval_combiner/full/val/all \
+  --combiner-metrics ../CIR_data/runs/fashioniq/combiner/eval/val/metrics.json
+
+python report.py --run-dir ../CIR_data/runs/cirr/main/eval_combiner/full/val/all \
+  --combiner-metrics ../CIR_data/runs/cirr/combiner/eval/val/metrics.json
+```
+
+导出 CIRR 测试预测：
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
@@ -113,9 +125,9 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-将 `../CIR_data/runs/cirr/main/eval/full/test1/all/` 下的 `recall.json` 和 `recall_subset.json` 分别提交给官方评测。将下面的 `R1 R5 R10 R50` 和 `RS1 RS2 RS3` 分别替换为官方返回的七个百分数，运行后对照表写入同目录的 `comparison.md`。[CIRR 官方提交流程](https://cirr.zheyuanliu.me/how-to)
+将 `../CIR_data/runs/cirr/main/eval_combiner/full/test1/all/` 下的 `recall.json` 和 `recall_subset.json` 分别提交给官方评测。将下面的 `R1 R5 R10 R50` 和 `RS1 RS2 RS3` 分别替换为官方返回的七个百分数，运行后对照表写入同目录的 `comparison.md`。[CIRR 官方提交流程](https://cirr.zheyuanliu.me/how-to)
 
 ```bash
-python report.py --run-dir ../CIR_data/runs/cirr/main/eval/full/test1/all \
+python report.py --run-dir ../CIR_data/runs/cirr/main/eval_combiner/full/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 ```

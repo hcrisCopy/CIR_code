@@ -13,7 +13,8 @@ from tqdm import tqdm
 
 from data import load_split
 import metrics
-from runtime import (digest_file, distributed, inputs_signature, save_tensor, stage_directory,
+from report import comparison, saved_official
+from runtime import (atomic_file, digest_file, distributed, inputs_signature, save_tensor, stage_directory,
                      synchronize, write_json)
 from .engine import Images, author_module, create_model
 from .prepare import REVISION
@@ -115,11 +116,11 @@ def evaluate(model, transform, bench, dest, config, batch, workers, rank, world,
             for i, row_scores in zip(loc, scores, strict=True):
                 records[i] = metrics.rank_query(bench.queries[i], gallery, row_scores, positions)
         ordered = [records[i] for i in range(len(bench.queries))]
+        sampled = len(ordered) != bench.total_queries
         identity = dict(dataset=bench.dataset, split=bench.split, protocol=metrics.PROTOCOL,
                         scope_sha256=metrics.scope_signature(bench), method="COMBINER")
         if bench.split == "test1":
             general, subset = metrics.cirr_submission(ordered)
-            sampled = len(ordered) != bench.total_queries
             prefix = "sampled_" if sampled else ""
             global_name, subset_name = f"{prefix}recall.json", f"{prefix}recall_subset.json"
             write_json(dest / global_name, general)
@@ -127,13 +128,18 @@ def evaluate(model, transform, bench, dest, config, batch, workers, rank, world,
             write_json(dest / "report_context.json", dict(identity, partial=sampled, queries=len(ordered),
                        global_file=global_name, subset_file=subset_name, method_label="COMBINER"))
             print(f"CIRR test1 | {len(ordered)} ranked pairs | {dest/global_name} | {dest/subset_name}", flush=True)
-            return None
-        result = dict(metrics.summarize(bench.dataset, ordered), **identity)
-        result["upstream_metrics"] = verify_author_metrics(bench, q, g, image_index, result, batch)
-        write_json(dest / "metrics.json", result)
-        write_json(dest / "report_context.json", dict(identity, partial=len(ordered) != bench.total_queries,
-                   queries=len(ordered), method_label="COMBINER"))
-        print(f"COMBINER | scorer=upstream/test.py | {result['metrics']} | {dest/'metrics.json'}", flush=True)
+            result = saved_official(dest)
+        else:
+            result = dict(metrics.summarize(bench.dataset, ordered), **identity)
+            result["upstream_metrics"] = verify_author_metrics(bench, q, g, image_index, result, batch)
+            write_json(dest / "metrics.json", result)
+            write_json(dest / "report_context.json", dict(identity, partial=sampled,
+                       queries=len(ordered), method_label="COMBINER"))
+            print(f"Verified all recalls against upstream/test.py | {dest/'metrics.json'}", flush=True)
+        table = comparison(bench.dataset, bench.split, result, "COMBINER", sampled)
+        with atomic_file(dest / "comparison.md", "w") as handle:
+            handle.write(table)
+        print(table, flush=True)
         return result
 
 
