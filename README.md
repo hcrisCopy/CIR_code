@@ -14,6 +14,17 @@
 
 在服务器的 `CIR_code/` 下执行。模型放到 `../Qwen/`，数据和实验产物放到 `../CIR_data/`。
 
+已部署的 AutoDL 实例可从登录目录直接进入：
+
+```bash
+cd autodl-tmp/CIR_code
+conda activate cir
+source /etc/network_turbo
+git pull --ff-only
+```
+
+首次部署新服务器时安装以下环境并准备数据。
+
 ```bash
 conda create -n cir python=3.12 -y
 conda activate cir
@@ -85,7 +96,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
 
 各数据集的 `eval/full/val/all/` 保存 `metrics.json`、`comparison.md` 和 `retrieval_examples.png`。样例图展示固定查询的参考图、修改文本、目标图、检索第一名和目标名次。有同设置基线时，图中并排列出微调前后的第一名。
 
-仅 LoRA 对照将步骤 2、3 的 `--mode full` 改为 `--mode lora`。消融视觉监督时，两步均用 `--run no_alignment`，训练时设 `--align-weight 0`。中断后重跑原命令即可续跑，传入 `--clean` 可重建当前阶段的产物。
+仅 LoRA 对照将步骤 2、3 的 `--mode full` 改为 `--mode lora`。消融视觉监督时，两步均用 `--run no_alignment`，训练时设 `--align-weight 0`。中断后重跑原命令即可续跑。同一实验仅调整评测 `--limit` 时复用已编码的完整图库。`--clean` 重建当前查询结果，`--clean-gallery` 同时重建对应的图库缓存。
 
 ## 对照论文
 

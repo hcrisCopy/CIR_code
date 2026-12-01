@@ -7,67 +7,17 @@ import torch
 from tqdm import tqdm
 
 from data import load_split
+from gallery_cache import gallery_config, gallery_inputs, shard_file, shards, shared_gallery
 from metrics import cirr_submission, rank_query, summarize
 from model import CIRModel
 from report import CIRR_COUNTS, comparison, matching_native, saved_official
 from runtime import (arguments, atomic_file, distributed, experiment_dir, read_json, run_config,
-                     save_tensor, stage_directory, synchronize, write_json)
+                     stage_directory, synchronize, write_json)
 from visualize_retrieval import write_retrieval_examples
 
 
 LABELS = {"base": "Qwen3-VL-Embedding-2B", "lora": "Qwen3-VL-Embedding-2B + LoRA",
           "full": "Ours (Qwen3-VL-Embedding-2B)"}
-
-
-def shards(count, width, rank=0, world=1):
-    """Stable global boundaries; rank ownership may change between launches."""
-    for start in range(rank * width, count, world * width):
-        yield start, min(start + width, count)
-
-
-def shard_file(directory, start, end, extension):
-    return directory / f"{start:06d}-{end:06d}.{extension}"
-
-
-@torch.inference_mode()
-def gallery_features(bench, model, device, directory, batch, rank, world):
-    ids = list(bench.image_paths)
-    # Keep storage chunks large enough for a shared filesystem while using the requested GPU batch.
-    width = max(32, batch)
-    local = list(shards(len(ids), width, rank, world))
-    with tqdm(total=sum(end - start for start, end in local), desc="Gallery (rank 0 share)",
-              unit="img", disable=rank != 0) as bar:
-        for start, end in local:
-            path = shard_file(directory, start, end, "pt")
-            if not path.exists():
-                parts = []
-                for offset in range(start, end, batch):
-                    names = ids[offset:min(offset + batch, end)]
-                    features = model.encode_gallery([bench.image_paths[name] for name in names])
-                    parts.append(features.float().cpu())
-                save_tensor(path, {"ids": ids[start:end], "features": torch.cat(parts)})
-            bar.update(end - start)
-    synchronize()
-    # Every query rank needs all candidates, including those encoded by other ranks.
-    parts = []
-    for start, end in shards(len(ids), width):
-        path = shard_file(directory, start, end, "pt")
-        item = torch.load(path, weights_only=True, map_location="cpu")
-        features = item["features"]
-        if (item["ids"] != ids[start:end] or features.shape != (end - start, model.hidden_size)
-                or features.dtype != torch.float32 or not torch.isfinite(features).all()):
-            raise ValueError(f"Invalid gallery shard {path}. Rebuild this stage with --clean.")
-        parts.append(features)
-    matrix = torch.cat(parts).to(device)
-    locations = {name: i for i, name in enumerate(ids)}
-    galleries = {}
-    for category, names in bench.galleries.items():
-        if names == ids:
-            galleries[category] = matrix
-        else:
-            indices = torch.tensor([locations[name] for name in names], device=device)
-            galleries[category] = matrix.index_select(0, indices)
-    return galleries
 
 
 @torch.inference_mode()
@@ -146,8 +96,9 @@ def evaluate(args, rank, world, device):
     experiment = experiment_dir(args)
     scope = f"first-{args.limit}" if args.limit else "all"
     path = experiment / "eval" / args.mode / args.split / scope
-    config = run_config(args, bench, rank, ("evaluate.py", "model.py", "method.py", "data.py",
+    config = run_config(args, bench, rank, ("evaluate.py", "model.py", "method.py", "data.py", "gallery_cache.py",
                                             "metrics.py", "report.py", "runtime.py", "visualize_retrieval.py"))
+    clean_gallery = config.pop("clean_gallery", False)
     adapter = None
     model_args = {"mode": args.mode}
     if args.mode != "base":
@@ -162,8 +113,14 @@ def evaluate(args, rank, world, device):
             raise ValueError(f"Adapter dataset/mode differs from the requested run: {checkpoint}")
         if rank == 0 and adapter["base_model"] != config["base_model"]:
             raise ValueError(f"Base model files differ from those used to train {checkpoint}.")
-    with stage_directory(path, config, args.clean, rank):
-        if adapter and read_json(path / "config.json")["adapter_sha256"] != config["adapter_sha256"]:
+    if rank == 0:
+        image_signature = gallery_inputs(bench, args.data_root)
+        # Scope comparisons also include pixel bytes if an image was replaced with identical file metadata.
+        config["inputs"] = hashlib.sha256((config["inputs"] + image_signature).encode()).hexdigest()
+        config["gallery"] = gallery_config(config, image_signature, device)
+    with stage_directory(path, config, args.clean or clean_gallery, rank):
+        settings = read_json(path / "config.json")
+        if adapter and settings["adapter_sha256"] != config["adapter_sha256"]:
             raise ValueError("Workers loaded different adapter revisions. Relaunch with a stable checkpoint.")
         model = CIRModel(args.model_path, **model_args)
         if adapter:
@@ -177,7 +134,8 @@ def evaluate(args, rank, world, device):
             print(model.describe(), flush=True)
             print(f"Evaluation | {bench.dataset}/{bench.split} | {subset}: {query_count}/{bench.total_queries} "
                   f"queries | full galleries: {sizes} | {world} GPU(s) | {path}", flush=True)
-        galleries = gallery_features(bench, model, device, path / "gallery", args.batch_size, rank, world)
+        galleries = shared_gallery(bench, model, device, path.parent / "gallery_cache", settings["gallery"],
+                                   clean_gallery, rank, world)
         records = query_rankings(bench, model, galleries, path / "rankings", args.batch_size, rank, world)
         if rank == 0:
             write_results(bench, args.mode, records, path)
@@ -188,6 +146,8 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=("base", "lora", "full"), default="base")
     parser.add_argument("--split", choices=("val", "test1"), default="val")
     parser.add_argument("--batch-size", type=int, default=8, help="Number of examples per GPU forward.")
+    parser.add_argument("--clean-gallery", action="store_true",
+                        help="Rebuild the matching shared gallery and this query scope.")
     args = parser.parse_args()
     with distributed() as runtime:
         evaluate(args, *runtime)
