@@ -1,6 +1,7 @@
-"""Original CIRR rc2 and FashionIQ layouts used in ABaldrati/CLIP4Cir."""
+"""Read original benchmark files using the TIP 2026 COMBINER query and gallery definitions."""
 
 import json
+import string
 from dataclasses import dataclass
 from itertools import islice, zip_longest
 from pathlib import Path
@@ -9,6 +10,7 @@ from tqdm import tqdm
 
 
 FASHION_CATEGORIES = ("dress", "shirt", "toptee")
+PUNCTUATION_SPACES = str.maketrans(dict.fromkeys(string.punctuation, " "))
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,8 @@ class Benchmark:
     image_paths: dict[str, Path]
     galleries: dict[str, list[str]]
     total_queries: int
+    # The old and new experiments can share image embeddings for the complete split.
+    index_galleries: dict[str, list[str]] | None = None
 
 
 def _json(path: Path):
@@ -36,7 +40,7 @@ def _json(path: Path):
         return json.load(handle)
 
 
-def _cirr(root: Path, split: str, show_progress: bool) -> Benchmark:
+def _cirr(root: Path, split: str, show_progress: bool, combiner_text: bool) -> Benchmark:
     if split not in {"train", "val", "test1"}:
         raise ValueError(f"Unsupported CIRR split {split!r}; use train, val or test1.")
     annotations = root / "cirr"
@@ -54,14 +58,16 @@ def _cirr(root: Path, split: str, show_progress: bool) -> Benchmark:
         if target is not None and (target not in group or target == reference):
             raise ValueError(f"CIRR {split} pair {key} has an invalid target: {target!r}")
         # The published test1 set contains one whitespace-only edit (pair 27098).
-        queries.append(Query(key, reference, target, row["caption"].strip(), "cirr", group))
+        caption = row["caption"] if combiner_text else row["caption"].strip()
+        queries.append(Query(key, reference, target, caption, "cirr", group))
     return Benchmark("cirr", split, queries, image_paths, {"cirr": list(files)}, len(queries))
 
 
-def _fashioniq(root: Path, split: str, show_progress: bool) -> Benchmark:
+def _fashioniq(root: Path, split: str, show_progress: bool, combiner_text: bool) -> Benchmark:
     if split not in {"train", "val"}:
         raise ValueError(f"Use FashionIQ train or val for labeled retrieval, received {split!r}.")
     gallery_by_category = {}
+    index_galleries = {}
     image_ids = {}
     queries = []
     for category in FASHION_CATEGORIES:
@@ -69,9 +75,12 @@ def _fashioniq(root: Path, split: str, show_progress: bool) -> Benchmark:
         category_ids = set(gallery)
         if len(category_ids) != len(gallery):
             raise ValueError(f"Duplicate gallery ID in FashionIQ {category}/{split}.")
-        gallery_by_category[category] = gallery
+        index_galleries[category] = gallery
         image_ids.update(dict.fromkeys(gallery))
         rows = _json(root / "captions" / f"cap.{category}.{split}.json")
+        corrections = _json(root / "captions" / f"correction_dict_{category}.json") if combiner_text else None
+        # datasets_openclip.FashionIQ.get_test_data visits source then target per query.
+        used = {}
         for i, row in enumerate(tqdm(rows, desc=f"{category} {split} annotations", disable=not show_progress)):
             key = f"{category}/{i}"
             reference, target = row["candidate"], row["target"]
@@ -80,12 +89,21 @@ def _fashioniq(root: Path, split: str, show_progress: bool) -> Benchmark:
             parts = row["captions"]
             if not isinstance(parts, list) or len(parts) != 2 or not all(isinstance(p, str) for p in parts):
                 raise ValueError(f"Expected two caption strings in FashionIQ {split} pair {key}.")
-            # A few published pairs have one blank field. Preserve the available instruction.
-            cleaned = [part.strip(" \t\r\n.?,") for part in parts]
-            caption = " and ".join(part for part in cleaned if part)
-            if not caption:
-                raise ValueError(f"Both captions are empty in FashionIQ {split} pair {key}.")
+            if corrections is not None:
+                cleaned = []
+                for part in parts:
+                    words = part.lower().translate(PUNCTUATION_SPACES).split()
+                    cleaned.append(" ".join(corrections.get(word, word) for word in words))
+                caption = " and ".join(cleaned)
+            else:
+                cleaned = [part.strip(" \t\r\n.?,") for part in parts]
+                caption = " and ".join(part for part in cleaned if part)
+                if not caption:
+                    raise ValueError(f"Both captions are empty in FashionIQ {split} pair {key}.")
             queries.append(Query(key, reference, target, caption, category))
+            used[reference] = None
+            used[target] = None
+        gallery_by_category[category] = list(used) if split == "val" else gallery
 
     image_paths = {}
     image_dir = root / "images"
@@ -99,19 +117,21 @@ def _fashioniq(root: Path, split: str, show_progress: bool) -> Benchmark:
         raise FileNotFoundError(f"{len(missing)} FashionIQ {split} images missing in {image_dir}, e.g. {min(missing)}")
     # Some IDs occur in two categories. Keep one path and both gallery memberships.
     ordered_paths = {name: image_paths[name] for name in image_ids}
-    return Benchmark("fashioniq", split, queries, ordered_paths, gallery_by_category, len(queries))
+    return Benchmark("fashioniq", split, queries, ordered_paths, gallery_by_category, len(queries), index_galleries)
 
 
 def load_split(data_root: str | Path, dataset: str, split: str, limit: int = 0,
-               show_progress: bool = False) -> Benchmark:
+               show_progress: bool = False, *, combiner_training: bool = False) -> Benchmark:
     """Limit query count for debugging while preserving every candidate in each gallery."""
     if limit < 0:
         raise ValueError("limit must be non-negative (0 means all queries).")
     root = Path(data_root)
+    # The Qwen training recipe predates TIP26. All evaluation uses the authors' text.
+    combiner_text = split != "train" or combiner_training
     if dataset == "cirr":
-        result = _cirr(root / "cirr_dataset", split, show_progress)
+        result = _cirr(root / "cirr_dataset", split, show_progress, combiner_text)
     elif dataset == "fashioniq":
-        result = _fashioniq(root / "fashionIQ_dataset", split, show_progress)
+        result = _fashioniq(root / "fashionIQ_dataset", split, show_progress, combiner_text)
     else:
         raise ValueError(f"Unknown dataset {dataset!r}; use cirr or fashioniq.")
     if not result.queries or len({q.key for q in result.queries}) != len(result.queries):

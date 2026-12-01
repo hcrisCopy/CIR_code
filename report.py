@@ -1,18 +1,19 @@
-"""Compare a CIR evaluation with FactEmbed Tables 2 and 3 on the original benchmarks."""
+"""Report TIP 2026 COMBINER comparisons on matching FashionIQ or CIRR splits."""
 
 import argparse
 from pathlib import Path
 
+from metrics import PROTOCOL
 from runtime import atomic_file, digest_file, read_json, write_json
 
 
-PAPER = "https://arxiv.org/html/2611.05193v1"
+PAPER = "https://arxiv.org/html/2606.04604v1"
 FASHION_VAL = {"dress": 2017, "shirt": 2038, "toptee": 1961}
 CIRR_COUNTS = {"val": 4181, "test1": 4148}
 CIRR_KEYS = ("R@1", "R@5", "R@10", "R@50", "Rs@1", "Rs@2", "Rs@3")
 # Use the averages as printed, including the paper's rounding.
-FACTEMBED_CIRR = (56.60, 84.87, 91.78, 98.41, 81.86, 93.78, 97.61, 83.37)
-FACTEMBED_FASHION = (53.25, 74.67, 58.34, 76.30, 61.55, 79.65, 57.71, 76.87)
+COMBINER_CIRR = (52.60, 82.51, 90.12, 98.17, 81.33, 93.06, 97.23, 81.92)
+COMBINER_FASHION = (57.96, 79.08, 63.64, 81.84, 68.18, 85.87, 63.26, 82.27)
 
 
 def _metric_values(dataset, split, result):
@@ -22,21 +23,20 @@ def _metric_values(dataset, split, result):
         return [result["metrics"][key] for key in (*CIRR_KEYS, "mean(R@5,Rs@1)")]
     groups = result["categories"]
     values = [groups.get(name, {}).get(key) for name in FASHION_VAL for key in ("R@10", "R@50")]
-    # A macro over fewer than three categories differs from Table 3's Avg.
+    # Table II averages the three clothing categories with equal weights.
     macro = ([result["metrics"]["R@10"], result["metrics"]["R@50"]]
              if set(groups) == set(FASHION_VAL) else [None, None])
     return values + macro
 
 
-def comparison(dataset, split, metrics_or_None, method_label, partial=False, native=None):
-    """Render and label the paper row and the local run in the same metric order."""
-    result = metrics_or_None
+def comparison(dataset, split, result, method_label, partial=False, native=None, reproduced=None):
+    """Only compare numbers in the same split and query scope."""
     if result is None and (dataset, split) != ("cirr", "test1"):
         raise ValueError("A labeled validation split needs measured metrics.")
     notes = []
     if dataset == "fashioniq" and split == "val":
         title = "FashionIQ"
-        table_no = 3
+        table_no = "II"
         paper_split = "val"
         expected_count = sum(FASHION_VAL.values())
         groups = result["categories"]
@@ -44,18 +44,18 @@ def comparison(dataset, split, metrics_or_None, method_label, partial=False, nat
         partial = partial or counts != FASHION_VAL
         headers = [f"{name} {key}" for name in ("Dress", "Shirt", "Top&Tee", "Avg.")
                    for key in ("R@10", "R@50")]
-        paper = FACTEMBED_FASHION
+        paper = COMBINER_FASHION
     elif dataset == "cirr" and split in CIRR_COUNTS:
         title = "CIRR"
-        table_no = 2
+        table_no = "III"
         paper_split = "test1"
         expected_count = CIRR_COUNTS[split]
         headers = [*CIRR_KEYS, "Avg."]
-        paper = FACTEMBED_CIRR
+        paper = COMBINER_CIRR
         if result is not None:
             partial = partial or result["queries"] != expected_count
         if split == "val":
-            notes.append("CIRR val and the paper's test1 use different queries.")
+            notes.append("CIRR Table III reports test1. Its published scores appear in the test1 report.")
         elif result is None:
             if partial:
                 notes.append("Official scoring requires all 4,148 test1 queries.")
@@ -73,17 +73,23 @@ def comparison(dataset, split, metrics_or_None, method_label, partial=False, nat
     observed = _metric_values(dataset, split, result) if result is not None else [None] * len(headers)
     local_split = split + (" (sampled)" if partial else "")
     row(method_label, local_split, observed, ".2f")
-    row("Factorized MLLM (FactEmbed, paper)", paper_split, paper, ".2f")
+    if method_label != "COMBINER":
+        if reproduced is not None:
+            row("COMBINER (reproduced)", local_split, _metric_values(dataset, split, reproduced), ".2f")
+        elif split != paper_split or partial:
+            row("COMBINER (reproduced, pending)", local_split, [None] * len(headers), ".2f")
+    if split == paper_split and not partial:
+        row("COMBINER (TIP 2026, paper)", split, paper, ".2f")
     if native is not None:
         row("Qwen3-VL-Embedding-2B (native)", local_split, _metric_values(dataset, split, native), ".2f")
     if split == paper_split and not partial and result is not None:
         delta = [local - reference for local, reference in zip(observed, paper)]
-        row("Run − FactEmbed (pp)", split, delta, "+.2f")
+        row("Run − paper (pp)", split, delta, "+.2f")
     if result is not None:
         notes.append(f"Scored {result['queries']:,} of {expected_count:,} queries.")
     if partial:
         notes.append("Sampled queries use the full gallery. Compare full splits for a paper-level difference.")
-    notes.append(f"Published results appear in [FactEmbed Table {table_no}]({PAPER}).")
+    notes.append(f"Published results appear in [COMBINER Table {table_no}]({PAPER}).")
 
     widths = [max(4, max(map(len, cells))) for cells in zip(*rows)]
     separator = ["-" * width if i < 2 else "-" * (width - 1) + ":" for i, width in enumerate(widths)]
@@ -102,6 +108,21 @@ def _submissions(run_dir):
         raise ValueError("Official scores require a complete CIRR test1 export.")
     paths = (run_dir / context["global_file"], run_dir / context["subset_file"])
     return context, paths
+
+
+def matched_combiner(path, context):
+    if path is None:
+        return None
+    result = read_json(Path(path))
+    if result.get("method", result.get("method_label")) != "COMBINER":
+        raise ValueError(f"Expected a reproduced COMBINER result in {path}.")
+    for key in ("dataset", "split", "protocol", "queries", "scope_sha256"):
+        if key not in result or result[key] != context[key]:
+            raise ValueError(f"COMBINER result {path} has different {key} from the requested evaluation.")
+    if context["split"] == "test1":
+        if saved_official(Path(path).parent) != result:
+            raise ValueError(f"Expected recorded official test1 scores and their matching JSON exports at {path}.")
+    return result
 
 
 def saved_official(run_dir, *, strict=True):
@@ -124,8 +145,10 @@ def saved_official(run_dir, *, strict=True):
 def matching_native(run_dir):
     """Read the native 2B result from the same experiment, inputs and evaluation setup."""
     run_dir = Path(run_dir).resolve()
+    if not (run_dir / "config.json").is_file():
+        return None
     config = read_json(run_dir / "config.json")
-    if config["mode"] == "base":
+    if config.get("mode") not in {"full", "lora"}:
         return None
     # eval/<mode>/<split>/<scope> and eval/base/<split>/<scope> are siblings.
     base_dir = run_dir.parents[2] / "base" / config["split"] / run_dir.name
@@ -143,16 +166,8 @@ def matching_native(run_dir):
     return read_json(path) if path.is_file() else None
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Record the percentages from both CIRR test1 submissions.")
-    parser.add_argument("--run-dir", type=Path, required=True, help="Directory containing the two ranking files.")
-    parser.add_argument("--global-recall", nargs=4, type=float, required=True, metavar=("R1", "R5", "R10", "R50"))
-    parser.add_argument("--subset-recall", nargs=3, type=float, required=True, metavar=("RS1", "RS2", "RS3"))
-    args = parser.parse_args()
-    for recalls in (args.global_recall, args.subset_recall):
-        if not all(0 <= value <= 100 for value in recalls) or recalls != sorted(recalls):
-            parser.error("Enter official percentages in increasing cutoff order, each between 0 and 100.")
-    context, files = _submissions(args.run_dir)
+def record_official(run_dir, global_recall, subset_recall):
+    context, files = _submissions(run_dir)
     pair_sets = []
     for path, metric in zip(files, ("recall", "recall_subset")):
         payload = read_json(path)
@@ -161,16 +176,43 @@ def main():
         pair_sets.append(payload.keys() - {"version", "metric"})
     if pair_sets[0] != pair_sets[1] or len(pair_sets[0]) != CIRR_COUNTS["test1"]:
         raise ValueError("The two rc2 submissions must contain the same 4,148 query IDs.")
-    metrics = dict(zip(CIRR_KEYS, args.global_recall + args.subset_recall))
+    metrics = dict(zip(CIRR_KEYS, global_recall + subset_recall))
     metrics["mean(R@5,Rs@1)"] = (metrics["R@5"] + metrics["Rs@1"]) / 2
-    result = {"source": "CIRR official evaluation", "method_label": context["method_label"],
+    result = {**context, "source": "CIRR official evaluation",
               "queries": len(pair_sets[0]), "metrics": metrics,
               "submission_sha256": [digest_file(path) for path in files]}
-    report = comparison("cirr", "test1", result, context["method_label"], native=matching_native(args.run_dir))
-    write_json(args.run_dir / "official_metrics.json", result)
-    with atomic_file(args.run_dir / "comparison.md", "w") as handle:
+    write_json(run_dir / "official_metrics.json", result)
+
+
+def render_report(run_dir, context, native=None, reproduced=None):
+    result = (saved_official(run_dir) if context["split"] == "test1"
+              else read_json(run_dir / "metrics.json"))
+    report = comparison(context["dataset"], context["split"], result, context["method_label"],
+                        context["partial"], native=native, reproduced=reproduced)
+    with atomic_file(run_dir / "comparison.md", "w") as handle:
         handle.write(report)
-    print(report)
+    print(report, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir", type=Path, required=True, help="Evaluation output directory.")
+    parser.add_argument("--combiner-metrics", type=Path, help="COMBINER metrics for the same split and queries.")
+    parser.add_argument("--global-recall", nargs=4, type=float, metavar=("R1", "R5", "R10", "R50"))
+    parser.add_argument("--subset-recall", nargs=3, type=float, metavar=("RS1", "RS2", "RS3"))
+    args = parser.parse_args()
+    context = read_json(args.run_dir / "report_context.json")
+    if context.get("protocol") != PROTOCOL or not context.get("scope_sha256"):
+        parser.error("This result predates the COMBINER protocol. Run evaluation with the current code.")
+    if (args.global_recall is None) != (args.subset_recall is None):
+        parser.error("Pass both official recall lists together.")
+    reproduced = matched_combiner(args.combiner_metrics, context)
+    if args.global_recall is not None:
+        for recalls in (args.global_recall, args.subset_recall):
+            if not all(0 <= value <= 100 for value in recalls) or recalls != sorted(recalls):
+                parser.error("Enter official percentages in increasing cutoff order, each between 0 and 100.")
+        record_official(args.run_dir, args.global_recall, args.subset_recall)
+    render_report(args.run_dir, context, matching_native(args.run_dir), reproduced)
 
 
 if __name__ == "__main__":

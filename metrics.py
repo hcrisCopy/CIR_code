@@ -1,29 +1,59 @@
-"""Full-gallery validation and CIRR test export following CLIP4Cir's retrieval protocol."""
+"""Ranking and recall adapted from iLearn-Lab/TIP26-COMBINER test.py and cirr_test_submission.py."""
 
 from collections.abc import Mapping, Sequence
+import hashlib
+import json
 from statistics import mean
 
-import torch
+import numpy as np
 
 from data import FASHION_CATEGORIES, Query
 
 
-def rank_query(query: Query, image_ids: Sequence[str], scores: torch.Tensor,
+PROTOCOL = "TIP26-COMBINER-4feab4c"
+
+
+def scope_signature(bench) -> str:
+    """Identify the actual query text, labels, group membership and candidate order."""
+    digest = hashlib.sha256()
+    for item in [(bench.dataset, bench.split, bench.galleries), *(vars(q) for q in bench.queries)]:
+        digest.update(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def normalized_features(features) -> np.ndarray:
+    """Apply the authors' final FP32 row normalization before the NumPy dot product."""
+    if hasattr(features, "detach"):
+        features = features.detach().float().cpu().numpy()
+    array = np.asarray(features, dtype=np.float32, order="C")
+    if array.ndim != 2:
+        raise ValueError("Expected an embedding matrix of shape [images or queries, features].")
+    norms = np.linalg.norm(array, axis=1, keepdims=True)
+    if not (np.isfinite(norms) & (norms > 0)).all():
+        raise ValueError("Retrieval embeddings must be finite and have nonzero norms.")
+    return array / norms
+
+
+def rank_query(query: Query, image_ids: Sequence[str], scores,
                index: Mapping[str, int] | None = None) -> dict:
-    """Rank one query within its category. Resolve score ties in split-file order."""
-    scores = torch.as_tensor(scores).detach().cpu()
+    """Match COMBINER's reference masking and NumPy descending argsort, including ties."""
+    if hasattr(scores, "detach"):
+        scores = scores.detach().float().cpu().numpy()
+    scores = np.array(scores, dtype=np.float32, copy=True)
     if scores.ndim != 1 or scores.numel() != len(image_ids):
         raise ValueError(f"Expected one score per gallery image for query {query.key}.")
-    if not torch.isfinite(scores).all():
+    if not np.isfinite(scores).all():
         raise ValueError(f"Non-finite retrieval scores for query {query.key}.")
     if index is None:
         index = {name: i for i, name in enumerate(image_ids)}
-    order = scores.argsort(descending=True, stable=True)
-    if query.category == "cirr":
-        order = order[order != index[query.reference]]
+    source = index[query.reference]
+    scores[source] = -10e10
+    order = np.argsort(-scores)
+    order = order[order != source]
     # The inverse permutation gives an exact 1-based rank for each retained image.
-    ranks = torch.zeros(len(image_ids), dtype=torch.long)
-    ranks[order] = torch.arange(1, len(order) + 1)
+    ranks = np.zeros(len(image_ids), dtype=np.int64)
+    ranks[order] = np.arange(1, len(order) + 1)
     record = {"key": query.key, "category": query.category}
     if query.target is not None:
         target_rank = int(ranks[index[query.target]])
@@ -63,7 +93,7 @@ def summarize(dataset: str, records: list[dict]) -> dict:
     for category in FASHION_CATEGORIES:
         group = [r for r in records if r["category"] == category]
         if group:
-            categories[category] = {"queries": len(group), **_recall(group, "global_rank", (10, 50), "R")}
+            categories[category] = {"queries": len(group), **_recall(group, "global_rank", (1, 10, 50), "R")}
     macro = {key: mean(group[key] for group in categories.values()) for key in ("R@10", "R@50")}
     macro["mean(R@10,R@50)"] = mean((macro["R@10"], macro["R@50"]))
     return {"queries": len(records), "categories": categories, "metrics": macro}

@@ -2,16 +2,18 @@
 
 import hashlib
 import io
+from dataclasses import replace
+from pathlib import Path
 
 import torch
 from tqdm import tqdm
 
 from data import load_split
 from gallery_cache import gallery_config, gallery_inputs, shard_file, shards, shared_gallery
-from metrics import cirr_submission, rank_query, summarize
+from metrics import PROTOCOL, cirr_submission, normalized_features, rank_query, scope_signature, summarize
 from model import CIRModel
-from report import CIRR_COUNTS, comparison, matching_native, saved_official
-from runtime import (arguments, atomic_file, distributed, experiment_dir, read_json, run_config,
+from report import CIRR_COUNTS, matched_combiner, matching_native, render_report
+from runtime import (arguments, distributed, experiment_dir, read_json, run_config,
                      stage_directory, synchronize, write_json)
 from visualize_retrieval import write_retrieval_examples
 
@@ -30,12 +32,12 @@ def query_rankings(bench, model, galleries, directory, batch, rank, world):
             path = shard_file(directory, start, end, "json")
             if not path.exists():
                 rows = bench.queries[start:end]
-                vectors = model.encode_query([bench.image_paths[q.reference] for q in rows],
-                                             [q.caption for q in rows])
+                vectors = normalized_features(model.encode_query([bench.image_paths[q.reference] for q in rows],
+                                                                 [q.caption for q in rows]))
                 records = [None] * len(rows)
                 for category in dict.fromkeys(q.category for q in rows):
                     which = [i for i, q in enumerate(rows) if q.category == category]
-                    scores = (vectors[which].float() @ galleries[category].T).cpu()
+                    scores = vectors[which] @ galleries[category].T
                     for i, score in zip(which, scores):
                         records[i] = rank_query(rows[i], bench.galleries[category], score, indices[category])
                 write_json(path, records)
@@ -54,11 +56,13 @@ def query_rankings(bench, model, galleries, directory, batch, rank, world):
     return records
 
 
-def write_results(bench, mode, records, path):
+def write_results(bench, mode, records, path, baseline_path=None):
     partial = len(records) < bench.total_queries
     label = LABELS[mode]
+    context = {"dataset": bench.dataset, "split": bench.split, "method_label": label, "partial": partial,
+               "protocol": PROTOCOL, "scope_sha256": scope_signature(bench), "queries": len(records)}
     if bench.split == "val":
-        metrics = summarize(bench.dataset, records)
+        metrics = {**context, **summarize(bench.dataset, records)}
         write_json(path / "metrics.json", metrics)
     else:
         if not partial and len(records) != CIRR_COUNTS["test1"]:
@@ -71,19 +75,14 @@ def write_results(bench, mode, records, path):
             write_json(dest, payload)
             if dest.stat().st_size > 5 * 1024 ** 2:
                 raise ValueError(f"CIRR submission exceeds the official 5 MiB limit: {dest}")
-        write_json(path / "report_context.json", {"dataset": bench.dataset, "split": bench.split,
-                   "partial": partial, "method_label": label, "queries": len(records),
-                   "global_file": global_file, "subset_file": subset_file})
-        metrics = saved_official(path)
+        context.update(global_file=global_file, subset_file=subset_file)
         if not partial:
             print(f"CIRR submissions: {path / global_file} and {path / subset_file}", flush=True)
             print(f"Record server percentages using python report.py --run-dir {path} "
                   "--global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3", flush=True)
+    write_json(path / "report_context.json", context)
     native = matching_native(path)
-    table = comparison(bench.dataset, bench.split, metrics, label, partial, native=native)
-    with atomic_file(path / "comparison.md", "w") as handle:
-        handle.write(table)
-    print(table, flush=True)
+    render_report(path, context, native, matched_combiner(baseline_path, context))
     if bench.split == "val":
         native_dir = path.parents[2] / "base" / bench.split / path.name if native is not None else None
         write_retrieval_examples(bench, mode, records, path / "retrieval_examples.png", native_dir)
@@ -95,10 +94,15 @@ def evaluate(args, rank, world, device):
     bench = load_split(args.data_root, args.dataset, args.split, args.limit, rank == 0)
     experiment = experiment_dir(args)
     scope = f"first-{args.limit}" if args.limit else "all"
-    path = experiment / "eval" / args.mode / args.split / scope
+    path = experiment / "eval_combiner" / args.mode / args.split / scope
     config = run_config(args, bench, rank, ("evaluate.py", "model.py", "method.py", "data.py", "gallery_cache.py",
                                             "metrics.py", "report.py", "runtime.py", "visualize_retrieval.py"))
     clean_gallery = config.pop("clean_gallery", False)
+    config.pop("combiner_metrics", None)  # A report input does not alter embeddings or rankings.
+    config["protocol"] = PROTOCOL
+    # Use the complete image split as the reusable feature index. FashionIQ scores
+    # only the official COMBINER candidate subset of those rows, in its original order.
+    feature_bench = replace(bench, galleries=bench.index_galleries or bench.galleries)
     adapter = None
     model_args = {"mode": args.mode}
     if args.mode != "base":
@@ -114,7 +118,7 @@ def evaluate(args, rank, world, device):
         if rank == 0 and adapter["base_model"] != config["base_model"]:
             raise ValueError(f"Base model files differ from those used to train {checkpoint}.")
     if rank == 0:
-        image_signature = gallery_inputs(bench, args.data_root)
+        image_signature = gallery_inputs(feature_bench, args.data_root)
         # Scope comparisons also include pixel bytes if an image was replaced with identical file metadata.
         config["inputs"] = hashlib.sha256((config["inputs"] + image_signature).encode()).hexdigest()
         config["gallery"] = gallery_config(config, image_signature, device)
@@ -134,11 +138,19 @@ def evaluate(args, rank, world, device):
             print(model.describe(), flush=True)
             print(f"Evaluation | {bench.dataset}/{bench.split} | {subset}: {query_count}/{bench.total_queries} "
                   f"queries | full galleries: {sizes} | {world} GPU(s) | {path}", flush=True)
-        galleries = shared_gallery(bench, model, device, path.parent / "gallery_cache", settings["gallery"],
-                                   clean_gallery, rank, world)
+        gallery_root = experiment / "eval" / args.mode / args.split / "gallery_cache"
+        indexed = shared_gallery(feature_bench, model, device, gallery_root, settings["gallery"],
+                                 clean_gallery, rank, world)
+        galleries = {}
+        for category, names in bench.galleries.items():
+            matrix = indexed[category]
+            if names != feature_bench.galleries[category]:
+                locations = {name: i for i, name in enumerate(feature_bench.galleries[category])}
+                matrix = matrix[[locations[name] for name in names]]
+            galleries[category] = normalized_features(matrix)
         records = query_rankings(bench, model, galleries, path / "rankings", args.batch_size, rank, world)
         if rank == 0:
-            write_results(bench, args.mode, records, path)
+            write_results(bench, args.mode, records, path, args.combiner_metrics)
 
 
 if __name__ == "__main__":
@@ -146,6 +158,8 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=("base", "lora", "full"), default="base")
     parser.add_argument("--split", choices=("val", "test1"), default="val")
     parser.add_argument("--batch-size", type=int, default=8, help="Number of examples per GPU forward.")
+    parser.add_argument("--combiner-metrics", type=Path,
+                        help="COMBINER validation metrics or official test1 scores for these same queries.")
     parser.add_argument("--clean-gallery", action="store_true",
                         help="Rebuild the matching shared gallery and this query scope.")
     args = parser.parse_args()
