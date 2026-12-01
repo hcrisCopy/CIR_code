@@ -20,62 +20,70 @@ conda activate cir
 python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu128
 python -m pip install -r requirements.txt
 
-MODEL=../Qwen/Qwen3-VL-Embedding-2B
-DATA=../CIR_data/datasets
-OUT=../CIR_data/runs
-hf download Qwen/Qwen3-VL-Embedding-2B --local-dir "$MODEL"
-hf download BUAADreamer/cir_dataset --repo-type dataset --local-dir "$DATA"
-python prepare.py --dataset both --data-root "$DATA"
+hf download Qwen/Qwen3-VL-Embedding-2B --local-dir ../Qwen/Qwen3-VL-Embedding-2B
+hf download BUAADreamer/cir_dataset --repo-type dataset --local-dir ../CIR_data/datasets
+python prepare.py --dataset both --data-root ../CIR_data/datasets
 ```
 
-准备脚本核对图包并解压到 `$DATA/fashionIQ_dataset/images/` 和 `$DATA/cirr_dataset/{train,dev,test1}/`。已有完整解压目录可直接进入评测。[图包](https://huggingface.co/datasets/BUAADreamer/cir_dataset) · [PyTorch 安装版本](https://pytorch.org/get-started/previous-versions/)
+准备脚本核对图包并解压到 `../CIR_data/datasets/fashionIQ_dataset/images/` 和 `../CIR_data/datasets/cirr_dataset/{train,dev,test1}/`。已有完整解压目录可直接进入评测。[图包](https://huggingface.co/datasets/BUAADreamer/cir_dataset) · [PyTorch 安装版本](https://pytorch.org/get-started/previous-versions/)
 
-首次部署可在单卡上取两条真实训练样本，核对官方代码、项目基线和完整方法初始化时的查询与图库向量。终端打印最大绝对误差和余弦相似度。
+首次部署可用两条训练样本核对官方模型、项目基线和完整方法初始化时的向量。终端打印最大绝对误差和余弦相似度。
 
 ```bash
-python check_model.py --dataset cirr --data-root "$DATA" --model-path "$MODEL"
+python check_model.py --dataset cirr --data-root ../CIR_data/datasets --model-path ../Qwen/Qwen3-VL-Embedding-2B
 ```
 
 ## 运行
 
-以下命令在同一个 Bash 会话中执行。正式实验用 `GPUS=8 RUN=main LIMIT=0`。单卡只改 `GPUS=1`。小样本联调用 `RUN=debug LIMIT=96`，评测仍搜索完整图库。
+每个阶段分别给出 FashionIQ 和 CIRR 命令，默认八卡、全量。单卡将 `--nproc_per_node=8` 改为 `--nproc_per_node=1`。小样本调试把各阶段的 `--run main --limit 0` 改为 `--run debug --limit 96`，评测仍搜索完整图库。
+
+### 1. 评测原始 2B 模型
 
 ```bash
-GPUS=8
-RUN=main
-LIMIT=0
-MODE=full
+python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
+  --dataset fashioniq --split val --mode base --run main --limit 0 --batch-size 8 \
+  --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
-(
-set -e
-# 1. Evaluate the unmodified 2B checkpoint.
-for d in fashioniq cirr; do
-  python -m torch.distributed.run --standalone --nproc_per_node="$GPUS" evaluate.py \
-    --dataset "$d" --split val --mode base --run "$RUN" --limit "$LIMIT" --batch-size 8 \
-    --model-path "$MODEL" --data-root "$DATA" --output-root "$OUT"
-done
-
-# 2. Train one adapter per dataset.
-for d in fashioniq cirr; do
-  python -m torch.distributed.run --standalone --nproc_per_node="$GPUS" train.py \
-    --dataset "$d" --mode "$MODE" --run "$RUN" --limit "$LIMIT" --epochs 3 --global-batch 32 \
-    --layer 14 --visual-dim 256 --rank 16 --lora-rank 8 --lora-alpha 16 \
-    --lora-lr 2e-5 --editor-lr 1e-4 --warmup-ratio 0.05 --temperature 0.05 --align-weight 0.1 \
-    --save-every 50 --model-path "$MODEL" --data-root "$DATA" --output-root "$OUT"
-done
-
-# 3. Evaluate the trained adapters on the same validation queries and galleries.
-for d in fashioniq cirr; do
-  python -m torch.distributed.run --standalone --nproc_per_node="$GPUS" evaluate.py \
-    --dataset "$d" --split val --mode "$MODE" --run "$RUN" --limit "$LIMIT" --batch-size 8 \
-    --model-path "$MODEL" --data-root "$DATA" --output-root "$OUT"
-done
-)
+python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
+  --dataset cirr --split val --mode base --run main --limit 0 --batch-size 8 \
+  --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-训练的全局 batch 固定为 32，跨卡共享候选，同一目标图在 batch 中重复出现时合并其概率质量。用 `MODE=lora` 重跑步骤 2、3，可以按相同训练预算比较三个模块的贡献。单独检验视觉监督时，换一个 `RUN`，保留 `MODE=full` 并设 `--align-weight 0`。
+两个数据集的运行目录分别是 `../CIR_data/runs/fashioniq/main/` 和 `../CIR_data/runs/cirr/main/`。基线指标保存在各自的 `eval/base/val/all/metrics.json`。
 
-每个实验保存在 `$OUT/<dataset>/$RUN/`。训练目录 `train/<mode>/` 含 `adapter.pt`、断点、逐步损失和 `loss.png`。评测目录 `eval/<mode>/val/all/` 含 `metrics.json` 与终端同款 `comparison.md`。中断后重跑原命令，训练从最近保存的步继续，评测复用已完成的分片。`--clean` 重建当前阶段的产物。
+### 2. 训练 LoRA 和三个模块
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=8 train.py \
+  --dataset fashioniq --mode full --run main --limit 0 --epochs 3 --global-batch 32 \
+  --layer 14 --visual-dim 256 --rank 16 --lora-rank 8 --lora-alpha 16 \
+  --lora-lr 2e-5 --editor-lr 1e-4 --warmup-ratio 0.05 --temperature 0.05 --align-weight 0.1 \
+  --save-every 50 \
+  --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
+
+python -m torch.distributed.run --standalone --nproc_per_node=8 train.py \
+  --dataset cirr --mode full --run main --limit 0 --epochs 3 --global-batch 32 \
+  --layer 14 --visual-dim 256 --rank 16 --lora-rank 8 --lora-alpha 16 \
+  --lora-lr 2e-5 --editor-lr 1e-4 --warmup-ratio 0.05 --temperature 0.05 --align-weight 0.1 \
+  --save-every 50 \
+  --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
+```
+
+全局 batch 为 32，跨卡共享候选，同一目标图在 batch 中重复出现时合并其概率质量。各数据集的 `train/full/` 保存 `adapter.pt`、训练断点、逐步损失和 `loss.png`。
+
+### 3. 评测微调后的模型
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
+  --dataset fashioniq --split val --mode full --run main --limit 0 --batch-size 8 \
+  --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
+
+python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
+  --dataset cirr --split val --mode full --run main --limit 0 --batch-size 8 \
+  --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
+```
+
+各数据集的 `eval/full/val/all/` 保存 `metrics.json` 和终端同款 `comparison.md`。仅 LoRA 对照将步骤 2、3 的 `--mode full` 改为 `--mode lora`。消融视觉监督时，两步均用 `--run no_alignment`，训练时设 `--align-weight 0`。中断后重跑原命令即可续跑，传入 `--clean` 可重建当前阶段的产物。
 
 ## 对照论文
 
@@ -85,16 +93,14 @@ done
 - **CIRR · 表 2**。排除参考图，打印全库 R@1/5/10/50、组内 R@1/2/3 和 Avg. = (R@5 + Rs@1) / 2。论文行来自 test1，val 实测值单独标明。
 
 ```bash
-python -m torch.distributed.run --standalone --nproc_per_node="$GPUS" evaluate.py \
-  --dataset cirr --split test1 --mode "$MODE" --run "$RUN" --limit 0 --batch-size 8 \
-  --model-path "$MODEL" --data-root "$DATA" --output-root "$OUT"
-
-TEST_DIR="$OUT/cirr/$RUN/eval/$MODE/test1/all"
-# Enter the percentages from the two official submissions, in the displayed order.
-read -rp "Global R@1 R@5 R@10 R@50: " r1 r5 r10 r50
-read -rp "Subset R@1 R@2 R@3: " s1 s2 s3
-python report.py --run-dir "$TEST_DIR" --global-recall "$r1" "$r5" "$r10" "$r50" \
-  --subset-recall "$s1" "$s2" "$s3"
+python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
+  --dataset cirr --split test1 --mode full --run main --limit 0 --batch-size 8 \
+  --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-先将 `$TEST_DIR/recall.json` 和 `$TEST_DIR/recall_subset.json` 分别送交官方评测，再录入返回的百分数。`report.py` 把分数和对照表写回同目录。[CIRR 官方提交流程](https://cirr.zheyuanliu.me/how-to)
+将 `../CIR_data/runs/cirr/main/eval/full/test1/all/` 下的 `recall.json` 和 `recall_subset.json` 分别提交给官方评测。将下面的 `R1 R5 R10 R50` 和 `RS1 RS2 RS3` 分别替换为官方返回的七个百分数，运行后对照表写入同目录的 `comparison.md`。[CIRR 官方提交流程](https://cirr.zheyuanliu.me/how-to)
+
+```bash
+python report.py --run-dir ../CIR_data/runs/cirr/main/eval/full/test1/all \
+  --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
+```
