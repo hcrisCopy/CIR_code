@@ -5,6 +5,7 @@ import os
 import torch
 
 from runtime import read_json, save_tensor, write_json
+from .optimizer_archive import FILENAME as COMPRESSED_OPTIMIZER, load_optimizer, save_optimizer
 
 
 def link_model(source, target):
@@ -47,6 +48,7 @@ class EpochCheckpoints:
             epoch = int(directory.name[6:])
             if epoch != current:
                 (directory / "optimizer.pt").unlink(missing_ok=True)
+                (directory / COMPRESSED_OPTIMIZER).unlink(missing_ok=True)
                 if epoch != best:
                     (directory / "model.pt").unlink(missing_ok=True)
                 if not any(directory.iterdir()):
@@ -87,7 +89,13 @@ class EpochCheckpoints:
                 raise ValueError("Restart manifest and model checkpoint refer to different epochs")
             model.load_state_dict(weights["model"], strict=True)
             del weights
-            state = torch.load(directory / "optimizer.pt", map_location="cpu", weights_only=True, mmap=True)
+            optimizer_file = meta.get("optimizer_file", "optimizer.pt")
+            if optimizer_file == COMPRESSED_OPTIMIZER:
+                state = load_optimizer(directory / optimizer_file)
+            elif optimizer_file == "optimizer.pt":
+                state = torch.load(directory / optimizer_file, map_location="cpu", weights_only=True, mmap=True)
+            else:
+                raise ValueError(f"Unsupported optimizer checkpoint file: {optimizer_file!r}")
             if state["epoch"] != meta["epoch"]:
                 raise ValueError("Restart manifest and optimizer checkpoint refer to different epochs")
         else:
@@ -107,12 +115,15 @@ class EpochCheckpoints:
         if restart or best_epoch == epoch:
             save_tensor(directory / "model.pt", weights)
         if restart:
-            save_tensor(directory / "optimizer.pt", dict(
-                epoch=epoch, optimizer=optimizer.state_dict(), scaler=scaler.state_dict()
-            ))
+            optimizer_state = optimizer.state_dict()
+            path = directory / COMPRESSED_OPTIMIZER
+            save_optimizer(path, dict(epoch=epoch, optimizer=optimizer_state, scaler=scaler.state_dict()))
+            print(f"AdamW restart | {state_bytes(optimizer_state['state']) / 2**30:.2f} GiB tensors"
+                  f" → {path.stat().st_size / 2**30:.2f} GiB on disk", flush=True)
             # Both files are durable to ordinary process interruption before the
             # manifest advances. A restart never mixes model and optimizer epochs.
-            write_json(self.restart, dict(epoch=epoch, history=history, best_epoch=best_epoch))
+            write_json(self.restart, dict(epoch=epoch, history=history, best_epoch=best_epoch,
+                                          optimizer_file=COMPRESSED_OPTIMIZER))
         if best_epoch == epoch:
             link_model(directory / "model.pt", self.best)
         write_json(self.output / "history.json", history)

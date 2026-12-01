@@ -51,7 +51,9 @@ python -m combiner.train --dataset fashioniq --data-root ../CIR_data/datasets \
 
 项目按作者发布代码保留聚类与训练的两次独立打乱、丢弃尾批，以及按批次位置读取聚类标签的行为。第一轮只计算样本级损失，从第二轮开始使用 FAISS 聚类。若只调试 1 个 epoch，可设 `--limit 96 --epochs 1`；验证仍覆盖所选协议的整个图库。
 
-每轮在 `validation/epoch-N/` 保存指标与对照表。CIRR 按七项召回之和、FashionIQ 按三类 R@10 之和选择 `best.pt`。训练目录内还有 `history.json` 和 `loss.png`。开启 `--save-restart` 时，重跑原命令可从已写完的 epoch 续训。AdamW 完整断点约 12 GB，写入新版本时须同时容纳新旧两份。磁盘仅够存权重时显式用 `--no-save-restart`。 `--clean` 重建指定阶段。
+每轮在 `validation/epoch-N/` 保存指标与对照表。CIRR 按七项召回之和、FashionIQ 按三类 R@10 之和选择 `best.pt`。训练目录内还有 `history.json` 和 `loss.png`。
+
+`--save-restart` 保存逐位无损压缩的 AdamW 状态，日志打印压缩前后大小。写入新一轮时需要同时容纳新旧断点。中断后重跑原命令可从上一完整 epoch 续训，旧版 `optimizer.pt` 也可读取。只保留最佳权重时用 `--no-save-restart`，重建阶段用 `--clean`。
 
 ### 验证和测试
 
