@@ -76,7 +76,7 @@ def comparison(dataset, split, result, method_label, partial=False, native=None,
     if method_label != "COMBINER":
         if reproduced is not None:
             row("COMBINER (reproduced)", local_split, _metric_values(dataset, split, reproduced), ".2f")
-        elif split != paper_split or partial:
+        else:
             row("COMBINER (reproduced, pending)", local_split, [None] * len(headers), ".2f")
     if split == paper_split and not partial:
         row("COMBINER (TIP 2026, paper)", split, paper, ".2f")
@@ -110,18 +110,36 @@ def _submissions(run_dir):
     return context, paths
 
 
-def matched_combiner(path, context):
-    if path is None:
-        return None
-    result = read_json(Path(path))
+def matched_combiner(path, context, run_dir=None):
+    """Use an explicit result strictly, or discover the matching standard COMBINER run."""
+    explicit = path is not None
+    if not explicit:
+        if run_dir is None or context["method_label"] == "COMBINER":
+            return None
+        parents = Path(run_dir).resolve().parents
+        if (len(parents) < 5 or parents[2].name != "eval_combiner"
+                or parents[0].name != context["split"] or parents[4].name != context["dataset"]):
+            return None
+        filename = "official_metrics.json" if context["split"] == "test1" else "metrics.json"
+        path = parents[4] / "combiner" / "eval" / context["split"] / filename
+        if not path.is_file():
+            return None
+    path = Path(path)
+    result = read_json(path)
     if result.get("method", result.get("method_label")) != "COMBINER":
         raise ValueError(f"Expected a reproduced COMBINER result in {path}.")
     for key in ("dataset", "split", "protocol", "queries", "scope_sha256"):
-        if key not in result or result[key] != context[key]:
+        if key not in result:
+            raise ValueError(f"COMBINER result {path} lacks {key}.")
+        if result[key] != context[key]:
+            if not explicit:
+                print(f"Skipping COMBINER comparison: {path} differs in {key}.", flush=True)
+                return None
             raise ValueError(f"COMBINER result {path} has different {key} from the requested evaluation.")
     if context["split"] == "test1":
-        if saved_official(Path(path).parent) != result:
+        if saved_official(path.parent) != result:
             raise ValueError(f"Expected recorded official test1 scores and their matching JSON exports at {path}.")
+    _metric_values(context["dataset"], context["split"], result)
     return result
 
 
@@ -142,6 +160,23 @@ def saved_official(run_dir, *, strict=True):
     return result
 
 
+def same_retrieval_source(left, right):
+    """Compare numerical source identities across the report-only auto-discovery migration."""
+    if not isinstance(left, dict) or not isinstance(right, dict) or set(left) != set(right):
+        return False
+    if not {"evaluate.py", "report.py"} <= left.keys():
+        return False
+    # These exact Linux file hashes differ only in report lookup, cache validation and output.
+    # Any subsequent evaluator edit retains its own hash. Ranking and model files compare byte for byte.
+    report_only_revisions = {
+        "e707f3b4dcc854433feb88b31dbaf59b43187f20bd1edb0e3df1df84f62cf4ca",
+        "bf59207b979ea715a0b56c3b25a5d9aec317842bc7c8e0d413f8c40502a152c5",
+    }
+    a, b = left["evaluate.py"], right["evaluate.py"]
+    same_evaluator = a == b or {a, b} <= report_only_revisions
+    return same_evaluator and all(left[k] == right[k] for k in left if k not in {"evaluate.py", "report.py"})
+
+
 def matching_native(run_dir):
     """Read the native 2B result from the same experiment, inputs and evaluation setup."""
     run_dir = Path(run_dir).resolve()
@@ -155,7 +190,9 @@ def matching_native(run_dir):
     if not (base_dir / "config.json").is_file():
         return None
     baseline = read_json(base_dir / "config.json")
-    keys = ("dataset", "split", "inputs", "base_model", "source", "torch", "packages", "batch_size")
+    keys = ("dataset", "split", "inputs", "base_model", "torch", "packages", "batch_size", "protocol")
+    if not same_retrieval_source(baseline.get("source"), config.get("source")):
+        return None
     if baseline["mode"] != "base" or any(
         key not in baseline or key not in config or baseline[key] != config[key] for key in keys
     ):
@@ -206,7 +243,7 @@ def main():
         parser.error("This result predates the COMBINER protocol. Run evaluation with the current code.")
     if (args.global_recall is None) != (args.subset_recall is None):
         parser.error("Pass both official recall lists together.")
-    reproduced = matched_combiner(args.combiner_metrics, context)
+    reproduced = matched_combiner(args.combiner_metrics, context, args.run_dir)
     if args.global_recall is not None:
         for recalls in (args.global_recall, args.subset_recall):
             if not all(0 <= value <= 100 for value in recalls) or recalls != sorted(recalls):

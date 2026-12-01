@@ -12,7 +12,7 @@ from data import load_split
 from gallery_cache import gallery_config, gallery_inputs, shard_file, shards, shared_gallery
 from metrics import PROTOCOL, cirr_submission, normalized_features, rank_query, scope_signature, summarize
 from model import CIRModel
-from report import CIRR_COUNTS, matched_combiner, matching_native, render_report
+from report import CIRR_COUNTS, matched_combiner, matching_native, render_report, same_retrieval_source
 from runtime import (arguments, distributed, experiment_dir, read_json, run_config,
                      stage_directory, synchronize, write_json)
 from visualize_retrieval import write_retrieval_examples
@@ -56,11 +56,10 @@ def query_rankings(bench, model, galleries, directory, batch, rank, world):
     return records
 
 
-def write_results(bench, mode, records, path, baseline_path=None):
-    partial = len(records) < bench.total_queries
-    label = LABELS[mode]
-    context = {"dataset": bench.dataset, "split": bench.split, "method_label": label, "partial": partial,
-               "protocol": PROTOCOL, "scope_sha256": scope_signature(bench), "queries": len(records)}
+def write_results(bench, mode, records, path, context, reproduced):
+    if len(records) != context["queries"]:
+        raise ValueError(f"Expected {context['queries']} query rankings, got {len(records)}.")
+    partial = context["partial"]
     if bench.split == "val":
         metrics = {**context, **summarize(bench.dataset, records)}
         write_json(path / "metrics.json", metrics)
@@ -82,7 +81,7 @@ def write_results(bench, mode, records, path, baseline_path=None):
                   "--global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3", flush=True)
     write_json(path / "report_context.json", context)
     native = matching_native(path)
-    render_report(path, context, native, matched_combiner(baseline_path, context))
+    render_report(path, context, native, reproduced)
     if bench.split == "val":
         native_dir = path.parents[2] / "base" / bench.split / path.name if native is not None else None
         write_retrieval_examples(bench, mode, records, path / "retrieval_examples.png", native_dir)
@@ -95,6 +94,11 @@ def evaluate(args, rank, world, device):
     experiment = experiment_dir(args)
     scope = f"first-{args.limit}" if args.limit else "all"
     path = experiment / "eval_combiner" / args.mode / args.split / scope
+    if rank == 0:
+        context = {"dataset": bench.dataset, "split": bench.split, "method_label": LABELS[args.mode],
+                   "partial": len(bench.queries) < bench.total_queries, "protocol": PROTOCOL,
+                   "scope_sha256": scope_signature(bench), "queries": len(bench.queries)}
+        reproduced = matched_combiner(args.combiner_metrics, context, path)
     config = run_config(args, bench, rank, ("evaluate.py", "model.py", "method.py", "data.py", "gallery_cache.py",
                                             "metrics.py", "report.py", "runtime.py", "visualize_retrieval.py"))
     clean_gallery = config.pop("clean_gallery", False)
@@ -122,6 +126,12 @@ def evaluate(args, rank, world, device):
         # Scope comparisons also include pixel bytes if an image was replaced with identical file metadata.
         config["inputs"] = hashlib.sha256((config["inputs"] + image_signature).encode()).hexdigest()
         config["gallery"] = gallery_config(config, image_signature, device)
+        manifest = path / "config.json"
+        if manifest.is_file() and not (args.clean or clean_gallery):
+            saved_source = read_json(manifest).get("source")
+            if same_retrieval_source(saved_source, config["source"]):
+                # Resumed shards retain the source recorded when they were computed.
+                config["source"] = saved_source
     with stage_directory(path, config, args.clean or clean_gallery, rank):
         settings = read_json(path / "config.json")
         if adapter and settings["adapter_sha256"] != config["adapter_sha256"]:
@@ -150,7 +160,7 @@ def evaluate(args, rank, world, device):
             galleries[category] = normalized_features(matrix)
         records = query_rankings(bench, model, galleries, path / "rankings", args.batch_size, rank, world)
         if rank == 0:
-            write_results(bench, args.mode, records, path, args.combiner_metrics)
+            write_results(bench, args.mode, records, path, context, reproduced)
 
 
 if __name__ == "__main__":

@@ -86,6 +86,8 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
 
 ### 3. 评测微调后的模型
 
+以下命令会自动读取同数据集 `combiner/eval/val/metrics.json`。复现结果就绪且查询、候选图库与评测协议一致时，终端连续打印 Ours 和 COMBINER 两行实测值。基线尚未生成或查询范围不同，复现行显示待测。
+
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --dataset fashioniq --split val --mode full --run main --limit 0 --batch-size 8 \
@@ -98,6 +100,8 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 各数据集的 `eval_combiner/full/val/all/` 保存 `metrics.json`、`comparison.md` 和 `retrieval_examples.png`。样例图展示固定查询的参考图、修改文本、目标图、检索第一名和目标名次。有同设置基线时，图中并排列出微调前后的第一名。
 
+使用其他目录的复现结果时，在对应评测命令末尾加 `--combiner-metrics 路径/metrics.json`。显式指定的文件必须存在并匹配本次评测。
+
 仅 LoRA 对照将步骤 2、3 的 `--mode full` 改为 `--mode lora`。消融视觉监督时，两步均用 `--run no_alignment`，训练时设 `--align-weight 0`。中断后重跑原命令即可续跑。同一实验仅调整评测 `--limit` 时复用已编码的完整图库。`--clean` 重建当前查询结果，`--clean-gallery` 同时重建对应的图库缓存。
 
 ## 对照 TIP 2026 COMBINER
@@ -107,7 +111,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 - **FashionIQ（论文表 II）**。每类候选取验证标注中所有参考图和目标图的并集，Dress、Shirt、Top&Tee 各有 2,628、3,089、2,902 张。查询文本按类别词典纠错。排序排除当前参考图，报告各类 R@10/50 和宏平均。
 - **CIRR（论文表 III）**。rc2 全库和组内均排除参考图，报告 R@1/5/10/50、Rs@1/2/3 及 Avg. = (R@5 + Rs@1) / 2。验证集有 4,181 条标注，论文数值来自隐藏标签的 4,148 条 test1 查询。
 
-COMBINER 复现的验证指标生成后，用下面的命令更新对照表。程序校验查询、划分和图库后，逐行打印 Ours、COMBINER 复现实测、论文参考值和同设置的原始 2B。
+先完成 Qwen 评测、后拿到 COMBINER 指标时，运行以下命令即可刷新已有对照表。论文行只在对应的完整划分显示，同设置原始 2B 有结果时另列一行。
 
 ```bash
 python report.py --run-dir ../CIR_data/runs/fashioniq/main/eval_combiner/full/val/all \
@@ -125,9 +129,14 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-将 `../CIR_data/runs/cirr/main/eval_combiner/full/test1/all/` 下的 `recall.json` 和 `recall_subset.json` 分别提交给官方评测。将下面的 `R1 R5 R10 R50` 和 `RS1 RS2 RS3` 分别替换为官方返回的七个百分数，运行后对照表写入同目录的 `comparison.md`。[CIRR 官方提交流程](https://cirr.zheyuanliu.me/how-to)
+分别提交两个方法各自导出的 `recall.json`（全库）与 `recall_subset.json`（组内）。COMBINER 的文件在 `../CIR_data/runs/cirr/combiner/eval/test1/`，Ours 的文件在 `../CIR_data/runs/cirr/main/eval_combiner/full/test1/all/`。按下列顺序登记，每条命令的占位符分别替换成**该方法**的官方百分数。表 III 取全库 R@1/5/10/50 和组内 Rs@1/2/3。[CIRR 官方提交流程](https://cirr.zheyuanliu.me/how-to)
 
 ```bash
+python report.py --run-dir ../CIR_data/runs/cirr/combiner/eval/test1 \
+  --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
+
 python report.py --run-dir ../CIR_data/runs/cirr/main/eval_combiner/full/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 ```
+
+每次登记生成与本方法两份提交文件 SHA-256 绑定的 `official_metrics.json`。第二条命令自动配对 COMBINER 的官方回分，打印两行实测值并写入 Ours 目录的 `comparison.md`。已有两份官方结果时，仅传 Ours 的 `--run-dir` 即可重印。自定义 COMBINER 目录时显式传 `--combiner-metrics 路径/official_metrics.json`。
