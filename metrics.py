@@ -43,7 +43,7 @@ def rank_query(query: Query, image_ids: Sequence[str], scores,
     if hasattr(scores, "detach"):
         scores = scores.detach().float().cpu().numpy()
     scores = np.array(scores, dtype=np.float32, copy=True)
-    if scores.ndim != 1 or scores.numel() != len(image_ids):
+    if scores.ndim != 1 or scores.size != len(image_ids):
         raise ValueError(f"Expected one score per gallery image for query {query.key}.")
     if not np.isfinite(scores).all():
         raise ValueError(f"Non-finite retrieval scores for query {query.key}.")
