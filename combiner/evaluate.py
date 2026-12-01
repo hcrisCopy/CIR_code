@@ -1,9 +1,13 @@
 """Evaluate a trained TIP26 COMBINER checkpoint with the published gallery protocol."""
 
 import argparse
+import ast
 import contextlib
 import io
+import json
+import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import numpy as np
@@ -17,7 +21,7 @@ from report import comparison, saved_official
 from runtime import (atomic_file, digest_file, distributed, inputs_signature, save_tensor, stage_directory,
                      synchronize, write_json)
 from .engine import Images, author_module, create_model
-from .prepare import REVISION
+from .prepare import REVISION, SOURCE
 
 
 @torch.inference_mode()
@@ -93,6 +97,32 @@ def verify_author_metrics(bench, qvec, gvec, image_index, measured, batch):
     return verified
 
 
+def verify_author_submission(bench, query_vectors, gallery_vectors, general, subset, batch, dest):
+    # The released standalone script imports OpenAI CLIP even though its exporter
+    # only uses NumPy, torch, tqdm, os and json. Load that function unchanged.
+    path = SOURCE / "cirr_test_submission.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    name = "test_cirr_submit_result"
+    function, = (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+    namespace = dict(np=np, torch=torch, tqdm=tqdm, os=os, json=json)
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+    ids = bench.galleries["cirr"]
+    rows = [dict(pairid=row.key, reference_name=row.reference, subset=row.group,
+                 reference_data=query_vectors[i], mod=row.caption) for i, row in enumerate(bench.queries)]
+    data = SimpleNamespace(test_name_list=ids, test_img_data=gallery_vectors, test_queries=rows)
+    # Use the complete score matrix, as in the public submission script, to
+    # preserve floating-point ordering even for numerically tied gallery images.
+    with TemporaryDirectory(dir=dest) as scratch:
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            namespace[name](EncodedRetrieval(), data, scratch, "", batch)
+        for metric, expected in (("recall", general), ("recall_subset", subset)):
+            with (Path(scratch) / f"CIRR_pred_ranks_{metric}.json").open(encoding="utf-8") as stream:
+                author = json.load(stream)
+            if author != expected:
+                key = next((key for key in expected if expected[key] != author.get(key)), "unexpected keys")
+                raise ValueError(f"Published CIRR {metric} exporter differs for pair {key}")
+
+
 def evaluate(model, transform, bench, dest, config, batch, workers, rank, world, *, clean=False):
     with stage_directory(dest, config, clean, rank):
         model.eval()
@@ -121,13 +151,15 @@ def evaluate(model, transform, bench, dest, config, batch, workers, rank, world,
                         scope_sha256=metrics.scope_signature(bench), method="COMBINER")
         if bench.split == "test1":
             general, subset = metrics.cirr_submission(ordered)
+            verify_author_submission(bench, q, g, general, subset, batch, dest)
             prefix = "sampled_" if sampled else ""
             global_name, subset_name = f"{prefix}recall.json", f"{prefix}recall_subset.json"
             write_json(dest / global_name, general)
             write_json(dest / subset_name, subset)
             write_json(dest / "report_context.json", dict(identity, partial=sampled, queries=len(ordered),
                        global_file=global_name, subset_file=subset_name, method_label="COMBINER"))
-            print(f"CIRR test1 | {len(ordered)} ranked pairs | {dest/global_name} | {dest/subset_name}", flush=True)
+            print(f"CIRR test1 | {len(ordered)} pairs verified against upstream/cirr_test_submission.py "
+                  f"| {dest/global_name} | {dest/subset_name}", flush=True)
             result = saved_official(dest)
         else:
             result = dict(metrics.summarize(bench.dataset, ordered), **identity)
