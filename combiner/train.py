@@ -34,7 +34,7 @@ def shuffled_loader(dataset, args, epoch, phase, rank, world):
                       pin_memory=True, generator=torch.Generator().manual_seed(seed + rank))
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def semantic_centers(model, dataset, args, epoch, rank, world, device):
     model.eval()
     loader = shuffled_loader(dataset, args, epoch, 0, rank, world)
@@ -74,6 +74,12 @@ def validation_score(result, dataset):
     return sum(row["R@10"] for row in result["categories"].values())
 
 
+def optimizer_steps(optimizer, parameter):
+    # AdamW creates its state lazily. GradScaler may skip an update on FP16 overflow.
+    state = optimizer.state.get(parameter)
+    return int(state["step"].item()) if state else 0
+
+
 def plot(history, path):
     import matplotlib
     matplotlib.use("Agg")
@@ -100,7 +106,8 @@ def fit(args, rank, world, device):
     torch.backends.cudnn.deterministic = True
     bench = load_split(args.data_root, args.dataset, "train", args.limit, rank == 0, combiner_training=True)
     val = load_split(args.data_root, args.dataset, "val", args.val_limit, rank == 0)
-    if len(bench.queries) < args.batch_size or (args.epochs > 1 and len(bench.queries) < args.clusters):
+    use_clusters = args.rho > 0 or args.mu > 0
+    if len(bench.queries) < args.batch_size or (args.epochs > 1 and use_clusters and len(bench.queries) < args.clusters):
         raise ValueError("Need at least one full training batch and at least as many training rows as clusters")
     architecture = dict(global_tokens=args.global_tokens, local_tokens=args.local_tokens, temperature=args.temperature)
     config = {k:str(v) if isinstance(v, Path) else v for k,v in vars(args).items()
@@ -141,10 +148,16 @@ def fit(args, rank, world, device):
         if rank == 0:
             if history:
                 plot(history, args.output_dir / "loss.png")
+            clip = model.backbone.clip
+            trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
             print(f"TIP26 COMBINER | {args.dataset} train={len(dataset)} val={len(val.queries)} | "
                   f"ViT-H-14 | global batch={args.batch_size} | encoder microbatch={args.encoder_microbatch} "
                   f"| block checkpoint={args.checkpoint_encoder} | epoch={start_epoch}/{args.epochs} | "
                   f"k-means={args.clusters} | pairing=release (independent shuffles)", flush=True)
+            print(f"ViT-H/14 | image/text blocks={len(clip.visual.transformer.resblocks)}/"
+                  f"{len(clip.transformer.resblocks)} | final image/text tokens → "
+                  f"{args.global_tokens} global + {args.local_tokens} local prototypes | "
+                  f"{trainable:,} parameters enabled for training", flush=True)
         for epoch in range(start_epoch, args.epochs):
             # Epoch-based seeds make restarting independent of prior data-loader workers.
             random.seed(42 + epoch + rank)
@@ -153,9 +166,10 @@ def fit(args, rank, world, device):
             if epoch + 1 in (5, 10):
                 for group in optimizer.param_groups:
                     group["lr"] *= 0.1
-            state = semantic_centers(model, dataset, args, epoch, rank, world, device) if epoch else None
+            state = semantic_centers(model, dataset, args, epoch, rank, world, device) if epoch and use_clusters else None
             model.train()
             loader = shuffled_loader(dataset, args, epoch, 1, rank, world)
+            starts_at = optimizer_steps(optimizer, model.loss_T)
             totals = torch.zeros(5, device=device)
             bar = tqdm(loader, desc=f"Epoch {epoch+1}/{args.epochs}", disable=rank != 0)
             for i, (reference, captions, target) in enumerate(bar):
@@ -176,6 +190,13 @@ def fit(args, rank, world, device):
                 if rank == 0 and (i == 0 or (i + 1) % 10 == 0):
                     bar.set_postfix(loss=f"{loss.item():.4f}", gpu_GiB=f"{torch.cuda.max_memory_allocated()/2**30:.1f}")
             optimizer.zero_grad(set_to_none=True)
+            updates = optimizer_steps(optimizer, model.loss_T) - starts_at
+            if updates == 0:
+                raise FloatingPointError(f"GradScaler skipped all {len(loader)} batches in epoch {epoch+1}. "
+                                         "A debug run needs enough batches for FP16 loss-scale adjustment.")
+            if rank == 0:
+                print(f"Epoch {epoch+1} | optimizer updates={updates}/{len(loader)} "
+                      f"| FP16 scale={scaler.get_scale():g}", flush=True)
             if rank == 0 and epoch == start_epoch:
                 weight_bytes = state_bytes(model.state_dict())
                 moment_bytes = state_bytes(optimizer.state_dict()["state"])
@@ -189,7 +210,7 @@ def fit(args, rank, world, device):
             if rank == 0:
                 means = (totals/len(loader)).tolist()
                 score = validation_score(result, args.dataset)
-                history.append(dict(epoch=epoch+1, selection_score=score,
+                history.append(dict(epoch=epoch+1, selection_score=score, optimizer_updates=updates,
                                     **dict(zip(("loss","rank","cls","kl_p","kl_c"), means, strict=True))))
                 weights = dict(source=REVISION, dataset=args.dataset, architecture=architecture,
                                model=model.state_dict(), epoch=epoch+1)
