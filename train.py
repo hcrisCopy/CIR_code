@@ -4,32 +4,14 @@ import math
 
 import torch
 import torch.distributed as dist
-from torch.distributed.nn.functional import all_gather
 from torch.nn.parallel import DistributedDataParallel
 from tqdm import tqdm
 
 from data import load_split
+from gradient_cache import cached_backward, contrastive_loss
 from model import CIRModel
 from runtime import (arguments, atomic_file, distributed, experiment_dir, run_config,
                      save_tensor, stage_directory, write_json)
-
-
-def contrastive_loss(query, target, ids, rank, world, temperature):
-    """Local query rows against the global target batch, with gradients across GPUs.
-
-    Follows OpenCLIP's local-loss, gather-with-grad pattern:
-    https://github.com/mlfoundations/open_clip/blob/main/src/open_clip/loss.py
-    Repeated target IDs
-    share one image's probability mass, including when they occur on other GPUs.
-    """
-    gallery = torch.cat(all_gather(target.contiguous())) if world > 1 else target
-    unique, inverse, counts = torch.unique(ids, return_inverse=True, return_counts=True)
-    if len(unique) < 2:
-        raise ValueError("InfoNCE needs at least two distinct target images per global batch.")
-    scores = (query.float() @ gallery.float().T) / temperature - counts[inverse].float().log()
-    local_ids = ids.chunk(world)[rank]
-    positives = local_ids[:, None].eq(ids[None, :])
-    return (scores.logsumexp(1) - scores.masked_fill(~positives, -torch.inf).logsumexp(1)).mean()
 
 
 def plot_history(history, path):
@@ -80,6 +62,10 @@ def train(args, rank, world, device):
     batch = args.global_batch
     if batch < 2 or batch % world:
         raise ValueError("--global-batch must be >= 2 and divisible by the number of GPUs.")
+    local_size = batch // world
+    if args.encoder_microbatch < 0:
+        raise ValueError("--encoder-microbatch must be nonnegative (0 uses the full per-GPU batch).")
+    use_cache = 0 < args.encoder_microbatch < local_size
     if (min(args.epochs, args.save_every, args.lora_lr, args.editor_lr, args.temperature) <= 0
             or args.align_weight < 0 or not 0 <= args.warmup_ratio < 1):
         raise ValueError("Invalid epochs, save interval, learning rate, temperature or loss weights.")
@@ -91,7 +77,8 @@ def train(args, rank, world, device):
     total = per_epoch * args.epochs
     model_args = {key: getattr(args, key) for key in
                   ("mode", "layer", "visual_dim", "rank", "lora_rank", "lora_alpha")}
-    config = run_config(args, bench, rank, ("train.py", "model.py", "method.py", "data.py", "runtime.py"))
+    config = run_config(args, bench, rank, ("train.py", "model.py", "method.py", "data.py", "runtime.py",
+                                            "gradient_cache.py"))
     config["world_size"] = world
     with stage_directory(path, config, args.clean, rank):
         model = CIRModel(args.model_path, **model_args).to(device)
@@ -139,6 +126,13 @@ def train(args, rank, world, device):
                   f"each epoch cycles {per_epoch * batch - n} shuffled samples to fill the final batch",
                   flush=True)
             print(f"rank 0 GPU={torch.cuda.get_device_name(device)} | world size={world} | output={path}", flush=True)
+            if use_cache:
+                print(f"Gradient cache | encoder microbatch={args.encoder_microbatch} pairs/GPU | "
+                      f"{math.ceil(local_size / args.encoder_microbatch)} chunks/GPU | "
+                      f"{batch} global candidates per InfoNCE | one optimizer update per global batch", flush=True)
+            else:
+                print(f"Direct encoder backward | {local_size} pairs/GPU | {batch} global candidates per InfoNCE",
+                      flush=True)
         target_index = {image_id: i for i, image_id in enumerate(bench.image_paths)}
         for epoch in range(start_step // per_epoch, args.epochs):
             order = torch.randperm(n, generator=torch.Generator().manual_seed(42 + epoch)).tolist()
@@ -149,24 +143,25 @@ def train(args, rank, world, device):
             for k in progress:
                 step = epoch * per_epoch + k + 1
                 rows = [bench.queries[i] for i in order[k * batch:(k + 1) * batch]]
-                local_size = batch // world
                 local = rows[rank * local_size:(rank + 1) * local_size]
                 ids = torch.tensor([target_index[q.target] for q in rows], device=device)
                 optimizer.zero_grad(set_to_none=True)
                 checkpoint_step = step % args.save_every == 0 or k + 1 == per_epoch
                 diagnose = model.editor is not None and (step == 1 or checkpoint_step)
-                outputs = network(
-                    [bench.image_paths[q.reference] for q in local],
-                    [q.caption for q in local],
-                    [bench.image_paths[q.target] for q in local],
-                    diagnostics=diagnose,
-                )
-                query, target, visual = outputs[:3]
-                retrieval = contrastive_loss(query, target, ids, rank, world, args.temperature)
-                loss = retrieval + args.align_weight * visual
-                metrics = {"loss": loss, "InfoNCE": retrieval, "visual": visual}
-                if diagnose:
-                    metrics.update(outputs[3])
+                references = [bench.image_paths[q.reference] for q in local]
+                edits = [q.caption for q in local]
+                targets = [bench.image_paths[q.target] for q in local]
+                if use_cache:
+                    metrics = cached_backward(network, references, edits, targets, ids, rank, world,
+                                              args.temperature, args.align_weight, args.encoder_microbatch, diagnose)
+                else:
+                    outputs = network(references, edits, targets, diagnostics=diagnose)
+                    query, target, visual = outputs[:3]
+                    retrieval = contrastive_loss(query, target, ids, rank, world, args.temperature)
+                    loss = retrieval + args.align_weight * visual
+                    metrics = {"loss": loss, "InfoNCE": retrieval, "visual": visual}
+                    if diagnose:
+                        metrics.update(outputs[3])
                 values = torch.stack([value.detach() for value in metrics.values()])
                 if world > 1:
                     dist.all_reduce(values)
@@ -174,7 +169,8 @@ def train(args, rank, world, device):
                 if not torch.isfinite(values).all():
                     raise FloatingPointError(f"Non-finite training metric at step {step}: "
                                              f"{dict(zip(metrics, values.tolist()))}")
-                loss.backward()
+                if not use_cache:
+                    loss.backward()
                 grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
                 learning_rates = schedule.get_last_lr()
                 optimizer.step()
@@ -230,6 +226,8 @@ def main():
     parser.add_argument("--lora-rank", type=int, default=8)
     parser.add_argument("--lora-alpha", type=int, default=16)
     parser.add_argument("--global-batch", type=int, default=32)
+    parser.add_argument("--encoder-microbatch", type=int, default=0,
+                        help="Encoder pairs per GPU forward for gradient caching (0 = direct full local batch).")
     parser.add_argument("--checkpoint-decoder", action="store_true",
                         help="Recompute language decoder activations during backward to reduce training memory.")
     parser.add_argument("--epochs", type=int, default=3)
