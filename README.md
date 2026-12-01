@@ -69,7 +69,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 train.py \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-全局 batch 为 32，跨卡共享候选，同一目标图在 batch 中重复出现时合并其概率质量。各数据集的 `train/full/` 保存 `adapter.pt`、训练断点、逐步损失和 `loss.png`。
+全局 batch 为 32，跨卡共享候选，重复目标共享概率质量。`train/full/` 保存权重、断点、`history.json` 和损失曲线 `loss.png`。`mechanism.png` 在同一批样本上比较原始视觉特征与变换后特征到目标的匹配损失，并显示相对改变量。正的匹配增益表示这一批预测特征更接近目标。
 
 ### 3. 评测微调后的模型
 
@@ -83,7 +83,9 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 evaluate.py \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-各数据集的 `eval/full/val/all/` 保存 `metrics.json` 和终端同款 `comparison.md`。仅 LoRA 对照将步骤 2、3 的 `--mode full` 改为 `--mode lora`。消融视觉监督时，两步均用 `--run no_alignment`，训练时设 `--align-weight 0`。中断后重跑原命令即可续跑，传入 `--clean` 可重建当前阶段的产物。
+各数据集的 `eval/full/val/all/` 保存 `metrics.json`、`comparison.md` 和 `retrieval_examples.png`。样例图展示固定查询的参考图、修改文本、目标图、检索第一名和目标名次。有同设置基线时，图中并排列出微调前后的第一名。
+
+仅 LoRA 对照将步骤 2、3 的 `--mode full` 改为 `--mode lora`。消融视觉监督时，两步均用 `--run no_alignment`，训练时设 `--align-weight 0`。中断后重跑原命令即可续跑，传入 `--clean` 可重建当前阶段的产物。
 
 ## 对照论文
 

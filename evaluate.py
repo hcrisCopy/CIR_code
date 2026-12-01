@@ -12,6 +12,7 @@ from model import CIRModel
 from report import CIRR_COUNTS, comparison, matching_native, saved_official
 from runtime import (arguments, atomic_file, distributed, experiment_dir, read_json, run_config,
                      save_tensor, stage_directory, synchronize, write_json)
+from visualize_retrieval import write_retrieval_examples
 
 
 LABELS = {"base": "Qwen3-VL-Embedding-2B", "lora": "Qwen3-VL-Embedding-2B + LoRA",
@@ -128,10 +129,14 @@ def write_results(bench, mode, records, path):
             print(f"CIRR submissions: {path / global_file} and {path / subset_file}", flush=True)
             print(f"Record server percentages using python report.py --run-dir {path} "
                   "--global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3", flush=True)
-    table = comparison(bench.dataset, bench.split, metrics, label, partial, native=matching_native(path))
+    native = matching_native(path)
+    table = comparison(bench.dataset, bench.split, metrics, label, partial, native=native)
     with atomic_file(path / "comparison.md", "w") as handle:
         handle.write(table)
     print(table, flush=True)
+    if bench.split == "val":
+        native_dir = path.parents[2] / "base" / bench.split / path.name if native is not None else None
+        write_retrieval_examples(bench, mode, records, path / "retrieval_examples.png", native_dir)
 
 
 def evaluate(args, rank, world, device):
@@ -142,7 +147,7 @@ def evaluate(args, rank, world, device):
     scope = f"first-{args.limit}" if args.limit else "all"
     path = experiment / "eval" / args.mode / args.split / scope
     config = run_config(args, bench, rank, ("evaluate.py", "model.py", "method.py", "data.py",
-                                            "metrics.py", "report.py", "runtime.py"))
+                                            "metrics.py", "report.py", "runtime.py", "visualize_retrieval.py"))
     adapter = None
     model_args = {"mode": args.mode}
     if args.mode != "base":

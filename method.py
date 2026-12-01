@@ -96,14 +96,22 @@ class VisualEdit(nn.Module):
         self, eos: Tensor, text: Tensor, text_mask: Tensor, visual: Tensor, visual_mask: Tensor
     ) -> tuple[Tensor, Tensor]:
         """Return the updated EOS [B,H] and predicted visual tokens [B,N,D]."""
+        updated, predicted, _ = self.edit_with_reference(eos, text, text_mask, visual, visual_mask)
+        return updated, predicted
+
+    def edit_with_reference(
+        self, eos: Tensor, text: Tensor, text_mask: Tensor, visual: Tensor, visual_mask: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Also expose the inherited state for paired comparisons without another projection."""
         if text.ndim != 3 or text.shape[:2] != text_mask.shape or text_mask.dtype != torch.bool:
             raise ValueError("Edit text requires [batch, tokens, features] and a matching bool mask")
         _check_tokens(visual, visual_mask, "reference image")
         intent = self.intent_reader(eos, text, text_mask)
-        predicted = self.transform(self._project(visual), intent)
+        reference = self._project(visual)
+        predicted = self.transform(reference, intent)
         query = self.eos_query(F.layer_norm(eos, (eos.size(-1),)))
         readout = _read_tokens(query, self.state_key(predicted), self.state_value(predicted), visual_mask)
-        return eos + self.eos_update(readout), predicted
+        return eos + self.eos_update(readout), predicted, reference
 
     @torch.no_grad()
     def target(self, visual: Tensor) -> Tensor:
@@ -118,6 +126,19 @@ class VisualEdit(nn.Module):
         target_mask: Tensor,
         temperature: float = 0.07,
     ) -> Tensor:
+        loss, _ = VisualEdit.alignment_metrics(predicted, predicted_mask, target, target_mask, temperature)
+        return loss
+
+    @staticmethod
+    def alignment_metrics(
+        predicted: Tensor,
+        predicted_mask: Tensor,
+        target: Tensor,
+        target_mask: Tensor,
+        temperature: float = 0.07,
+        *,
+        reference: Tensor | None = None,
+    ) -> tuple[Tensor, dict[str, Tensor]]:
         """Two-way soft Chamfer matching in cosine space, weighted equally per pair.
 
         Adapted from PyTorch3D's two directed mean reductions in its Chamfer loss.
@@ -138,9 +159,21 @@ class VisualEdit(nn.Module):
             return distance.sum(-1) / source_mask.sum(-1)
 
         with torch.autocast(device_type=predicted.device.type, enabled=False):
-            query_features = F.normalize(predicted.float(), dim=-1)
-            target_features = F.normalize(target.detach().float(), dim=-1)
-            scores = torch.bmm(query_features, target_features.transpose(1, 2)) / temperature
-            forward = directed(scores, predicted_mask, target_mask)
-            backward = directed(scores.transpose(1, 2), target_mask, predicted_mask)
-            return (0.5 * (forward + backward)).mean()
+            target_keys = F.normalize(target.detach().float(), dim=-1).transpose(1, 2)
+
+            def match(states: Tensor) -> Tensor:
+                scores = torch.bmm(F.normalize(states.float(), dim=-1), target_keys) / temperature
+                forward = directed(scores, predicted_mask, target_mask)
+                backward = directed(scores.transpose(1, 2), target_mask, predicted_mask)
+                return (0.5 * (forward + backward)).mean()
+
+            loss = match(predicted)
+            metrics = {}
+            if reference is not None:
+                with torch.no_grad():
+                    # One Frobenius norm ratio per image, excluding padded tokens.
+                    delta_sq = (predicted - reference).square().sum(-1).masked_fill(~predicted_mask, 0)
+                    ref_sq = reference.square().sum(-1).masked_fill(~predicted_mask, 0)
+                    metrics["relative_visual_edit"] = (delta_sq.sum(-1) / ref_sq.sum(-1)).sqrt().mean()
+                    metrics["inherited_visual"] = match(reference)
+            return loss, metrics

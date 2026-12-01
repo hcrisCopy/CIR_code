@@ -186,13 +186,14 @@ class CIRModel(nn.Module):
         return TokenLayout(terminal.to(device), TokenSpan.from_bounds(image_end - visual_count, visual_count, device),
                            TokenSpan.from_bounds(edit_start, edit_count, device))
 
-    def _encode(self, image_paths, edits=None, supervise_target=False):
+    def _encode(self, image_paths, edits=None, supervise_target=False, collect_reference=False):
         inputs, layout = self._inputs(image_paths, edits)
         rows = torch.arange(len(image_paths), device=self.backbone.device)
         state = None
+        reference = None
 
         def intervene(module, args):
-            nonlocal state
+            nonlocal state, reference
             # This is the INPUT of block l+1, so early Qwen DeepStack additions
             # following block l have already been incorporated, even for l=1..3.
             hidden = args[0]
@@ -200,10 +201,12 @@ class CIRModel(nn.Module):
             if supervise_target:
                 state = self.editor.target(visual)
                 return None
-            updated, state = self.editor.edit(
+            updated, state, inherited = self.editor.edit_with_reference(
                 hidden[rows, layout.terminal].float(), layout.edit.read(hidden), layout.edit.valid,
                 visual, layout.visual.valid,
             )
+            if collect_reference:
+                reference = inherited.detach()
             rewritten = hidden.clone()
             rewritten[rows, layout.terminal] = updated.to(hidden.dtype)
             return (rewritten, *args[1:])
@@ -221,7 +224,7 @@ class CIRModel(nn.Module):
         pooled = output.last_hidden_state[rows, layout.terminal]
         # Qwen normalizes the native output dtype. Promote afterwards so the
         # retrieval dot product and InfoNCE accumulate in FP32 in every mode.
-        return F.normalize(pooled, dim=-1).float(), state, layout.visual.valid
+        return F.normalize(pooled, dim=-1).float(), state, layout.visual.valid, reference
 
     def encode_query(self, image_paths, edits):
         return self._encode(image_paths, edits)[0]
@@ -229,10 +232,15 @@ class CIRModel(nn.Module):
     def encode_gallery(self, image_paths):
         return self._encode(image_paths)[0]
 
-    def forward(self, reference_paths, edits, target_paths):
-        query, prediction, query_mask = self._encode(reference_paths, edits)
-        target, supervision, target_mask = self._encode(target_paths, supervise_target=self.editor is not None)
+    def forward(self, reference_paths, edits, target_paths, *, diagnostics=False):
+        query, prediction, query_mask, reference = self._encode(reference_paths, edits, collect_reference=diagnostics)
+        target, supervision, target_mask, _ = self._encode(target_paths, supervise_target=self.editor is not None)
         alignment = query.new_zeros(())
+        metrics = {}
         if self.editor is not None:
-            alignment = self.editor.alignment(prediction, query_mask, supervision, target_mask)
+            alignment, metrics = self.editor.alignment_metrics(
+                prediction, query_mask, supervision, target_mask, reference=reference,
+            )
+        if diagnostics:
+            return query, target, alignment, metrics
         return query, target, alignment

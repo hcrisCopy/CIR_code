@@ -37,19 +37,42 @@ def plot_history(history, path):
     matplotlib.use("Agg")
     from matplotlib import pyplot as plt
 
+    def save(figure, destination):
+        figure.tight_layout()
+        with atomic_file(destination, "wb") as stream:
+            figure.savefig(stream, format="png", dpi=150)
+        plt.close(figure)
+
     fig, ax = plt.subplots(figsize=(7, 4))
     # Plot short-window means so large training runs remain legible.
     width = max(1, len(history) // 160)
+    points = [history[i:i + width] for i in range(0, len(history), width)]
     for key in ("loss", "InfoNCE", "visual"):
-        points = [history[i:i + width] for i in range(0, len(history), width)]
         ax.plot([p[-1]["step"] for p in points],
-                [sum(row[key] for row in p) / len(p) for p in points], label=key)
+                [sum(row[key] for row in p) / len(p) for p in points], label=key,
+                marker="o" if len(points) == 1 else None)
     ax.set(xlabel="Optimizer step", ylabel="Loss")
     ax.legend()
-    fig.tight_layout()
-    with atomic_file(path, "wb") as stream:
-        fig.savefig(stream, format="png", dpi=150)
-    plt.close(fig)
+    save(fig, path)
+
+    sampled = [row for row in history if "inherited_visual" in row]
+    if sampled:
+        steps = [row["step"] for row in sampled]
+        fig, (alignment, gain, magnitude) = plt.subplots(3, 1, figsize=(7, 6.8), sharex=True)
+        for key, label, color, style in (("inherited_visual", "Inherited reference", "#777777", "--"),
+                                         ("visual", "Edited prediction", "#176a9d", "-")):
+            alignment.plot(steps, [r[key] for r in sampled], label=label, color=color,
+                           linestyle=style, marker="o", markersize=3)
+        alignment.set(title="Visual states matched to the same target", ylabel="Matching loss (lower is better)")
+        alignment.legend()
+        gain.axhline(0, color="#888888", linewidth=0.8)
+        gain.plot(steps, [r["visual_gain"] for r in sampled], color="#237749", marker="o", markersize=3)
+        gain.set(ylabel="Inherited − edited loss")
+        magnitude.plot(steps, [100 * r["relative_visual_edit"] for r in sampled],
+                       color="#a34621", marker="o", markersize=3)
+        magnitude.set(xlabel="Training step (before update)", ylabel="Edit / reference norm (%)")
+        magnitude.set_ylim(bottom=0)
+        save(fig, path.with_name("mechanism.png"))
 
 
 def train(args, rank, world, device):
@@ -109,6 +132,7 @@ def train(args, rank, world, device):
                   f"global batch={batch}, per GPU={batch // world} | resume step={start_step}/{total} | "
                   f"each epoch cycles {per_epoch * batch - n} shuffled samples to fill the final batch",
                   flush=True)
+            print(f"rank 0 GPU={torch.cuda.get_device_name(device)} | world size={world} | output={path}", flush=True)
         target_index = {image_id: i for i, image_id in enumerate(bench.image_paths)}
         for epoch in range(start_step // per_epoch, args.epochs):
             order = torch.randperm(n, generator=torch.Generator().manual_seed(42 + epoch)).tolist()
@@ -123,28 +147,46 @@ def train(args, rank, world, device):
                 local = rows[rank * local_size:(rank + 1) * local_size]
                 ids = torch.tensor([target_index[q.target] for q in rows], device=device)
                 optimizer.zero_grad(set_to_none=True)
-                query, target, visual = network(
+                checkpoint_step = step % args.save_every == 0 or k + 1 == per_epoch
+                diagnose = model.editor is not None and (step == 1 or checkpoint_step)
+                outputs = network(
                     [bench.image_paths[q.reference] for q in local],
                     [q.caption for q in local],
                     [bench.image_paths[q.target] for q in local],
+                    diagnostics=diagnose,
                 )
+                query, target, visual = outputs[:3]
                 retrieval = contrastive_loss(query, target, ids, rank, world, args.temperature)
                 loss = retrieval + args.align_weight * visual
-                values = torch.stack((loss, retrieval, visual)).detach()
+                metrics = {"loss": loss, "InfoNCE": retrieval, "visual": visual}
+                if diagnose:
+                    metrics.update(outputs[3])
+                values = torch.stack([value.detach() for value in metrics.values()])
                 if world > 1:
                     dist.all_reduce(values)
                     values /= world
                 if not torch.isfinite(values).all():
-                    raise FloatingPointError(f"Non-finite loss at step {step}: {values.tolist()}")
+                    raise FloatingPointError(f"Non-finite training metric at step {step}: "
+                                             f"{dict(zip(metrics, values.tolist()))}")
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                learning_rates = schedule.get_last_lr()
                 optimizer.step()
                 schedule.step()
                 if rank == 0:
-                    overall, nce, alignment = values.tolist()
-                    history.append(dict(step=step, epoch=epoch + 1, loss=overall, InfoNCE=nce, visual=alignment))
-                    progress.set_postfix(loss=f"{overall:.3f}", nce=f"{nce:.3f}", visual=f"{alignment:.3f}")
-                if step % args.save_every == 0 or k + 1 == per_epoch:
+                    row = dict(zip(metrics, values.tolist()))
+                    row.update(step=step, epoch=epoch + 1, grad_norm=grad_norm.item(), lora_lr=learning_rates[0])
+                    if model.editor is not None:
+                        row["editor_lr"] = learning_rates[1]
+                    if diagnose:
+                        row["visual_gain"] = row["inherited_visual"] - row["visual"]
+                        tqdm.write(f"step={step} | same-target matching loss: inherited={row['inherited_visual']:.5f}, "
+                                   f"predicted={row['visual']:.5f}, gain={row['visual_gain']:+.5f} | "
+                                   f"edit/reference norm={row['relative_visual_edit']:.3%}")
+                    history.append(row)
+                    progress.set_postfix(loss=f"{row['loss']:.3f}", nce=f"{row['InfoNCE']:.3f}",
+                                         visual=f"{row['visual']:.3f}", grad=f"{row['grad_norm']:.3f}")
+                if checkpoint_step:
                     local_rng = (torch.get_rng_state(), torch.cuda.get_rng_state(device))
                     states = [None] * world
                     if world > 1:
@@ -155,6 +197,10 @@ def train(args, rank, world, device):
                         save_tensor(resume, dict(step=step, weights=model.adapter_state(), rng=states,
                                                  optimizer=optimizer.state_dict(), scheduler=schedule.state_dict(),
                                                  history=history))
+                        write_json(path / "history.json", history)
+                        if k + 1 == per_epoch and step < total:
+                            plot_history(history, path / "loss.png")
+                        tqdm.write(f"Saved step {step}/{total} | {resume} | {path / 'history.json'}")
         if rank == 0:
             # A completed run can regenerate missing side products from the final checkpoint.
             if start_step != total or not (path / "adapter.pt").is_file():
@@ -163,7 +209,10 @@ def train(args, rank, world, device):
                                                       weights=model.adapter_state(), step=total))
             write_json(path / "history.json", history)
             plot_history(history, path / "loss.png")
-            print(f"Saved {path / 'adapter.pt'} | {path / 'loss.png'}", flush=True)
+            figures = [path / "loss.png"]
+            if any("inherited_visual" in row for row in history):
+                figures.append(path / "mechanism.png")
+            print("Saved " + " | ".join(str(p) for p in (path / "adapter.pt", *figures)), flush=True)
 
 
 def main():

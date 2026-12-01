@@ -28,6 +28,7 @@ def rank_query(query: Query, image_ids: Sequence[str], scores: torch.Tensor,
     if query.target is not None:
         target_rank = int(ranks[index[query.target]])
         record["global_rank"] = target_rank
+        record["global_top1"] = image_ids[int(order[0])]
         if query.category == "cirr":
             group = [index[m] for m in query.group if m != query.reference]
             record["subset_rank"] = 1 + int((ranks[group] < target_rank).sum())
