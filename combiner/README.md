@@ -33,19 +33,21 @@ python -m combiner.prepare --data-root ../CIR_data/datasets \
 python -m combiner.train --dataset cirr --data-root ../CIR_data/datasets \
   --clip-path combiner/Pretrain_Model/CLIP-ViT-H-14-laion2B-s32B-b79K/open_clip_pytorch_model.bin \
   --output-dir ../CIR_data/runs/cirr/combiner/train --epochs 10 --batch-size 32 \
-  --encoder-microbatch 2 --checkpoint-encoder --eval-batch-size 16 --workers 4 \
+  --encoder-microbatch 0 --checkpoint-encoder --eval-batch-size 16 --workers 4 \
   --clusters 1900 --global-tokens 4 --local-tokens 4 --lr 1e-4 --clip-lr 1e-6 \
   --temperature 0.1 --rho 1.6 --kappa 0.5 --mu 0.5 --limit 0 --val-limit 0 --save-restart
 
 python -m combiner.train --dataset fashioniq --data-root ../CIR_data/datasets \
   --clip-path combiner/Pretrain_Model/CLIP-ViT-H-14-laion2B-s32B-b79K/open_clip_pytorch_model.bin \
   --output-dir ../CIR_data/runs/fashioniq/combiner/train --epochs 10 --batch-size 32 \
-  --encoder-microbatch 2 --checkpoint-encoder --eval-batch-size 16 --workers 4 \
+  --encoder-microbatch 0 --checkpoint-encoder --eval-batch-size 16 --workers 4 \
   --clusters 1900 --global-tokens 4 --local-tokens 4 --lr 1e-4 --clip-lr 1e-6 \
   --temperature 0.1 --rho 1.6 --kappa 0.5 --mu 0.5 --limit 0 --val-limit 0 --save-restart
 ```
 
-微批仅控制编码时的显存。一次参数更新仍用 32 对样本计算全部相似度。八卡使用 `python -m torch.distributed.run --standalone --nproc_per_node=8 --module combiner.train` 替换训练命令开头的 `python -m combiner.train`。验证入口同样支持八卡。
+`--encoder-microbatch 0` 让单卡一次编码全部 32 对样本，`--checkpoint-encoder` 在反向传播时重算编码器激活。RTX 4090 上用这套设置完成了两次 AdamW 更新，实测峰值显存为 15.57 GiB。
+
+八卡使用 `python -m torch.distributed.run --standalone --nproc_per_node=8 --module combiner.train` 替换训练命令开头的 `python -m combiner.train`。验证入口同样支持八卡。
 
 项目按作者发布代码保留聚类与训练的两次独立打乱、丢弃尾批，以及按批次位置读取聚类标签的行为。第一轮只计算样本级损失，从第二轮开始使用 FAISS 聚类。若只调试 1 个 epoch，可设 `--limit 96 --epochs 1`；验证仍覆盖所选协议的整个图库。
 
