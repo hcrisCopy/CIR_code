@@ -129,11 +129,11 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 看 `../CIR_data/runs/fashioniq/main/eval/plain_lora_all_linear/val/all/comparison.md`。同一 `main` 下已有匹配的 base 结果时，`Run − native (pp)` 逐列给出 Dress、Shirt、Tops & Tees 和三类平均 R@10、R@50 的变化（百分点）。
 
-**CIRR**　训练完成后导出 test1。
+**CIRR**　训练时开启解码层激活重算，保留全局 32 对样本计算 InfoNCE。训练完成后导出 test1。
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
-  --dataset cirr --mode plain_lora --lora-targets all-linear --run main --limit 0 --epochs 3 --global-batch 32 --encoder-microbatch 4 \
+  --dataset cirr --mode plain_lora --lora-targets all-linear --run main --limit 0 --epochs 3 --global-batch 32 --encoder-microbatch 4 --checkpoint-decoder \
   --lora-rank 8 --lora-alpha 16 --lora-lr 2e-5 --temperature 0.05 --warmup-ratio 0.05 --save-every 50 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
@@ -146,7 +146,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 权重、续训断点和 InfoNCE 曲线在 `../CIR_data/runs/<dataset>/main/train/plain_lora_all_linear/`。中断后重跑原命令即可。若要训练或评测旧的全 28 层四投影配置，把训练、评测命令都改为 `--lora-targets attention`，产物沿用原 `plain_lora/` 目录。
 
-单卡把进程数改为 1，保持全局 batch 为 32。显存紧张时，训练命令加 `--checkpoint-decoder`，并把 `--encoder-microbatch` 调小。
+单卡把进程数改为 1，保持全局 batch 为 32。FashionIQ 显存紧张时也可加 `--checkpoint-decoder`。开启重算后若仍超显存，把 `--encoder-microbatch` 从 4 调到 2。
 
 ### 3. 训练 LoRA 和三个模块
 
