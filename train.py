@@ -10,7 +10,8 @@ from tqdm import tqdm
 from data import load_split
 from gradient_cache import cached_backward, contrastive_loss
 from model import CIRModel
-from plain_lora import PlainLoRA
+from plain_lora import PlainLoRA, adapter_stage, add_lora_targets
+from checkpoint_compat import compatible_training_config
 from runtime import (arguments, atomic_file, distributed, experiment_dir, run_config,
                      save_tensor, stage_directory, write_json)
 
@@ -60,7 +61,7 @@ def plot_history(history, path):
 
 
 def train(args, rank, world, device):
-    path = experiment_dir(args) / "train" / args.mode
+    path = experiment_dir(args) / "train" / adapter_stage(args)
     batch = args.global_batch
     if batch < 2 or batch % world:
         raise ValueError("--global-batch must be >= 2 and divisible by the number of GPUs.")
@@ -82,6 +83,7 @@ def train(args, rank, world, device):
     model_args = dict(mode=args.mode, lora_rank=args.lora_rank, lora_alpha=args.lora_alpha)
     sources = ["train.py", "model.py", "method.py", "data.py", "runtime.py", "gradient_cache.py"]
     if plain:
+        model_args["lora_targets"] = args.lora_targets
         sources.append("plain_lora.py")
     else:
         model_args.update(layer=args.layer, visual_dim=args.visual_dim, rank=args.rank)
@@ -90,6 +92,8 @@ def train(args, rank, world, device):
         for key in ("layer", "visual_dim", "rank", "editor_lr", "align_weight"):
             del config[key]
     config["world_size"] = world
+    if rank == 0 and not args.clean and (path / "config.json").is_file():
+        config = compatible_training_config(config, path / "config.json")
     with stage_directory(path, config, args.clean, rank):
         model_class = PlainLoRA if plain else CIRModel
         model = model_class(args.model_path, **model_args).to(device)
@@ -236,6 +240,7 @@ def train(args, rank, world, device):
 def main():
     parser = arguments(__doc__)
     parser.add_argument("--mode", choices=["full", "lora", "plain_lora"], default="full")
+    add_lora_targets(parser)
     parser.add_argument("--layer", type=int, default=14, help="1-based decoder block after which to intervene.")
     parser.add_argument("--visual-dim", type=int, default=256)
     parser.add_argument("--rank", type=int, default=16, help="Rank of the visual transformation.")

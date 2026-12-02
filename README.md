@@ -112,39 +112,41 @@ FashionIQ 验证分数保存在 `../CIR_data/runs/fashioniq/main/eval/base/val/a
 
 ### 2. 普通 LoRA + InfoNCE 微调
 
-在 `CIR_code/` 下运行。给语言解码器全部 28 层的 Q/K/V/O 加 LoRA（秩 8、alpha 16），冻结视觉编码器和原始权重。查询和图库共用一套 LoRA，只用查询到目标图的 InfoNCE 训练。每步全局 32 对，跨卡共享候选。两个数据集各保存一份第 3 轮结束时的权重。
+在 `CIR_code/` 下运行。默认给语言解码器全部 28 层的 Q/K/V/O 和 Gate/Up/Down 加 LoRA，共 196 处，秩 8、alpha 16，训练 8,716,288 个参数。视觉编码器和原始权重冻结。查询和图库共享 LoRA，每步用全局 32 对样本计算查询到目标图的 InfoNCE。两个数据集分别训练 3 轮。[ms-swift 同系列 embedding 微调示例](https://github.com/modelscope/ms-swift/blob/main/examples/train/embedding/qwen3/qwen3_vl_emb.sh)
 
 **FashionIQ**　训练完成后评测 val，与步骤 1 的 base 比较。
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
-  --dataset fashioniq --mode plain_lora --run main --limit 0 --epochs 3 --global-batch 32 --encoder-microbatch 4 \
+  --dataset fashioniq --mode plain_lora --lora-targets all-linear --run main --limit 0 --epochs 3 --global-batch 32 --encoder-microbatch 4 \
   --lora-rank 8 --lora-alpha 16 --lora-lr 2e-5 --temperature 0.05 --warmup-ratio 0.05 --save-every 50 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset fashioniq --split val --mode plain_lora --run main --limit 0 --batch-size 8 \
+  --dataset fashioniq --split val --mode plain_lora --lora-targets all-linear --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-看 `../CIR_data/runs/fashioniq/main/eval/plain_lora/val/all/comparison.md`。同一 `main` 下已有匹配的 base 结果时，`Run − native (pp)` 逐列给出 Dress、Shirt、Tops & Tees 和三类平均 R@10、R@50 的变化（百分点）。
+看 `../CIR_data/runs/fashioniq/main/eval/plain_lora_all_linear/val/all/comparison.md`。同一 `main` 下已有匹配的 base 结果时，`Run − native (pp)` 逐列给出 Dress、Shirt、Tops & Tees 和三类平均 R@10、R@50 的变化（百分点）。
 
 **CIRR**　训练完成后导出 test1。
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
-  --dataset cirr --mode plain_lora --run main --limit 0 --epochs 3 --global-batch 32 --encoder-microbatch 4 \
+  --dataset cirr --mode plain_lora --lora-targets all-linear --run main --limit 0 --epochs 3 --global-batch 32 --encoder-microbatch 4 \
   --lora-rank 8 --lora-alpha 16 --lora-lr 2e-5 --temperature 0.05 --warmup-ratio 0.05 --save-every 50 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset cirr --split test1 --mode plain_lora --run main --limit 0 --batch-size 8 \
+  --dataset cirr --split test1 --mode plain_lora --lora-targets all-linear --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-从 `../CIR_data/runs/cirr/main/eval/plain_lora/test1/all/` 下载 `recall.json` 和 `recall_subset.json`，手动提交 CIRR 官网。按步骤 5 登记返回的分数后，查看同目录的 `comparison.md`。
+从 `../CIR_data/runs/cirr/main/eval/plain_lora_all_linear/test1/all/` 下载 `recall.json` 和 `recall_subset.json`，手动提交 CIRR 官网。按步骤 5 登记返回的分数后，查看同目录的 `comparison.md`。
 
-权重、续训断点和 InfoNCE 曲线在 `../CIR_data/runs/<dataset>/main/train/plain_lora/`。中断后重跑原命令即可。单卡把进程数改为 1，保持全局 batch 为 32。显存紧张时，训练命令加 `--checkpoint-decoder`，并把 `--encoder-microbatch` 调小。
+权重、续训断点和 InfoNCE 曲线在 `../CIR_data/runs/<dataset>/main/train/plain_lora_all_linear/`。中断后重跑原命令即可。若要训练或评测旧的全 28 层四投影配置，把训练、评测命令都改为 `--lora-targets attention`，产物沿用原 `plain_lora/` 目录。
+
+单卡把进程数改为 1，保持全局 batch 为 32。显存紧张时，训练命令加 `--checkpoint-decoder`，并把 `--encoder-microbatch` 调小。
 
 ### 3. 训练 LoRA 和三个模块
 
@@ -194,7 +196,7 @@ FashionIQ 的 `../CIR_data/runs/fashioniq/main/eval/full/val/all/` 保存 `metri
 python report.py --run-dir ../CIR_data/runs/cirr/main/eval/base/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 
-python report.py --run-dir ../CIR_data/runs/cirr/main/eval/plain_lora/test1/all \
+python report.py --run-dir ../CIR_data/runs/cirr/main/eval/plain_lora_all_linear/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 
 python report.py --run-dir ../CIR_data/runs/cirr/main/eval/full/test1/all \

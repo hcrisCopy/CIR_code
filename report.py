@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 
+from checkpoint_compat import ATTENTION_ADAPTER_REVISIONS
 from metrics import PROTOCOL
 from runtime import atomic_file, digest_file, read_json, write_json
 
@@ -80,7 +81,7 @@ def comparison(dataset, split, result, method_label, partial=False, native=None,
             delta = [x - y if x is not None and y is not None else None
                      for x, y in zip(observed, base_scores)]
             row("Run − native (pp)", local_split, delta, "+.2f")
-    elif method_label == "Plain LoRA + InfoNCE":
+    elif method_label.startswith("Plain LoRA + InfoNCE"):
         notes.append("For the native comparison, use a matching base evaluation in the same run, split and scope."
                      + (" Record its official scores too." if split == "test1" else ""))
     if method_label != "COMBINER":
@@ -168,7 +169,7 @@ def saved_official(run_dir, *, strict=True):
     return result
 
 
-def same_retrieval_source(left, right):
+def same_retrieval_source(left, right, *, old_attention=False):
     """Compare numerical source identities across compatible evaluator revisions."""
     if not isinstance(left, dict) or not isinstance(right, dict) or set(left) != set(right):
         return False
@@ -181,12 +182,16 @@ def same_retrieval_source(left, right):
         "bf59207b979ea715a0b56c3b25a5d9aec317842bc7c8e0d413f8c40502a152c5",
         "16a0f56467c7458c8da229e14fb3cebb3eb9f1868b2d379281c3f83928d4dbc6",
         "aa60f37588eeb438a943ca0a0fd886fcb65f9674e47573ab9a1a407eff3b4f55",
+        "d5321c0bff142575d2097c8ab0a1356676877f565b4bbe4843bb08fc8608c76a",
     }
     a, b = left["evaluate.py"], right["evaluate.py"]
     same_evaluator = a == b or {a, b} <= report_only_revisions
     # Both output modules consume rankings only after the scoring and shard writes are complete.
-    output_only = {"report.py", "visualize_retrieval.py"}
-    return same_evaluator and all(left[k] == right[k] for k in left if k != "evaluate.py" and k not in output_only)
+    numerical_files = left.keys() - {"evaluate.py", "report.py", "visualize_retrieval.py"}
+    if old_attention and (left.get("plain_lora.py"), right.get("plain_lora.py")) == ATTENTION_ADAPTER_REVISIONS:
+        # For this migration the explicit attention path selects the same modules, in the same order.
+        numerical_files.remove("plain_lora.py")
+    return same_evaluator and all(left[k] == right[k] for k in numerical_files)
 
 
 def matching_native(run_dir):

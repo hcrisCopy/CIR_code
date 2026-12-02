@@ -12,7 +12,7 @@ from data import load_split
 from gallery_cache import gallery_config, gallery_inputs, shard_file, shards, shared_gallery
 from metrics import PROTOCOL, cirr_submission, normalized_features, rank_query, scope_signature, summarize
 from model import CIRModel
-from plain_lora import PlainLoRA
+from plain_lora import PlainLoRA, adapter_stage, add_lora_targets
 from report import CIRR_COUNTS, matched_combiner, matching_native, render_report, same_retrieval_source
 from runtime import (arguments, distributed, experiment_dir, read_json, run_config,
                      stage_directory, synchronize, write_json)
@@ -89,14 +89,19 @@ def write_results(bench, mode, records, path, context, reproduced):
 
 
 def evaluate(args, rank, world, device):
+    stage = adapter_stage(args)
     if args.batch_size < 1:
         raise ValueError("--batch-size must be positive.")
     bench = load_split(args.data_root, args.dataset, args.split, args.limit, rank == 0)
     experiment = experiment_dir(args)
     scope = f"first-{args.limit}" if args.limit else "all"
-    path = experiment / "eval" / args.mode / args.split / scope
+    stage_dir = experiment / "eval" / stage / args.split
+    path = stage_dir / scope
     if rank == 0:
-        context = {"dataset": bench.dataset, "split": bench.split, "method_label": LABELS[args.mode],
+        label = LABELS[args.mode]
+        if args.mode == "plain_lora" and args.lora_targets == "all-linear":
+            label += " (all-linear)"
+        context = {"dataset": bench.dataset, "split": bench.split, "method_label": label,
                    "partial": len(bench.queries) < bench.total_queries, "protocol": PROTOCOL,
                    "scope_sha256": scope_signature(bench), "queries": len(bench.queries)}
         reproduced = matched_combiner(args.combiner_metrics, context, path)
@@ -114,7 +119,7 @@ def evaluate(args, rank, world, device):
     adapter = None
     model_args = {"mode": args.mode}
     if args.mode != "base":
-        checkpoint = experiment / "train" / args.mode / "adapter.pt"
+        checkpoint = experiment / "train" / stage / "adapter.pt"
         # Hash exactly the bytes loaded, even if another process publishes a new checkpoint.
         payload = checkpoint.read_bytes()
         config["adapter_sha256"] = hashlib.sha256(payload).hexdigest()
@@ -123,6 +128,11 @@ def evaluate(args, rank, world, device):
         model_args = adapter["model_args"]
         if (adapter["dataset"], model_args["mode"]) != (args.dataset, args.mode):
             raise ValueError(f"Adapter dataset/mode differs from the requested run: {checkpoint}")
+        if args.mode == "plain_lora":
+            # The original plain_lora checkpoints used attention projections exclusively.
+            targets = model_args.setdefault("lora_targets", "attention")
+            if targets != args.lora_targets:
+                raise ValueError(f"{checkpoint} uses {targets!r} projections, requested {args.lora_targets!r}.")
         if rank == 0 and adapter["base_model"] != config["base_model"]:
             raise ValueError(f"Base model files differ from those used to train {checkpoint}.")
     if rank == 0:
@@ -131,10 +141,14 @@ def evaluate(args, rank, world, device):
         config["inputs"] = hashlib.sha256((config["inputs"] + image_signature).encode()).hexdigest()
         manifest = path / "config.json"
         if manifest.is_file() and not (args.clean or clean_gallery):
-            saved_source = read_json(manifest).get("source")
-            if same_retrieval_source(saved_source, config["source"]):
+            saved = read_json(manifest)
+            old_attention = (args.mode == "plain_lora" and args.lora_targets == "attention"
+                             and "lora_targets" not in saved)
+            if same_retrieval_source(saved.get("source"), config["source"], old_attention=old_attention):
                 # Resumed shards retain the source recorded when they were computed.
-                config["source"] = saved_source
+                config["source"] = saved["source"]
+                if old_attention:
+                    del config["lora_targets"]
         config["gallery"] = gallery_config(config, image_signature, device)
         if args.mode == "plain_lora":
             config["gallery"]["source"]["plain_lora.py"] = config["source"]["plain_lora.py"]
@@ -155,7 +169,7 @@ def evaluate(args, rank, world, device):
             print(model.describe(), flush=True)
             print(f"Evaluation | {bench.dataset}/{bench.split} | {subset}: {query_count}/{bench.total_queries} "
                   f"queries | full galleries: {sizes} | {world} GPU(s) | {path}", flush=True)
-        gallery_root = experiment / "eval" / args.mode / args.split / "gallery_cache"
+        gallery_root = stage_dir / "gallery_cache"
         indexed = shared_gallery(feature_bench, model, device, gallery_root, settings["gallery"],
                                  clean_gallery, rank, world)
         galleries = {}
@@ -173,6 +187,7 @@ def evaluate(args, rank, world, device):
 if __name__ == "__main__":
     parser = arguments(__doc__)
     parser.add_argument("--mode", choices=tuple(LABELS), default="base")
+    add_lora_targets(parser)
     parser.add_argument("--split", choices=("val", "test1"), default="val")
     parser.add_argument("--batch-size", type=int, default=8, help="Number of examples per GPU forward.")
     parser.add_argument("--combiner-metrics", type=Path,
