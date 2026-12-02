@@ -94,7 +94,7 @@ CIR_data/datasets/
 python check_model.py --dataset cirr --data-root ../CIR_data/datasets --model-path ../Qwen/Qwen3-VL-Embedding-2B
 ```
 
-每个阶段分别给出 FashionIQ 和 CIRR 命令，默认八卡、全量。单卡将 `--nproc_per_node=8` 改为 `--nproc_per_node=1`。小样本调试把各阶段的 `--run main --limit 0` 改为 `--run debug --limit 96`，评测仍搜索完整图库。
+每个阶段分别给出 FashionIQ 和 CIRR 命令，默认八卡、全量。单卡将 `--nproc_per_node=8` 改为 `--nproc_per_node=1`。小样本调试可用 `--run debug --limit 96`。CIRR 官网提交用 `--split test1 --limit 0`，覆盖全部 4,148 条查询。
 
 ### 1. 评测原始 2B 模型
 
@@ -104,11 +104,11 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset cirr --split val --mode base --run main --limit 0 --batch-size 8 \
+  --dataset cirr --split test1 --mode base --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-两个数据集的运行目录分别是 `../CIR_data/runs/fashioniq/main/` 和 `../CIR_data/runs/cirr/main/`。原始 Qwen 的指标保存在各自的 `eval/base/val/all/metrics.json`。
+FashionIQ 验证分数保存在 `../CIR_data/runs/fashioniq/main/eval/base/val/all/metrics.json`。CIRR 在 `../CIR_data/runs/cirr/main/eval/base/test1/all/` 生成 `recall.json`（全库）和 `recall_subset.json`（组内）。将这两个文件下载到本地，分别提交到 [CIRR 官网](https://cirr.zheyuanliu.me/how-to) 获取原始模型的测试分数。
 
 ### 2. 训练 LoRA 和三个模块
 
@@ -134,32 +134,29 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
 
 ### 3. 评测微调后的模型
 
-以下命令会自动读取同数据集 `combiner/eval/val/metrics.json`。复现结果就绪且查询、候选图库与评测协议一致时，终端连续打印 Ours 和 COMBINER 两行实测值。基线尚未生成或查询范围不同，复现行显示待测。
-
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --dataset fashioniq --split val --mode full --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset cirr --split val --mode full --run main --limit 0 --batch-size 8 \
+  --dataset cirr --split test1 --mode full --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-各数据集的 `eval/full/val/all/` 保存 Ours 的 `metrics.json`、`comparison.md` 和 `retrieval_examples.png`。样例图展示固定查询的参考图、修改文本、目标图、检索第一名和目标名次。有同设置基线时，图中并排列出微调前后的第一名。
+FashionIQ 的 `../CIR_data/runs/fashioniq/main/eval/full/val/all/` 保存 `metrics.json`、`comparison.md` 和 `retrieval_examples.png`。CIRR 的 `../CIR_data/runs/cirr/main/eval/full/test1/all/` 保存微调模型的 `recall.json` 和 `recall_subset.json`，下载这一对文件到本地，分别提交官网。
 
-使用其他目录的复现结果时，在对应评测命令末尾加 `--combiner-metrics 路径/metrics.json`。显式指定的文件必须存在并匹配本次评测。
+对比表自动读取同数据集、同划分和同查询范围的 COMBINER 结果。使用其他目录时，可用 `--combiner-metrics` 指定 FashionIQ 的 `metrics.json` 或 CIRR 的 `official_metrics.json`。
 
 仅 LoRA 对照将步骤 2、3 的 `--mode full` 改为 `--mode lora`。消融视觉监督时，两步均用 `--run no_alignment`，训练时设 `--align-weight 0`。中断后重跑原命令即可续跑。同一实验仅调整评测 `--limit` 时复用已编码的完整图库。`--clean` 重建当前查询结果，`--clean-gallery` 同时重建对应的图库缓存。
 
-### 4. 导出本方法的 CIRR 测试结果
+### 4. 登记 CIRR 官网分数
 
-在 `CIR_code/` 下执行。将输出目录中的 `recall.json` 和 `recall_subset.json` 分别提交到 CIRR 官网，拿到分数后用第二条命令登记。[CIRR 官方评测](https://cirr.zheyuanliu.me/how-to)
+拿到官网分数后，在 `CIR_code/` 下把对应命令中的占位符换成该模型的百分数。每次登记会在对应目录写入 `official_metrics.json` 并更新 `comparison.md`。
 
 ```bash
-python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset cirr --split test1 --mode full --run main --limit 0 --batch-size 8 \
-  --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
+python report.py --run-dir ../CIR_data/runs/cirr/main/eval/base/test1/all \
+  --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 
 python report.py --run-dir ../CIR_data/runs/cirr/main/eval/full/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
