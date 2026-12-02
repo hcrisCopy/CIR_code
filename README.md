@@ -205,15 +205,49 @@ python train.py --dataset cirr --cirr_path ../CIR_data/datasets/CIRR/ \
   --model_dir ../CIR_data/runs/cirr/combiner/train
 ```
 
-FashionIQ 每轮自动验证，`train.log` 按 dress、shirt、toptee 记录 R@1/10/50，`metrics_best.json` 保存最佳验证轮的分项结果。CIRR 每轮记录全库和组内召回。两套训练都会在各自的 `--model_dir` 中保存每轮权重。
+**FashionIQ 测试（val）**　作者每轮自动评测 dress、shirt、toptee，按三类平均 R@10 选最佳轮。用下面的命令查看该轮分数。
 
-**CIRR 测试**　向提交脚本传入 CIRR 训练输出目录。
+```bash
+python -m json.tool ../CIR_data/runs/fashioniq/combiner/train/metrics_best.json
+```
+
+要从权重重新评测，在 `TIP26-COMBINER/` 执行下面的命令，直接调用作者的 `test()`。本次最佳是第 3 轮，对应 `model_epoch_2.pt`（编号从 0 开始）。作者在训练结束时才写入 `best_model.pt`，其中是最后一轮的参数。
+
+```bash
+python - --dataset fashioniq --fashioniq_path ../CIR_data/datasets/FashionIQ/ \
+  --restore_file ../CIR_data/runs/fashioniq/combiner/train/model_epoch_2.pt --batch_size 32 <<'PY'
+import torch
+from train import args, load_dataset
+from test import test
+
+torch.backends.cuda.enable_flash_sdp(False)
+data = load_dataset()
+model = torch.load(args.restore_file, map_location="cuda")
+categories = ("dress", "shirt", "toptee")
+scores = {}
+for category in categories:
+    scores.update(test(args, model, data, category))
+
+print("Category    R@10   R@50")
+for category in categories:
+    print(f"{category:8}  {scores[category + '_r10']:5.2f}  {scores[category + '_r50']:5.2f}")
+averages = [sum(scores[f"{c}_r{k}"] for c in categories) / len(categories) for k in (10, 50)]
+print(f"Average   {averages[0]:5.2f}  {averages[1]:5.2f}")
+PY
+```
+
+**CIRR 测试（test1）**　CIRR 训练完成后，在 `TIP26-COMBINER/` 用作者的脚本生成官网提交文件。
 
 ```bash
 python cirr_test_submission.py ../CIR_data/runs/cirr/combiner/train
 ```
 
-脚本为目录中的各个权重导出两份 JSON。按 `train.log` 中验证集七项召回之和选定轮次，向官网分别提交该轮的 `CIRR_pred_ranks_recallmodel_epoch_N.json` 和 `CIRR_pred_ranks_recall_subsetmodel_epoch_N.json`，文件与权重同目录，`N` 从 0 开始。[作者测试脚本](https://github.com/iLearn-Lab/TIP26-COMBINER/blob/4feab4c9af99c4db6f0c24bcba4a32990806fc95/cirr_test_submission.py#L96)
+脚本离线为每个权重导出两份 JSON，保存在 `../CIR_data/runs/cirr/combiner/train/`。按 `train.log` 中验证集七项召回之和选最佳轮（文件编号 `N` 从 0 开始）。只下载该轮的两个文件到本地，手动提交到 [CIRR 官网](https://cirr.zheyuanliu.me/how-to)。
+
+| 下载文件 | 官网指标 |
+| --- | --- |
+| `CIRR_pred_ranks_recallmodel_epoch_N.json` | `recall`（全库） |
+| `CIRR_pred_ranks_recall_subsetmodel_epoch_N.json` | `recall_subset`（组内） |
 
 <details>
 <summary>CIRR 数据路径排查</summary>
