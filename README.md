@@ -195,13 +195,13 @@ python -m pip install \
 )
 ```
 
-**训练与验证**　首次创建输出目录用 `mkdir -p ../CIR_data/runs/{fashioniq,cirr}/combiner/train`。数据路径保留末尾的 `/`。
+**训练与验证**　`train_combiner.py` 按论文参数启动作者的 `train.py`，默认 batch 32、10 轮，可用 `--batch_size` 和 `--num_epochs` 覆盖。首次创建输出目录用 `mkdir -p ../CIR_data/runs/{fashioniq,cirr}/combiner/train`。数据路径保留末尾的 `/`。
 
 ```bash
-python train.py --dataset fashioniq --fashioniq_path ../CIR_data/datasets/FashionIQ/ \
+python ../CIR_code/train_combiner.py --dataset fashioniq --fashioniq_path ../CIR_data/datasets/FashionIQ/ \
   --model_dir ../CIR_data/runs/fashioniq/combiner/train
 
-python train.py --dataset cirr --cirr_path ../CIR_data/datasets/CIRR/ \
+python ../CIR_code/train_combiner.py --dataset cirr --cirr_path ../CIR_data/datasets/CIRR/ \
   --model_dir ../CIR_data/runs/cirr/combiner/train
 ```
 
