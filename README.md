@@ -166,7 +166,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-配对只用同参考图、不同目标且指令有明确属性冲突的训练样本。Base 还须让两条查询各自偏好自己的目标，余弦分差均超过 `--confidence-margin`。日志打印合格配对数。批次没有合格配对时，只计算检索与变化回归。
+配对限于同参考图、不同指令和不同目标。FashionIQ 要求两条指令存在可识别的属性冲突，例如同一件衣服分别要求更长和更短。CIRR 用官方六图标注，要求彼此的目标都在对方指令的候选组中。两者都要求 Base 对各自目标的余弦分数比交换目标高出 `--confidence-margin`。日志打印合格配对数。批次没有合格配对时，只计算检索与变化回归。
 
 实验目录是 `../CIR_data/runs/<dataset>/<run>/`。投影特征按层和样本范围分片保存在 `cache/semantic_features/`。缓存完成后释放 Qwen，后续训练轮次只读缓存。`train/semantic_change/` 保存 `adapter.pt`、固定基底与配对清单 `supervision.pt`、续训断点、`history.json` 和 `loss.png`。中断后重跑原命令。`--clean` 重训当前 Adapter，`--clean-cache` 重建对应的训练特征。
 

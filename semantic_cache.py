@@ -147,7 +147,7 @@ def prepare_features(args, bench, config, rank, world, device):
         identity.update(layer=args.layer, visual_dim=args.visual_dim, batch_size=args.cache_batch_size,
                         shard_width=SHARD_WIDTH, cuda=torch.version.cuda, gpu=torch.cuda.get_device_name(device),
                         source={k: config["source"][k] for k in (
-                            "model.py", "data.py", "semantic_change.py", "semantic_encoder.py", "semantic_cache.py")})
+                            "model.py", "data.py", "semantic_encoder.py", "semantic_cache.py")})
     image_names = list(dict.fromkeys(name for q in bench.queries for name in (q.reference, q.target)))
     lease = None
     if rank == 0:

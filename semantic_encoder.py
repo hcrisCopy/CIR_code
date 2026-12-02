@@ -1,10 +1,26 @@
 """Frozen Qwen readouts for semantic-change training and single-pass retrieval."""
 
 import torch
+from torch import Tensor, nn
 from torch.nn import functional as F
 
 from model import CIRModel
-from semantic_change import PlainAdapter, SemanticAdapter, fixed_projection, language_summary
+from semantic_change import PlainAdapter, SemanticAdapter
+
+
+def fixed_projection(hidden_size: int, dim: int) -> Tensor:
+    """Seeded orthonormal columns shared by all three image/text branches."""
+    if not 1 <= dim <= hidden_size:
+        raise ValueError("Projection dimension must be between one and the hidden size.")
+    matrix = torch.empty(hidden_size, dim, device="cpu", dtype=torch.float32)
+    return nn.init.orthogonal_(matrix, generator=torch.Generator(device="cpu").manual_seed(42))
+
+
+def language_summary(text: Tensor, text_mask: Tensor, eos: Tensor) -> Tensor:
+    """Give the mean edit and the contextual EOS equal weight; empty edits contain only EOS."""
+    counts = text_mask.sum(1, keepdim=True)
+    words = text.float().masked_fill(~text_mask[..., None], 0).sum(1) / counts.clamp_min(1)
+    return torch.where(counts > 0, 0.5 * (words + eos.float()), eos.float())
 
 
 class FrozenReadout(CIRModel):

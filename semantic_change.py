@@ -10,21 +10,6 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 
-def fixed_projection(hidden_size: int, dim: int) -> Tensor:
-    """Seeded orthonormal columns shared by all three image/text branches."""
-    if not 1 <= dim <= hidden_size:
-        raise ValueError("Projection dimension must be between one and the hidden size.")
-    matrix = torch.empty(hidden_size, dim, device="cpu", dtype=torch.float32)
-    return nn.init.orthogonal_(matrix, generator=torch.Generator(device="cpu").manual_seed(42))
-
-
-def language_summary(text: Tensor, text_mask: Tensor, eos: Tensor) -> Tensor:
-    """Give the mean edit and the contextual EOS equal weight; empty edits contain only EOS."""
-    counts = text_mask.sum(1, keepdim=True)
-    words = text.float().masked_fill(~text_mask[..., None], 0).sum(1) / counts.clamp_min(1)
-    return torch.where(counts > 0, 0.5 * (words + eos.float()), eos.float())
-
-
 @torch.no_grad()
 def fit_basis(reference: Tensor, language: Tensor, target: Tensor, rank: int,
               ridge: float = 0.01) -> dict[str, Tensor]:
@@ -243,10 +228,41 @@ def _edit_constraints(caption):
     return {axis: next(iter(values)) for axis, values in constraints.items() if len(values) == 1}
 
 
+def candidate_pairs(queries) -> list[tuple[int, int]]:
+    """Find distinct training edits whose annotated targets can serve as swapped negatives."""
+    groups = defaultdict(list)
+    constraints = []
+    captions = []
+    for i, query in enumerate(queries):
+        if query.target is None:
+            raise ValueError("Pair mining requires labeled training triples.")
+        groups[(query.category, query.reference)].append(i)
+        captions.append(tuple(re.findall(r"\w+", query.caption.casefold())))
+        constraints.append({} if query.category == "cirr" else _edit_constraints(query.caption))
+    candidates = []
+    for group in groups.values():
+        for a, b in combinations(group, 2):
+            qa, qb = queries[a], queries[b]
+            if qa.target == qb.target or not captions[a] or not captions[b] or captions[a] == captions[b]:
+                continue
+            if qa.category == "cirr":
+                # CIRR annotators saw the six-image set and described one unique target.
+                # Thus each swapped target must have been an actual distractor for the other edit.
+                # https://openaccess.thecvf.com/content/ICCV2021/papers/Liu_Image_Retrieval_on_Real-Life_Images_With_Pre-Trained_Vision-and-Language_Models_ICCV_2021_paper.pdf
+                supported = (len(qa.group) == len(qb.group) == 6
+                             and qb.target in qa.group and qa.target in qb.group)
+            else:
+                axes = constraints[a].keys() & constraints[b].keys()
+                supported = any(constraints[a][k] != constraints[b][k] for k in axes)
+            if supported:
+                candidates.append((a, b))
+    return candidates
+
+
 @torch.no_grad()
 def confident_pairs(queries, base_queries: Tensor, gallery_targets: Tensor,
                     margin: float = 0.02) -> list[tuple[int, int]]:
-    """Mine training rows with an explicit attribute conflict and reciprocal native preference.
+    """Require reciprocal native preference on top of independent annotation evidence.
 
     Base query and target embeddings have one row per query. The two positive
     margins verify that these labeled targets are distinguishable under the edits.
@@ -255,20 +271,7 @@ def confident_pairs(queries, base_queries: Tensor, gallery_targets: Tensor,
     if (base_queries.ndim != 2 or base_queries.shape != gallery_targets.shape
             or len(base_queries) != len(queries) or not math.isfinite(margin) or margin < 0):
         raise ValueError("Pair mining requires aligned [n,hidden] embeddings and a nonnegative margin.")
-    groups = defaultdict(list)
-    constraints = []
-    for i, query in enumerate(queries):
-        if query.target is None:
-            raise ValueError("Pair mining requires labeled training triples.")
-        groups[(query.category, query.reference)].append(i)
-        constraints.append(_edit_constraints(query.caption))
-    candidates = []
-    for group in groups.values():
-        for a, b in combinations(group, 2):
-            if queries[a].target == queries[b].target:
-                continue
-            if any(constraints[a][k] != constraints[b][k] for k in constraints[a].keys() & constraints[b].keys()):
-                candidates.append((a, b))
+    candidates = candidate_pairs(queries)
     base = F.normalize(base_queries.detach().float(), dim=-1)
     gallery = F.normalize(gallery_targets.detach().to(base), dim=-1)
     kept = []
