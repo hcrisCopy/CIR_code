@@ -14,7 +14,7 @@ from gallery_cache import gallery_config, gallery_inputs, shard_file, shards, sh
 from metrics import PROTOCOL, cirr_submission, normalized_features, rank_query, scope_signature, summarize
 from model import CIRModel
 from plain_lora import PlainLoRA, adapter_stage, add_lora_targets
-from report import (CIRR_COUNTS, SEMANTIC_MODES, SEMANTIC_SOURCES, matched_combiner, matching_native,
+from report import (CIRR_COUNTS, SR_LKA_LABELS, matched_combiner, matching_native,
                     render_report, same_retrieval_source)
 from runtime import (arguments, distributed, experiment_dir, read_json, run_config,
                      stage_directory, synchronize, write_json)
@@ -22,8 +22,7 @@ from visualize_retrieval import write_retrieval_examples
 
 
 LABELS = {"base": "Qwen3-VL-Embedding-2B", "lora": "Qwen3-VL-Embedding-2B + LoRA",
-          "plain_lora": "Plain LoRA + InfoNCE", "full": "Ours (Qwen3-VL-Embedding-2B)",
-          "frozen_adapter": "Frozen Qwen + plain adapter", "semantic_change": "Semantic change adapter"}
+          "plain_lora": "Plain LoRA + InfoNCE", "full": "Ours (Qwen3-VL-Embedding-2B)", **SR_LKA_LABELS}
 
 
 def frozen_gallery_root(experiment, split, identity, clean, rank, world):
@@ -126,9 +125,10 @@ def evaluate(args, rank, world, device):
                "metrics.py", "report.py", "runtime.py", "visualize_retrieval.py")
     if args.mode == "plain_lora":
         sources += ("plain_lora.py",)
-    elif args.mode in SEMANTIC_MODES:
-        sources += SEMANTIC_SOURCES
     config = run_config(args, bench, rank, sources)
+    if rank == 0 and args.mode in SR_LKA_LABELS:
+        from sr_lka.provenance import package_sources
+        config["source"].update(package_sources("encoder.py", "model.py"))
     clean_gallery = config.pop("clean_gallery", False)
     config.pop("combiner_metrics", None)  # A report input does not alter embeddings or rankings.
     config["protocol"] = PROTOCOL
@@ -171,16 +171,16 @@ def evaluate(args, rank, world, device):
         config["gallery"] = gallery_config(config, image_signature, device)
         if args.mode == "plain_lora":
             config["gallery"]["source"]["plain_lora.py"] = config["source"]["plain_lora.py"]
-        elif args.mode in SEMANTIC_MODES:
-            # Both external adapters inherit the unmodified native image encoder.
+        elif args.mode in SR_LKA_LABELS:
+            # All SR-LKA variants inherit the native image encoder.
             config["gallery"].update(mode="base", adapter_sha256=None)
     with stage_directory(path, config, args.clean or clean_gallery, rank):
         settings = read_json(path / "config.json")
         if adapter and settings["adapter_sha256"] != config["adapter_sha256"]:
             raise ValueError("Workers loaded different adapter revisions. Relaunch with a stable checkpoint.")
-        if args.mode in SEMANTIC_MODES:
-            from semantic_encoder import SemanticEncoder
-            encoder = SemanticEncoder
+        if args.mode in SR_LKA_LABELS:
+            from sr_lka.encoder import SRLKAEncoder
+            encoder = SRLKAEncoder
         else:
             encoder = PlainLoRA if args.mode == "plain_lora" else CIRModel
         model = encoder(args.model_path, **model_args)
@@ -196,7 +196,7 @@ def evaluate(args, rank, world, device):
             print(f"Evaluation | {bench.dataset}/{bench.split} | {subset}: {query_count}/{bench.total_queries} "
                   f"queries | full galleries: {sizes} | {world} GPU(s) | {path}", flush=True)
         gallery_root = stage_dir / "gallery_cache"
-        if args.mode in SEMANTIC_MODES:
+        if args.mode in SR_LKA_LABELS:
             gallery_root = frozen_gallery_root(experiment, args.split, settings["gallery"],
                                               clean_gallery, rank, world)
         indexed = shared_gallery(feature_bench, model, device, gallery_root, settings["gallery"],

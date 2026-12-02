@@ -1,12 +1,12 @@
-# CIR · 语义变化学习
+# CIR · SR-LKA
 
-用 Qwen3-VL-Embedding-2B 在 FashionIQ、CIRR 上比较 Base、普通 LoRA、普通 Adapter 和语义变化学习。每个数据集单独训练。新方法冻结 Qwen，用训练三元组学习哪些视觉变化与指令有关，最后只改查询向量。图库沿用 Base 的纯图向量。
+用冻结的 Qwen3-VL-Embedding-2B 做组合图像检索。参考图里的某个对象可能帮助理解修改词，也可能是目标图应当删除的内容。SR-LKA 学习这些视觉信息应该怎样影响最终检索分数。FashionIQ 与 CIRR 共用一套方法，各自只使用本数据集的训练集拟合。
 
-1. **缓存特征**　每条训练查询编码一次，保存第 28 层视觉、修改词和末位 token 的原始 2048 维 BF16 隐藏状态（HS）。参考图和目标图按 ID 去重后再单独编码，保存纯图视觉和末位 HS。同一次前向还保存固定正交投影（seed 42）得到的 256 维训练特征和原生检索向量。
-2. **拟合变化方向**　在训练集上，分别从语言特征和目标减参考的视觉差中回归掉参考图特征，对两组残差的交叉协方差做 SVD，取 64 个视觉方向。
-3. **训练查询 Adapter**　8 个意图槽读取修改词和图像区域，在固定方向上预测有符号的改变量。每个槽还可以在基底外补充一个小残差，范数上限是基底内改变量的 10%。汇聚后更新原查询向量。默认训练 1,019,264 个参数，损失包含 InfoNCE、语言加权的变化回归，以及同参考图异指令的配对监督。推理每条查询只调用一次 Qwen。
+1. 修改词读取参考图的视觉 token，经过一次词间注意力，用原生查询向量汇聚出修改条件。
+2. 用训练图像的视觉均值和原生图库向量拟合无截距岭回归。将当前参考图的视觉 token 映射到图库空间，取最多 32 个正交方向。Adapter 分别更新这些方向上的查询分量和正交补分量，合成为一个 2048 维查询向量。
+3. 用 InfoNCE 训练检索。对筛过的训练候选，另外按“目标减候选”在两个空间的能量分配排序监督。推理时每条查询跑一次 Qwen；图库使用 Base 的纯图向量。
 
-图文输入和末位有效 token 池化沿用 [Qwen 官方实现](https://github.com/QwenLM/Qwen3-VL-Embedding/blob/main/src/models/qwen3_vl_embedding.py)。
+代码在 `sr_lka/`。图文输入与池化沿用 [Qwen 官方实现](https://github.com/QwenLM/Qwen3-VL-Embedding/blob/main/src/models/qwen3_vl_embedding.py)。
 
 ## 环境与模型
 
@@ -146,59 +146,67 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 单卡把进程数改为 1，保持全局 batch 为 32。FashionIQ 显存紧张时也可加 `--checkpoint-decoder`。开启重算后若仍超显存，把 `--encoder-microbatch` 从 4 调到 2。
 
-### 3. 训练语义变化 Adapter
+### 3. 训练 SR-LKA
 
-在 `CIR_code/` 下运行。单卡把进程数改为 1。下面先抽取训练 HS，再训练 Adapter。小样本请在两步中都设 `--run smoke --limit 96`，训练可设 `--epochs 1`。
+在 `CIR_code/` 下运行。以下命令默认全量、八卡；当前单卡服务器将进程数改为 1。小样本可在抽取和训练两步都设 `--limit 96 --run smoke`，训练用 `--epochs 1`。
 
-**抽取 HS**　默认同时保留原始与投影特征。一个读取层的两个全量训练集合计约 122 GiB。只需训练特征时，两步均可设 `--cache-format projected`，合计约 9.2 GiB。
-
-```bash
-python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
-  --dataset fashioniq --run main --limit 0 --layer 28 --visual-dim 256 --cache-batch-size 4 \
-  --cache-format raw-and-projected --cache-only
-
-python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
-  --dataset cirr --run main --limit 0 --layer 28 --visual-dim 256 --cache-batch-size 4 \
-  --cache-format raw-and-projected --cache-only
-```
-
-**训练 Adapter**　直接读取同一 `--run` 下匹配的缓存。也可以直接运行训练命令，脚本会先补齐缺少的分片。
+**抽取原始 HS**　保存第 28 层原始 2048 维 BF16 视觉、修改文本和末位 token，以及原生查询、纯图向量。纯图按训练三元组中的图像 ID 去重。中断后重跑同一条命令。
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
-  --dataset fashioniq --mode semantic_change --run main --limit 0 --epochs 3 --global-batch 32 \
-  --layer 28 --visual-dim 256 --change-rank 64 --slots 8 --ridge 0.01 --cache-batch-size 4 --cache-format raw-and-projected \
-  --lr 1e-4 --temperature 0.05 --warmup-ratio 0.05 --trans-weight 1 --pair-weight 0.2 \
-  --diff-weight 0.2 --confidence-margin 0.02 --pair-margin 0.1 --save-every 50 \
+  --dataset fashioniq --run main --limit 0 --layer 28 --cache-batch-size 4 --cache-only
+
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
+  --dataset cirr --run main --limit 0 --layer 28 --cache-batch-size 4 --cache-only
+```
+
+缓存位于 `../CIR_data/runs/<dataset>/<run>/cache/sr_lka/`。已有上一版的原始 HS 时，在同一 run 下会自动识别默认目录；也可以用 `--raw-cache` 指向含 `config.json` 和 `raw/` 的旧样本范围目录。会核对训练样本、权重、层和分片 ID。同一文件系统使用硬链接，已有原始 HS 可以直接复用。
+
+**训练**　先在训练图像上拟合校准矩阵、缓存参考基底，再从训练图库挖掘候选。直接运行训练命令也会补齐缺少的原始 HS。
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
+  --dataset fashioniq --mode sr_lka --run main --limit 0 --epochs 3 --global-batch 32 \
+  --layer 28 --dim 256 --basis-rank 32 --ridge 0.01 --cache-batch-size 4 \
+  --mine-top-k 64 --negatives 4 --positive-gap 0.02 --edit-gap 0.02 --duplicate-cos 0.95 \
+  --negative-loss split --margin 0.1 --dsc-weight 0.2 --lr 1e-4 --temperature 0.05 --warmup-ratio 0.05 --save-every 50 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
-  --dataset cirr --mode semantic_change --run main --limit 0 --epochs 3 --global-batch 32 \
-  --layer 28 --visual-dim 256 --change-rank 64 --slots 8 --ridge 0.01 --cache-batch-size 4 --cache-format raw-and-projected \
-  --lr 1e-4 --temperature 0.05 --warmup-ratio 0.05 --trans-weight 1 --pair-weight 0.2 \
-  --diff-weight 0.2 --confidence-margin 0.02 --pair-margin 0.1 --save-every 50 \
+  --dataset cirr --mode sr_lka --run main --limit 0 --epochs 3 --global-batch 32 \
+  --layer 28 --dim 256 --basis-rank 32 --ridge 0.01 --cache-batch-size 4 \
+  --mine-top-k 64 --negatives 4 --positive-gap 0.02 --edit-gap 0.02 --duplicate-cos 0.95 \
+  --negative-loss split --margin 0.1 --dsc-weight 0.2 --lr 1e-4 --temperature 0.05 --warmup-ratio 0.05 --save-every 50 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-两套数据使用同一条训练配对规则。固定参考图，取不同指令和不同目标 A、B。只有当查询 A 更偏好目标 A、查询 B 更偏好目标 B，且两次余弦分差都超过 `--confidence-margin`，才对这两条指令施加交换配对损失。筛选只读训练三元组和冻结 Base 向量。日志打印合格配对数。
+候选池来自当前训练三元组出现过的图像。排除参考图、该参考图的所有已标注目标和目标近重复图。候选须同时满足两个条件：Base 图文查询偏好真实目标，且加入修改指令后，目标相对候选的分差比纯参考图又有增加。日志报告通过筛选的查询与候选数；无合格候选的样本只算 InfoNCE。筛选提供的是训练信号，候选的语义冲突尚需人工抽查。
 
-实验目录是 `../CIR_data/runs/<dataset>/<run>/`。缓存分片位于 `cache/semantic_features/`，原始 HS 在对应缓存的 `raw/queries/` 和 `raw/images/` 下。提取完成后释放 Qwen，后续训练轮次只读投影特征。`train/semantic_change/` 保存 `adapter.pt`、固定基底与配对清单 `supervision.pt`、续训断点、`history.json` 和 `loss.png`。中断后重跑原命令。`--clean` 重训当前 Adapter，`--clean-cache` 重建对应的训练缓存。
+**消融**　训练和评测使用相同的 `--mode`。全方法与普通 Adapter 默认都有 5,242,880 个可训练参数。
 
-普通 Adapter 对照将训练和评测命令都改为 `--mode frozen_adapter`。它在原查询向量上训练一个 256 维瓶颈，只用 InfoNCE，与主方法共享缓存及组批方式。层消融可以把 `--layer` 改为 14 或 20，并使用单独的 `--run`。
+| 模式 | 训练内容 |
+|---|---|
+| `sr_lka_plain` | 原生查询向量 + 同参数量的普通残差 Adapter |
+| `sr_lka_context` | 图文上下文 + 自由残差 |
+| `sr_lka_subspace` | 图文上下文 + 参考图双空间更新，只用 InfoNCE |
+| `sr_lka` | 双空间更新 + 按候选差异能量加权的分支排序 |
+| `sr_lka_random` | 相同训练目标，对各图基底做固定随机坐标置换与符号翻转 |
+
+要单独检验分支监督，用 `--mode sr_lka --negative-loss global --run global_margin`，其余设置与完整方法相同。实验权重、断点、损失曲线、有效候选数和运行计时保存在 `../CIR_data/runs/<dataset>/<run>/train/<mode>/`。重跑原命令续训；`--clean` 重训这一模式，`--clean-cache` 重建当前样本范围的 HS 与基底。
 
 ### 4. 用 Base 图库评测
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset fashioniq --split val --mode semantic_change --run main --limit 0 --batch-size 8 \
+  --dataset fashioniq --split val --mode sr_lka --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset cirr --split test1 --mode semantic_change --run main --limit 0 --batch-size 8 \
+  --dataset cirr --split test1 --mode sr_lka --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-FashionIQ 的 `eval/semantic_change/val/all/` 保存 `metrics.json`、`comparison.md` 和检索示例。CIRR 的 `eval/semantic_change/test1/all/` 保存提交官网的 `recall.json` 与 `recall_subset.json`。评测的 `--limit` 只限制查询数，候选图库按原协议保留。已有相同模型、数据和编码设置的 Base 图库时直接复用。
+FashionIQ 的 `eval/sr_lka/val/all/` 保存 `metrics.json`、`comparison.md` 和检索示例。CIRR 的 `eval/sr_lka/test1/all/` 保存提交官网的 `recall.json` 与 `recall_subset.json`。评测的 `--limit` 只限制查询数，候选图库按原协议保留。已有相同模型、数据和编码设置的 Base 图库时直接复用。
 
 ### 5. 登记 CIRR 官网分数
 
@@ -211,7 +219,7 @@ python report.py --run-dir ../CIR_data/runs/cirr/main/eval/base/test1/all \
 python report.py --run-dir ../CIR_data/runs/cirr/main/eval/plain_lora_all_linear/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 
-python report.py --run-dir ../CIR_data/runs/cirr/main/eval/semantic_change/test1/all \
+python report.py --run-dir ../CIR_data/runs/cirr/main/eval/sr_lka/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 ```
 

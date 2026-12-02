@@ -1,4 +1,4 @@
-"""Train the semantic change adapter or a LoRA baseline on one benchmark."""
+"""Train SR-LKA or a LoRA baseline on one benchmark."""
 
 import argparse
 import math
@@ -13,6 +13,7 @@ from gradient_cache import cached_backward, contrastive_loss
 from model import CIRModel
 from plain_lora import PlainLoRA, adapter_stage, add_lora_targets
 from checkpoint_compat import compatible_training_config
+from report import SR_LKA_LABELS
 from runtime import (arguments, atomic_file, distributed, experiment_dir, run_config,
                      save_tensor, stage_directory, write_json)
 
@@ -240,15 +241,14 @@ def train(args, rank, world, device):
 
 def main():
     selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    selector.add_argument("--mode", default="semantic_change",
-                          choices=("semantic_change", "frozen_adapter", "plain_lora", "lora", "full"))
+    selector.add_argument("--mode", default="sr_lka", choices=(*SR_LKA_LABELS, "plain_lora", "lora", "full"))
     mode = selector.parse_known_args()[0].mode
-    if mode in {"semantic_change", "frozen_adapter"}:
-        from semantic_train import main as train_external_adapter
+    if mode in SR_LKA_LABELS:
+        from sr_lka.train import main as train_external_adapter
         return train_external_adapter()
     if mode == "full":
         selector.error("The legacy three-module training mode 'full' is retired. "
-                       "Use --mode semantic_change to train the new main method.")
+                       "Use --mode sr_lka to train the main method.")
     parser = arguments(__doc__)
     parser.add_argument("--mode", choices=["lora", "plain_lora"], required=True)
     add_lora_targets(parser)

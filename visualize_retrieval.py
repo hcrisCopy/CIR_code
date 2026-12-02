@@ -6,6 +6,7 @@ from textwrap import fill
 
 from PIL import Image, ImageOps
 
+from report import SR_LKA_LABELS
 from runtime import atomic_file, read_json
 
 
@@ -47,7 +48,7 @@ def write_retrieval_examples(bench, mode, records, path, native_dir):
     native = native_examples(bench, indices, native_dir) if native_dir else {}
     columns = 4 if native else 3
     names = {"base": "Native", "lora": "LoRA", "plain_lora": "Plain LoRA", "full": "Full method",
-             "frozen_adapter": "Plain adapter", "semantic_change": "Semantic change"}
+             **SR_LKA_LABELS}
     captions = []
     heights = []
     for i in indices:

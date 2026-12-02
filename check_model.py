@@ -13,7 +13,8 @@ from torch.nn import functional as F
 
 from data import load_split
 from model import CIRModel, MAX_PIXELS, MIN_PIXELS
-from semantic_encoder import SemanticEncoder
+from report import SR_LKA_LABELS
+from sr_lka.encoder import SRLKAEncoder
 
 
 def select_pair(bench, tokenizer):
@@ -80,12 +81,15 @@ def main():
     gc.collect()
     torch.cuda.empty_cache()
 
-    for mode in ("base", "semantic_change", "frozen_adapter"):
+    for mode in ("base", *SR_LKA_LABELS):
         if mode == "base":
             model = CIRModel(args.model_path, mode=mode)
         else:
-            model = SemanticEncoder(args.model_path, mode=mode, layer=28, visual_dim=256,
-                                    change_rank=64, slots=8)
+            model = SRLKAEncoder(args.model_path, mode=mode, layer=28, dim=256, basis_rank=32)
+            if mode in {"sr_lka", "sr_lka_subspace", "sr_lka_random"}:
+                # A nonzero identity map exercises the SVD path in this initialization check.
+                # Training fits the calibration on train images before learning the update.
+                model.set_calibration(torch.eye(model.hidden_size))
         model.to("cuda").eval()
         query = model.encode_query(refs, edits).cpu()
         gallery = model.encode_gallery(targets).cpu()

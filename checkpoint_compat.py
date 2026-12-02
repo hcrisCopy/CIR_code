@@ -8,17 +8,22 @@ ATTENTION_ADAPTER_REVISIONS = (
     "35938a26fbc2d0d4d72406c93dafffe56d74de0c8584070eb994a4fc757e629c",
 )
 TRAIN_BEFORE_DISPATCH = "44bebfb69b10d5811c3c4f14b066919f2b2cbcac8ef62238bdae0db2f4a24585"
-TRAIN_WITH_DISPATCH = "178d94c577ea041e2dd393bf0a0e92cc4e4e02cfba0b117a2dffa61d2edc85f8"
+LORA_TRAIN_REVISIONS = {
+    TRAIN_BEFORE_DISPATCH,
+    "178d94c577ea041e2dd393bf0a0e92cc4e4e02cfba0b117a2dffa61d2edc85f8",
+    "e4f49d8b39f482bbb0c82d38ceae4af2807e0a87b43adf4a2a9eeaab390e8961",
+}
 
 
 def compatible_training_config(current, manifest):
     saved = read_json(manifest)
     source = current["source"].copy()
-    if source["train.py"] == TRAIN_WITH_DISPATCH:
-        # The new entry point only routes the mode; both LoRA training paths are identical.
-        source["train.py"] = TRAIN_BEFORE_DISPATCH
-        if saved == {**current, "source": source}:
+    if source["train.py"] in LORA_TRAIN_REVISIONS:
+        # Only the non-LoRA dispatch changed among these reviewed trainer revisions.
+        previous = saved.get("source", {}).get("train.py")
+        if previous in LORA_TRAIN_REVISIONS and saved == {**current, "source": {**source, "train.py": previous}}:
             return saved
+        source["train.py"] = TRAIN_BEFORE_DISPATCH
     if current.get("lora_targets") == "all-linear":
         return current
     # Older attention-only checkpoints predate the explicit projection selector.
