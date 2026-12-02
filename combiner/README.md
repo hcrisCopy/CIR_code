@@ -2,6 +2,17 @@
 
 在 `CIR_code/` 执行。模型、损失和独立召回校验使用 [作者的固定版本](https://github.com/iLearn-Lab/TIP26-COMBINER/tree/4feab4c9af99c4db6f0c24bcba4a32990806fc95)。训练参数取自[论文 §IV-A](https://arxiv.org/html/2606.04604v1)，CIRR 和 FashionIQ 各训一套权重。
 
+### 为作者原版 COMBINER 下载 FashionIQ 图片
+
+在本机的 `CIR_code/` 下执行，普通 Python 3.9+ 环境即可。
+
+```bash
+python -m pip install requests Pillow tqdm
+python download_fashioniq.py --output-dir ../CIR_data/datasets/FashionIQ --workers 8 --timeout 20 --retries 2 --limit-per-category 0
+```
+
+图片按发布链接原样保存到 `FashionIQ/resized_image/{dress,shirt,toptee}/<ASIN>.jpg`。`--limit-per-category 3` 可先试每类 3 张。重跑会校验已有图片并补缺，失败项写入 `FashionIQ/download_failures.csv`。[图片链接及作者补图](https://github.com/hongwang600/fashion-iq-metadata/tree/3bb39d7d9a024d92f1b0fd0929b38d73dff24a0a/image_url) · [原版图片加载代码](https://github.com/iLearn-Lab/TIP26-COMBINER/blob/4feab4c9af99c4db6f0c24bcba4a32990806fc95/datasets_openclip.py#L101)
+
 ### 准备
 
 已部署服务器进入 `CIR_code/` 后激活独立环境。
