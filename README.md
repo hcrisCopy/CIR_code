@@ -10,7 +10,7 @@
 
 前 14 层的 Q/K/V/O 使用共享 LoRA。总损失为查询到图库的 InfoNCE 加上 `0.1 × 视觉损失`。真实目标的视觉监督停止梯度，图库向量仍通过检索损失训练。日志会打印实际解码层数、hidden state 层级数、干预层、首批图像和修改文本的 token 数、池化位置及可训练参数量。[Qwen 官方实现](https://github.com/QwenLM/Qwen3-VL-Embedding/blob/main/src/models/qwen3_vl_embedding.py) · [数据与评测参考](https://github.com/ABaldrati/CLIP4Cir)
 
-## 准备
+## 环境与模型
 
 在服务器的 `CIR_code/` 下执行。模型放到 `../Qwen/`，数据和实验产物放到 `../CIR_data/`。
 
@@ -23,7 +23,7 @@ source /etc/network_turbo
 git pull --ff-only
 ```
 
-首次部署新服务器时安装以下环境并准备数据。
+首次部署时安装依赖并下载模型。
 
 ```bash
 conda create -n cir python=3.12 -y
@@ -32,19 +32,63 @@ python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://downl
 python -m pip install -r requirements.txt
 
 hf download Qwen/Qwen3-VL-Embedding-2B --local-dir ../Qwen/Qwen3-VL-Embedding-2B
+```
+
+## 数据准备
+
+```bash
 hf download BUAADreamer/cir_dataset --repo-type dataset --local-dir ../CIR_data/datasets
+```
+
+[COMBINER README 中的目录布局](https://github.com/iLearn-Lab/TIP26-COMBINER#fashioniq)
+
+```text
+CIR_data/datasets/
+├── FashionIQ/
+│   ├── captions/
+│   │   ├── cap.dress.[train | val | test].json
+│   │   ├── cap.toptee.[train | val | test].json
+│   │   └── cap.shirt.[train | val | test].json
+│   ├── image_splits/
+│   │   ├── split.dress.[train | val | test].json
+│   │   ├── split.toptee.[train | val | test].json
+│   │   └── split.shirt.[train | val | test].json
+│   ├── dress/
+│   │   └── B000ALGQSY.jpg, B000AY2892.jpg, …
+│   ├── shirt/
+│   │   └── B00006M009.jpg, B00006M00B.jpg, …
+│   └── toptee/
+│       └── B0000DZQD6.jpg, B000A33FTU.jpg, …
+└── CIRR/
+    ├── train/
+    │   └── [0 | 1 | 2 | …]/
+    │       └── train-10108-0-img0.png, train-10108-0-img1.png, …
+    ├── dev/
+    │   └── dev-0-0-img0.png, dev-0-0-img1.png, …
+    ├── test1/
+    │   └── test1-0-0-img0.png, test1-0-0-img1.png, …
+    └── cirr/
+        ├── captions/
+        │   └── cap.rc2.[train | val | test1].json
+        └── image_splits/
+            └── split.rc2.[train | val | test1].json
+```
+
+作者的 FashionIQ 加载器实际读取 `FashionIQ/resized_image/<类别>/<ASIN>.jpg`。[COMBINER 加载代码](https://github.com/iLearn-Lab/TIP26-COMBINER/blob/4feab4c9af99c4db6f0c24bcba4a32990806fc95/datasets_openclip.py#L101)
+
+本项目直接使用 HF 下载的 `fashionIQ_dataset/` 和 `cirr_dataset/`，解压图包后即可读取图片。
+
+```bash
 python prepare.py --dataset both --data-root ../CIR_data/datasets
 ```
 
-准备脚本核对图包并解压到 `../CIR_data/datasets/fashionIQ_dataset/images/` 和 `../CIR_data/datasets/cirr_dataset/{train,dev,test1}/`。已有完整解压目录可直接进入评测。[图包](https://huggingface.co/datasets/BUAADreamer/cir_dataset) · [PyTorch 安装版本](https://pytorch.org/get-started/previous-versions/)
+## 运行
 
 首次部署可用两条训练样本核对官方模型、项目基线和完整方法初始化时的向量。终端打印最大绝对误差和余弦相似度。
 
 ```bash
 python check_model.py --dataset cirr --data-root ../CIR_data/datasets --model-path ../Qwen/Qwen3-VL-Embedding-2B
 ```
-
-## 运行
 
 每个阶段分别给出 FashionIQ 和 CIRR 命令，默认八卡、全量。单卡将 `--nproc_per_node=8` 改为 `--nproc_per_node=1`。小样本调试把各阶段的 `--run main --limit 0` 改为 `--run debug --limit 96`，评测仍搜索完整图库。
 
@@ -106,9 +150,9 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 ## 对照 TIP 2026 COMBINER
 
-作者代码、独立环境、训练和验证命令见 [COMBINER 复现说明](combiner/README.md)。两套模型使用同一批查询、候选图和召回计算。结果写入 `eval_combiner/`。
+两套模型使用同一批查询、候选图和召回计算。结果写入 `eval_combiner/`。[COMBINER 作者仓库](https://github.com/iLearn-Lab/TIP26-COMBINER)
 
-- **FashionIQ（论文表 II）**。每类候选取验证标注中所有参考图和目标图的并集，Dress、Shirt、Top&Tee 各有 2,628、3,089、2,902 张。查询文本按类别词典纠错。排序排除当前参考图，报告各类 R@10/50 和宏平均。
+- **FashionIQ（论文表 II）**。每类候选取验证标注中所有参考图和目标图的并集，Dress、Shirt、Top&Tee 各有 2,628、3,089、2,902 张。验证前将三份 `correction_dict_*.json` 放入 `../CIR_data/datasets/fashionIQ_dataset/captions/`。排序排除当前参考图，报告各类 R@10/50 和宏平均。[拼写词典](https://github.com/iLearn-Lab/TPAMI24-LIMN/tree/7d7bc9b116f594a65ac22457491edf28a88d3c3e/correct_files)
 - **CIRR（论文表 III）**。rc2 全库和组内均排除参考图，报告 R@1/5/10/50、Rs@1/2/3 及 Avg. = (R@5 + Rs@1) / 2。验证集有 4,181 条标注，论文数值来自隐藏标签的 4,148 条 test1 查询。
 
 先完成 Qwen 评测、后拿到 COMBINER 指标时，运行以下命令即可刷新已有对照表。论文行只在对应的完整划分显示，同设置原始 2B 有结果时另列一行。
