@@ -23,6 +23,28 @@ def language_summary(text: Tensor, text_mask: Tensor, eos: Tensor) -> Tensor:
     return torch.where(counts > 0, 0.5 * (words + eos.float()), eos.float())
 
 
+def _raw_tokens(hidden, span):
+    """Copy only valid BF16 positions, in example/token order, before releasing Qwen."""
+    lengths = span.valid.sum(1)
+    batch = torch.arange(hidden.size(0), device=hidden.device)[:, None].expand_as(span.columns)
+    packed = hidden[batch[span.valid], span.columns[span.valid]].cpu()
+    offsets = torch.cat([lengths.new_zeros(1), lengths.cumsum(0)]).cpu()
+    return packed, offsets
+
+
+def project_readout(visual, visual_mask, terminal, q0, projection, text=None, text_mask=None):
+    """Use the same projection arithmetic for fresh Qwen states and archived BF16 states."""
+    visual = visual.float() @ projection
+    if text is None:
+        mean = visual.masked_fill(~visual_mask[..., None], 0).sum(1) / visual_mask.sum(1, keepdim=True)
+        return {"mean": mean, "target": q0}
+    text = (text.float() @ projection).bfloat16()
+    eos = terminal.float() @ projection
+    return {"q0": q0, "visual": visual.bfloat16(), "visual_mask": visual_mask,
+            "text": text, "text_mask": text_mask, "eos": eos,
+            "language": language_summary(text.float(), text_mask, eos)}
+
+
 class FrozenReadout(CIRModel):
     """Read native Qwen states without modifying its decoder, prompts or gallery."""
 
@@ -34,7 +56,7 @@ class FrozenReadout(CIRModel):
         self.register_buffer("projection", fixed_projection(self.hidden_size, visual_dim))
 
     @torch.no_grad()
-    def _readout(self, image_paths, edits):
+    def cache_features(self, image_paths, edits=None, *, keep_raw=False, project=True):
         inputs, layout = self._inputs(image_paths, edits)
         selected = []
         hook = None
@@ -52,23 +74,27 @@ class FrozenReadout(CIRModel):
         hidden = final if self.read_layer == self.depth else selected[0]
         rows = torch.arange(len(image_paths), device=final.device)
         q0 = F.normalize(final[rows, layout.terminal], dim=-1).float()
-        visual = layout.visual.read(hidden) @ self.projection
-        if edits is None:
-            valid = layout.visual.valid
-            mean = visual.masked_fill(~valid[..., None], 0).sum(1) / valid.sum(1, keepdim=True)
-            return {"mean": mean, "target": q0}
-        # Match the on-disk token precision in both cached training and live evaluation.
-        text = (layout.edit.read(hidden) @ self.projection).bfloat16()
-        eos = hidden[rows, layout.terminal].float() @ self.projection
-        return {"q0": q0, "visual": visual.bfloat16(), "visual_mask": layout.visual.valid,
-                "text": text, "text_mask": layout.edit.valid, "eos": eos,
-                "language": language_summary(text.float(), layout.edit.valid, eos)}
+        terminal = hidden[rows, layout.terminal]
+        raw = None
+        if keep_raw:
+            if hidden.dtype != torch.bfloat16:
+                raise TypeError(f"Expected native BF16 hidden states, got {hidden.dtype}")
+            raw = {"terminal": terminal.cpu(), "q0": q0.cpu()}
+            raw["visual"], raw["visual_offsets"] = _raw_tokens(hidden, layout.visual)
+            if edits is not None:
+                raw["text"], raw["text_offsets"] = _raw_tokens(hidden, layout.edit)
+        projected = None
+        if project:
+            projected = project_readout(layout.visual.read(hidden), layout.visual.valid, terminal, q0,
+                                        self.projection, layout.edit.read(hidden) if edits is not None else None,
+                                        layout.edit.valid if edits is not None else None)
+        return projected, raw
 
     def query_features(self, image_paths, edits):
-        return self._readout(image_paths, edits)
+        return self.cache_features(image_paths, edits)[0]
 
     def image_features(self, image_paths):
-        return self._readout(image_paths, None)
+        return self.cache_features(image_paths)[0]
 
 
 class SemanticEncoder(FrozenReadout):

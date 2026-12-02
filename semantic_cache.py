@@ -1,4 +1,4 @@
-"""Resumable projected train-token shards and bounded-memory adapter batches."""
+"""Resumable raw and projected train-token shards and bounded-memory adapter batches."""
 
 from functools import lru_cache
 
@@ -7,8 +7,8 @@ from torch.nn.utils.rnn import pad_sequence
 from tqdm import tqdm
 
 from gallery_cache import shard_file, shards
-from runtime import experiment_dir, save_tensor, stage_directory
-from semantic_encoder import FrozenReadout
+from runtime import experiment_dir, read_json, save_tensor, stage_directory, synchronize
+from semantic_encoder import FrozenReadout, fixed_projection, project_readout
 
 
 SHARD_WIDTH = 32
@@ -19,28 +19,76 @@ def _pack_tokens(tokens):
     return torch.cat(tokens), torch.cat((lengths.new_zeros(1), lengths.cumsum(0)))
 
 
+def _project_archive(path, ids, projection):
+    raw = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    if raw["ids"] != ids:
+        raise ValueError(f"Unexpected rows in raw feature shard {path}")
+    device = projection.device
+
+    def unpack(key):
+        offsets = raw[key + "_offsets"].tolist()
+        lengths = torch.tensor([b - a for a, b in zip(offsets, offsets[1:])], device=device)
+        # Transfer each valid span before padding, so the host never builds a padded HS batch.
+        tokens = [raw[key][a:b].to(device) for a, b in zip(offsets, offsets[1:])]
+        padded = pad_sequence(tokens, batch_first=True)
+        mask = torch.arange(padded.size(1), device=device)[None, :] < lengths[:, None]
+        return padded, mask
+
+    visual, visual_mask = unpack("visual")
+    text, text_mask = unpack("text") if "text" in raw else (None, None)
+    return project_readout(visual, visual_mask, raw["terminal"].to(device), raw["q0"].to(device),
+                           projection, text, text_mask)
+
+
+def _projected_part(batch):
+    if "target" in batch:
+        return {k: v.cpu() for k, v in batch.items()}
+    part = {k: batch[k].cpu() for k in ("eos", "q0", "language")}
+    for key in ("visual", "text"):
+        lengths = batch[key + "_mask"].sum(-1).tolist()
+        padded = batch[key].cpu()
+        part[key] = [tokens[:length] for tokens, length in zip(padded, lengths)]
+    return part
+
+
 @torch.inference_mode()
-def _write_shard(kind, start, end, path, bench, image_names, encoder, batch_size):
-    # Images are encoded once per distinct train ID. Only queries need token sequences.
+def _complete_shard(kind, start, end, directory, bench, image_names, get_encoder, projection, batch_size,
+                    keep_raw):
+    path = shard_file(directory / kind, start, end, "pt")
+    need_projected = not path.is_file()
+    if not need_projected and not keep_raw:
+        return
     ids, parts = [], []
     for offset in range(start, end, batch_size):
         stop = min(offset + batch_size, end)
+        raw_path = shard_file(directory / "raw" / kind, offset, stop, "pt")
+        need_raw = keep_raw and not raw_path.is_file()
+        if not need_projected and not need_raw:
+            continue
         if kind == "images":
-            names = image_names[offset:stop]
-            ids.extend(names)
-            batch = encoder.image_features([bench.image_paths[name] for name in names])
-            parts.append({k: v.cpu() for k, v in batch.items()})
+            batch_ids = image_names[offset:stop]
+            paths = [bench.image_paths[name] for name in batch_ids]
+            edits = None
         else:
             rows = bench.queries[offset:stop]
-            ids.extend(q.key for q in rows)
-            batch = encoder.query_features([bench.image_paths[q.reference] for q in rows],
-                                           [q.caption for q in rows])
-            part = {k: batch[k].cpu() for k in ("eos", "q0", "language")}
-            for key in ("visual", "text"):
-                lens = batch[key + "_mask"].sum(-1).tolist()
-                padded = batch[key].cpu()
-                part[key] = [tokens[:length] for tokens, length in zip(padded, lens)]
-            parts.append(part)
+            batch_ids = [q.key for q in rows]
+            paths = [bench.image_paths[q.reference] for q in rows]
+            edits = [q.caption for q in rows]
+        ids.extend(batch_ids)
+        if keep_raw and not need_raw:
+            batch = _project_archive(raw_path, batch_ids, projection)
+        else:
+            batch, raw = get_encoder().cache_features(paths, edits, keep_raw=need_raw, project=need_projected)
+            if need_raw:
+                for field in ("visual", "text", "terminal", "q0"):
+                    if field in raw and not torch.isfinite(raw[field]).all():
+                        raise ValueError(f"Non-finite {field} in raw {kind} shard {offset}..{stop}")
+                save_tensor(raw_path, {"ids": batch_ids, **raw})
+                del raw
+        if need_projected:
+            parts.append(_projected_part(batch))
+    if not need_projected:
+        return
     payload = {"ids": ids}
     for key in parts[0]:
         if key in {"visual", "text"}:
@@ -138,13 +186,17 @@ def prepare_features(args, bench, config, rank, world, device):
         raise ValueError("Semantic training features require labeled train triplets")
     if args.cache_batch_size < 1:
         raise ValueError("--cache-batch-size must be positive")
+    if args.cache_format not in ("raw-and-projected", "projected"):
+        raise ValueError("Unknown frozen feature cache format")
+    keep_raw = args.cache_format == "raw-and-projected"
     scope = f"first-{args.limit}" if args.limit else "all"
-    directory = (experiment_dir(args) / "cache" / "semantic_features" /
+    directory = (experiment_dir(args) / "cache" / "semantic_features" / args.cache_format /
                  f"layer-{args.layer}-dim-{args.visual_dim}" / scope)
     identity = {}
     if rank == 0:
         identity = {k: config[k] for k in ("inputs", "base_model", "torch", "packages", "seed")}
-        identity.update(layer=args.layer, visual_dim=args.visual_dim, batch_size=args.cache_batch_size,
+        identity.update(cache_format=args.cache_format, layer=args.layer, visual_dim=args.visual_dim,
+                        batch_size=args.cache_batch_size,
                         shard_width=SHARD_WIDTH, cuda=torch.version.cuda, gpu=torch.cuda.get_device_name(device),
                         source={k: config["source"][k] for k in (
                             "model.py", "data.py", "semantic_encoder.py", "semantic_cache.py")})
@@ -161,32 +213,41 @@ def prepare_features(args, bench, config, rank, world, device):
             raise RuntimeError(f"Cannot rebuild or read an active frozen feature cache: {directory}") from exc
     with stage_directory(directory, identity, args.clean_cache, rank):
         metadata = directory / "projection.pt"
+        if rank == 0 and not metadata.is_file():
+            hidden_size = read_json(args.model_path / "config.json")["text_config"]["hidden_size"]
+            save_tensor(metadata, fixed_projection(hidden_size, args.visual_dim))
+        synchronize()
+        projection = torch.load(metadata, map_location="cpu", weights_only=True)
+        if projection.ndim != 2 or projection.shape[1] != args.visual_dim or projection.dtype != torch.float32:
+            raise ValueError(f"Invalid frozen projection in {metadata}. Rebuild with --clean-cache.")
+        device_projection = projection.to(device)
         encoder = None
+
+        def get_encoder():
+            nonlocal encoder
+            if encoder is None:
+                encoder = FrozenReadout(args.model_path, args.layer, args.visual_dim).to(device).eval()
+                encoder.projection.copy_(device_projection)
+                if rank == 0:
+                    print(f"Frozen Qwen | layer {args.layer}/{encoder.depth} | {args.cache_format} "
+                          f"| projected width {args.visual_dim}", flush=True)
+            return encoder
+
         for kind, count in (("images", len(image_names)), ("queries", len(bench.queries))):
             work = list(shards(count, SHARD_WIDTH, rank, world))
-            pending = sum(not shard_file(directory / kind, a, b, "pt").exists() for a, b in work)
             if rank == 0:
-                print(f"Frozen {kind}: {count} rows | rank 0 needs {pending}/{len(work)} shards", flush=True)
+                print(f"Frozen {kind}: {count} rows | checking {args.cache_format} shards "
+                      f"in {directory}", flush=True)
             with tqdm(total=sum(b - a for a, b in work), desc=f"Frozen {kind} (rank 0 share)",
                       unit="sample", disable=rank != 0) as bar:
                 for start, end in work:
-                    path = shard_file(directory / kind, start, end, "pt")
-                    if not path.exists():
-                        if encoder is None:
-                            encoder = FrozenReadout(args.model_path, args.layer, args.visual_dim).to(device).eval()
-                            if rank == 0:
-                                print(f"Frozen Qwen | layer {args.layer}/{encoder.depth} "
-                                      f"| projected width {args.visual_dim}", flush=True)
-                                if not metadata.exists():
-                                    save_tensor(metadata, encoder.projection.cpu())
-                        _write_shard(kind, start, end, path, bench, image_names, encoder, args.cache_batch_size)
+                    _complete_shard(kind, start, end, directory, bench, image_names, get_encoder,
+                                    device_projection, args.cache_batch_size, keep_raw)
                     bar.update(end - start)
+        del device_projection
         if encoder is not None:
             del encoder
             torch.cuda.empty_cache()
-    projection = torch.load(metadata, map_location="cpu", weights_only=True)
-    if projection.ndim != 2 or projection.shape[1] != args.visual_dim or projection.dtype != torch.float32:
-        raise ValueError(f"Invalid frozen projection in {metadata}. Rebuild with --clean-cache.")
     if lease is not None and args.clean_cache:
         fcntl.flock(lease, fcntl.LOCK_SH)
     return FeatureStore(directory, bench, image_names, projection, lease)

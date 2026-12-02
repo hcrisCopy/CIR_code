@@ -2,7 +2,7 @@
 
 用 Qwen3-VL-Embedding-2B 在 FashionIQ、CIRR 上比较 Base、普通 LoRA、普通 Adapter 和语义变化学习。每个数据集单独训练。新方法冻结 Qwen，用训练三元组学习哪些视觉变化与指令有关，最后只改查询向量。图库沿用 Base 的纯图向量。
 
-1. **缓存特征**　各训练查询只编码一次。用同一个固定正交投影（seed 42）把第 28 层视觉和修改词 token 压到 256 维，连同池化状态保存。每张不同的参考图或目标图再单独编码一次，保存视觉均值和图库向量。
+1. **缓存特征**　每条训练查询编码一次，保存第 28 层视觉、修改词和末位 token 的原始 2048 维 BF16 隐藏状态（HS）。参考图和目标图按 ID 去重后再单独编码，保存纯图视觉和末位 HS。同一次前向还保存固定正交投影（seed 42）得到的 256 维训练特征和原生检索向量。
 2. **拟合变化方向**　在训练集上，分别从语言特征和目标减参考的视觉差中回归掉参考图特征，对两组残差的交叉协方差做 SVD，取 64 个视觉方向。
 3. **训练查询 Adapter**　8 个意图槽读取修改词和图像区域，在固定方向上预测有符号的改变量。每个槽还可以在基底外补充一个小残差，范数上限是基底内改变量的 10%。汇聚后更新原查询向量。默认训练 1,019,264 个参数，损失包含 InfoNCE、语言加权的变化回归，以及同参考图异指令的配对监督。推理每条查询只调用一次 Qwen。
 
@@ -148,19 +148,33 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 ### 3. 训练语义变化 Adapter
 
-在 `CIR_code/` 下运行。以下命令分别训练两个数据集的主方法。单卡把进程数改为 1。小样本可设 `--run smoke --limit 96 --epochs 1`。
+在 `CIR_code/` 下运行。单卡把进程数改为 1。下面先抽取训练 HS，再训练 Adapter。小样本请在两步中都设 `--run smoke --limit 96`，训练可设 `--epochs 1`。
+
+**抽取 HS**　默认同时保留原始与投影特征。一个读取层的两个全量训练集合计约 122 GiB。只需训练特征时，两步均可设 `--cache-format projected`，合计约 9.2 GiB。
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
+  --dataset fashioniq --run main --limit 0 --layer 28 --visual-dim 256 --cache-batch-size 4 \
+  --cache-format raw-and-projected --cache-only
+
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
+  --dataset cirr --run main --limit 0 --layer 28 --visual-dim 256 --cache-batch-size 4 \
+  --cache-format raw-and-projected --cache-only
+```
+
+**训练 Adapter**　直接读取同一 `--run` 下匹配的缓存。也可以直接运行训练命令，脚本会先补齐缺少的分片。
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
   --dataset fashioniq --mode semantic_change --run main --limit 0 --epochs 3 --global-batch 32 \
-  --layer 28 --visual-dim 256 --change-rank 64 --slots 8 --ridge 0.01 --cache-batch-size 4 \
+  --layer 28 --visual-dim 256 --change-rank 64 --slots 8 --ridge 0.01 --cache-batch-size 4 --cache-format raw-and-projected \
   --lr 1e-4 --temperature 0.05 --warmup-ratio 0.05 --trans-weight 1 --pair-weight 0.2 \
   --diff-weight 0.2 --confidence-margin 0.02 --pair-margin 0.1 --save-every 50 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
   --dataset cirr --mode semantic_change --run main --limit 0 --epochs 3 --global-batch 32 \
-  --layer 28 --visual-dim 256 --change-rank 64 --slots 8 --ridge 0.01 --cache-batch-size 4 \
+  --layer 28 --visual-dim 256 --change-rank 64 --slots 8 --ridge 0.01 --cache-batch-size 4 --cache-format raw-and-projected \
   --lr 1e-4 --temperature 0.05 --warmup-ratio 0.05 --trans-weight 1 --pair-weight 0.2 \
   --diff-weight 0.2 --confidence-margin 0.02 --pair-margin 0.1 --save-every 50 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
@@ -168,13 +182,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
 
 两套数据使用同一条训练配对规则。固定参考图，取不同指令和不同目标 A、B。只有当查询 A 更偏好目标 A、查询 B 更偏好目标 B，且两次余弦分差都超过 `--confidence-margin`，才对这两条指令施加交换配对损失。筛选只读训练三元组和冻结 Base 向量。日志打印合格配对数。
 
-只抽取训练 HS 时，给对应训练命令加 `--cache-only`。随后用同一 `--run`、样本范围、读取层和投影维度运行训练，直接读取已完成的分片。例如先为单卡 FashionIQ 全量训练准备特征：
-
-```bash
-python train.py --dataset fashioniq --run main --limit 0 --layer 28 --visual-dim 256 --cache-batch-size 4 --cache-only
-```
-
-实验目录是 `../CIR_data/runs/<dataset>/<run>/`。投影特征按层和样本范围分片保存在 `cache/semantic_features/`。缓存完成后释放 Qwen，后续训练轮次只读缓存。`train/semantic_change/` 保存 `adapter.pt`、固定基底与配对清单 `supervision.pt`、续训断点、`history.json` 和 `loss.png`。中断后重跑原命令。`--clean` 重训当前 Adapter，`--clean-cache` 重建对应的训练特征。
+实验目录是 `../CIR_data/runs/<dataset>/<run>/`。缓存分片位于 `cache/semantic_features/`，原始 HS 在对应缓存的 `raw/queries/` 和 `raw/images/` 下。提取完成后释放 Qwen，后续训练轮次只读投影特征。`train/semantic_change/` 保存 `adapter.pt`、固定基底与配对清单 `supervision.pt`、续训断点、`history.json` 和 `loss.png`。中断后重跑原命令。`--clean` 重训当前 Adapter，`--clean-cache` 重建对应的训练缓存。
 
 普通 Adapter 对照将训练和评测命令都改为 `--mode frozen_adapter`。它在原查询向量上训练一个 256 维瓶颈，只用 InfoNCE，与主方法共享缓存及组批方式。层消融可以把 `--layer` 改为 14 或 20，并使用单独的 `--run`。
 

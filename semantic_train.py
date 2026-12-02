@@ -235,6 +235,8 @@ def main():
     parser.add_argument("--slots", type=int, default=8)
     parser.add_argument("--ridge", type=float, default=0.01)
     parser.add_argument("--cache-batch-size", type=int, default=4, help="Frozen encoder examples per GPU forward.")
+    parser.add_argument("--cache-format", choices=("raw-and-projected", "projected"), default="raw-and-projected",
+                        help="Save original selected-layer hidden states alongside projected training features.")
     parser.add_argument("--cache-only", action="store_true", help="Prepare training hidden states and exit before fitting.")
     parser.add_argument("--clean-cache", action="store_true", help="Rebuild the selected training feature cache.")
     parser.add_argument("--epochs", type=int, default=3)
