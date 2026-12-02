@@ -108,7 +108,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-两个数据集的运行目录分别是 `../CIR_data/runs/fashioniq/main/` 和 `../CIR_data/runs/cirr/main/`。基线指标保存在各自的 `eval_combiner/base/val/all/metrics.json`。
+两个数据集的运行目录分别是 `../CIR_data/runs/fashioniq/main/` 和 `../CIR_data/runs/cirr/main/`。原始 Qwen 的指标保存在各自的 `eval/base/val/all/metrics.json`。
 
 ### 2. 训练 LoRA 和三个模块
 
@@ -146,7 +146,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-各数据集的 `eval_combiner/full/val/all/` 保存 `metrics.json`、`comparison.md` 和 `retrieval_examples.png`。样例图展示固定查询的参考图、修改文本、目标图、检索第一名和目标名次。有同设置基线时，图中并排列出微调前后的第一名。
+各数据集的 `eval/full/val/all/` 保存 Ours 的 `metrics.json`、`comparison.md` 和 `retrieval_examples.png`。样例图展示固定查询的参考图、修改文本、目标图、检索第一名和目标名次。有同设置基线时，图中并排列出微调前后的第一名。
 
 使用其他目录的复现结果时，在对应评测命令末尾加 `--combiner-metrics 路径/metrics.json`。显式指定的文件必须存在并匹配本次评测。
 
@@ -161,7 +161,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --dataset cirr --split test1 --mode full --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
-python report.py --run-dir ../CIR_data/runs/cirr/main/eval_combiner/full/test1/all \
+python report.py --run-dir ../CIR_data/runs/cirr/main/eval/full/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 ```
 

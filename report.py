@@ -117,7 +117,7 @@ def matched_combiner(path, context, run_dir=None):
         if run_dir is None or context["method_label"] == "COMBINER":
             return None
         parents = Path(run_dir).resolve().parents
-        if (len(parents) < 5 or parents[2].name != "eval_combiner"
+        if (len(parents) < 5 or parents[2].name != "eval"
                 or parents[0].name != context["split"] or parents[4].name != context["dataset"]):
             return None
         filename = "official_metrics.json" if context["split"] == "test1" else "metrics.json"
@@ -171,6 +171,7 @@ def same_retrieval_source(left, right):
     report_only_revisions = {
         "e707f3b4dcc854433feb88b31dbaf59b43187f20bd1edb0e3df1df84f62cf4ca",
         "bf59207b979ea715a0b56c3b25a5d9aec317842bc7c8e0d413f8c40502a152c5",
+        "16a0f56467c7458c8da229e14fb3cebb3eb9f1868b2d379281c3f83928d4dbc6",
     }
     a, b = left["evaluate.py"], right["evaluate.py"]
     same_evaluator = a == b or {a, b} <= report_only_revisions

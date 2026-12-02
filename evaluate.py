@@ -93,7 +93,7 @@ def evaluate(args, rank, world, device):
     bench = load_split(args.data_root, args.dataset, args.split, args.limit, rank == 0)
     experiment = experiment_dir(args)
     scope = f"first-{args.limit}" if args.limit else "all"
-    path = experiment / "eval_combiner" / args.mode / args.split / scope
+    path = experiment / "eval" / args.mode / args.split / scope
     if rank == 0:
         context = {"dataset": bench.dataset, "split": bench.split, "method_label": LABELS[args.mode],
                    "partial": len(bench.queries) < bench.total_queries, "protocol": PROTOCOL,
