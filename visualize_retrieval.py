@@ -46,7 +46,7 @@ def write_retrieval_examples(bench, mode, records, path, native_dir):
     indices = example_indices(bench)
     native = native_examples(bench, indices, native_dir) if native_dir else {}
     columns = 4 if native else 3
-    names = {"base": "Native", "lora": "LoRA", "full": "Full method"}
+    names = {"base": "Native", "lora": "LoRA", "plain_lora": "Plain LoRA", "full": "Full method"}
     captions = []
     heights = []
     for i in indices:

@@ -10,6 +10,7 @@ from tqdm import tqdm
 from data import load_split
 from gradient_cache import cached_backward, contrastive_loss
 from model import CIRModel
+from plain_lora import PlainLoRA
 from runtime import (arguments, atomic_file, distributed, experiment_dir, run_config,
                      save_tensor, stage_directory, write_json)
 
@@ -29,7 +30,8 @@ def plot_history(history, path):
     # Plot short-window means so large training runs remain legible.
     width = max(1, len(history) // 160)
     points = [history[i:i + width] for i in range(0, len(history), width)]
-    for key in ("loss", "InfoNCE", "visual"):
+    curves = ("loss", "InfoNCE", "visual") if "visual" in history[0] else ("InfoNCE",)
+    for key in curves:
         ax.plot([p[-1]["step"] for p in points],
                 [sum(row[key] for row in p) / len(p) for p in points], label=key,
                 marker="o" if len(points) == 1 else None)
@@ -75,13 +77,22 @@ def train(args, rank, world, device):
         raise ValueError(f"Got {n} training queries. Set --global-batch <= {n} or increase --limit.")
     per_epoch = math.ceil(n / batch)
     total = per_epoch * args.epochs
-    model_args = {key: getattr(args, key) for key in
-                  ("mode", "layer", "visual_dim", "rank", "lora_rank", "lora_alpha")}
-    config = run_config(args, bench, rank, ("train.py", "model.py", "method.py", "data.py", "runtime.py",
-                                            "gradient_cache.py"))
+    plain = args.mode == "plain_lora"
+    curves_for_progress = ("InfoNCE",) if plain else ("loss", "InfoNCE", "visual")
+    model_args = dict(mode=args.mode, lora_rank=args.lora_rank, lora_alpha=args.lora_alpha)
+    sources = ["train.py", "model.py", "method.py", "data.py", "runtime.py", "gradient_cache.py"]
+    if plain:
+        sources.append("plain_lora.py")
+    else:
+        model_args.update(layer=args.layer, visual_dim=args.visual_dim, rank=args.rank)
+    config = run_config(args, bench, rank, sources)
+    if plain:
+        for key in ("layer", "visual_dim", "rank", "editor_lr", "align_weight"):
+            del config[key]
     config["world_size"] = world
     with stage_directory(path, config, args.clean, rank):
-        model = CIRModel(args.model_path, **model_args).to(device)
+        model_class = PlainLoRA if plain else CIRModel
+        model = model_class(args.model_path, **model_args).to(device)
         model.train()
         if args.checkpoint_decoder:
             blocks = model.enable_decoder_checkpointing()
@@ -121,6 +132,9 @@ def train(args, rank, world, device):
             del ckpt
         if rank == 0:
             print(model.describe(), flush=True)
+            if plain:
+                print(f"Objective: query-to-target InfoNCE | temperature={args.temperature} | "
+                      f"LoRA r={args.lora_rank}, alpha={args.lora_alpha}, lr={args.lora_lr:g}", flush=True)
             print(f"train | {args.dataset} | {n} queries | {args.epochs} epochs | "
                   f"global batch={batch}, per GPU={batch // world} | resume step={start_step}/{total} | "
                   f"each epoch cycles {per_epoch * batch - n} shuffled samples to fill the final batch",
@@ -162,6 +176,8 @@ def train(args, rank, world, device):
                     metrics = {"loss": loss, "InfoNCE": retrieval, "visual": visual}
                     if diagnose:
                         metrics.update(outputs[3])
+                if plain:
+                    del metrics["visual"]
                 values = torch.stack([value.detach() for value in metrics.values()])
                 if world > 1:
                     dist.all_reduce(values)
@@ -186,8 +202,8 @@ def train(args, rank, world, device):
                                    f"predicted={row['visual']:.5f}, gain={row['visual_gain']:+.5f} | "
                                    f"edit/reference norm={row['relative_visual_edit']:.3%}")
                     history.append(row)
-                    progress.set_postfix(loss=f"{row['loss']:.3f}", nce=f"{row['InfoNCE']:.3f}",
-                                         visual=f"{row['visual']:.3f}", grad=f"{row['grad_norm']:.3f}")
+                    shown = {name: f"{row[name]:.3f}" for name in curves_for_progress}
+                    progress.set_postfix(**shown, grad=f"{row['grad_norm']:.3f}")
                 if checkpoint_step:
                     local_rng = (torch.get_rng_state(), torch.cuda.get_rng_state(device))
                     states = [None] * world
@@ -219,7 +235,7 @@ def train(args, rank, world, device):
 
 def main():
     parser = arguments(__doc__)
-    parser.add_argument("--mode", choices=["full", "lora"], default="full")
+    parser.add_argument("--mode", choices=["full", "lora", "plain_lora"], default="full")
     parser.add_argument("--layer", type=int, default=14, help="1-based decoder block after which to intervene.")
     parser.add_argument("--visual-dim", type=int, default=256)
     parser.add_argument("--rank", type=int, default=16, help="Rank of the visual transformation.")
@@ -235,9 +251,13 @@ def main():
     parser.add_argument("--editor-lr", type=float, default=1e-4)
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
     parser.add_argument("--temperature", type=float, default=0.05)
-    parser.add_argument("--align-weight", type=float, default=0.1)
+    parser.add_argument("--align-weight", type=float, help="Visual loss weight (full default: 0.1).")
     parser.add_argument("--save-every", type=int, default=50)
     args = parser.parse_args()
+    if args.align_weight is None:
+        args.align_weight = 0.0 if args.mode == "plain_lora" else 0.1
+    if args.mode == "plain_lora" and args.align_weight != 0:
+        parser.error("plain_lora uses only InfoNCE and requires --align-weight 0.")
     with distributed() as runtime:
         train(args, *runtime)
 

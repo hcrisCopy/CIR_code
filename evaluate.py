@@ -12,6 +12,7 @@ from data import load_split
 from gallery_cache import gallery_config, gallery_inputs, shard_file, shards, shared_gallery
 from metrics import PROTOCOL, cirr_submission, normalized_features, rank_query, scope_signature, summarize
 from model import CIRModel
+from plain_lora import PlainLoRA
 from report import CIRR_COUNTS, matched_combiner, matching_native, render_report, same_retrieval_source
 from runtime import (arguments, distributed, experiment_dir, read_json, run_config,
                      stage_directory, synchronize, write_json)
@@ -19,7 +20,7 @@ from visualize_retrieval import write_retrieval_examples
 
 
 LABELS = {"base": "Qwen3-VL-Embedding-2B", "lora": "Qwen3-VL-Embedding-2B + LoRA",
-          "full": "Ours (Qwen3-VL-Embedding-2B)"}
+          "plain_lora": "Plain LoRA + InfoNCE", "full": "Ours (Qwen3-VL-Embedding-2B)"}
 
 
 @torch.inference_mode()
@@ -99,8 +100,11 @@ def evaluate(args, rank, world, device):
                    "partial": len(bench.queries) < bench.total_queries, "protocol": PROTOCOL,
                    "scope_sha256": scope_signature(bench), "queries": len(bench.queries)}
         reproduced = matched_combiner(args.combiner_metrics, context, path)
-    config = run_config(args, bench, rank, ("evaluate.py", "model.py", "method.py", "data.py", "gallery_cache.py",
-                                            "metrics.py", "report.py", "runtime.py", "visualize_retrieval.py"))
+    sources = ("evaluate.py", "model.py", "method.py", "data.py", "gallery_cache.py",
+               "metrics.py", "report.py", "runtime.py", "visualize_retrieval.py")
+    if args.mode == "plain_lora":
+        sources += ("plain_lora.py",)
+    config = run_config(args, bench, rank, sources)
     clean_gallery = config.pop("clean_gallery", False)
     config.pop("combiner_metrics", None)  # A report input does not alter embeddings or rankings.
     config["protocol"] = PROTOCOL
@@ -125,18 +129,21 @@ def evaluate(args, rank, world, device):
         image_signature = gallery_inputs(feature_bench, args.data_root)
         # Scope comparisons also include pixel bytes if an image was replaced with identical file metadata.
         config["inputs"] = hashlib.sha256((config["inputs"] + image_signature).encode()).hexdigest()
-        config["gallery"] = gallery_config(config, image_signature, device)
         manifest = path / "config.json"
         if manifest.is_file() and not (args.clean or clean_gallery):
             saved_source = read_json(manifest).get("source")
             if same_retrieval_source(saved_source, config["source"]):
                 # Resumed shards retain the source recorded when they were computed.
                 config["source"] = saved_source
+        config["gallery"] = gallery_config(config, image_signature, device)
+        if args.mode == "plain_lora":
+            config["gallery"]["source"]["plain_lora.py"] = config["source"]["plain_lora.py"]
     with stage_directory(path, config, args.clean or clean_gallery, rank):
         settings = read_json(path / "config.json")
         if adapter and settings["adapter_sha256"] != config["adapter_sha256"]:
             raise ValueError("Workers loaded different adapter revisions. Relaunch with a stable checkpoint.")
-        model = CIRModel(args.model_path, **model_args)
+        encoder = PlainLoRA if args.mode == "plain_lora" else CIRModel
+        model = encoder(args.model_path, **model_args)
         if adapter:
             model.load_adapter_state(adapter["weights"])
             del adapter
@@ -165,7 +172,7 @@ def evaluate(args, rank, world, device):
 
 if __name__ == "__main__":
     parser = arguments(__doc__)
-    parser.add_argument("--mode", choices=("base", "lora", "full"), default="base")
+    parser.add_argument("--mode", choices=tuple(LABELS), default="base")
     parser.add_argument("--split", choices=("val", "test1"), default="val")
     parser.add_argument("--batch-size", type=int, default=8, help="Number of examples per GPU forward.")
     parser.add_argument("--combiner-metrics", type=Path,

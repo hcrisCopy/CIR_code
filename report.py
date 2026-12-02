@@ -73,6 +73,16 @@ def comparison(dataset, split, result, method_label, partial=False, native=None,
     observed = _metric_values(dataset, split, result) if result is not None else [None] * len(headers)
     local_split = split + (" (sampled)" if partial else "")
     row(method_label, local_split, observed, ".2f")
+    if native is not None:
+        base_scores = _metric_values(dataset, split, native)
+        row("Qwen3-VL-Embedding-2B (native)", local_split, base_scores, ".2f")
+        if result is not None:
+            delta = [x - y if x is not None and y is not None else None
+                     for x, y in zip(observed, base_scores)]
+            row("Run − native (pp)", local_split, delta, "+.2f")
+    elif method_label == "Plain LoRA + InfoNCE":
+        notes.append("For the native comparison, use a matching base evaluation in the same run, split and scope."
+                     + (" Record its official scores too." if split == "test1" else ""))
     if method_label != "COMBINER":
         if reproduced is not None:
             row("COMBINER (reproduced)", local_split, _metric_values(dataset, split, reproduced), ".2f")
@@ -80,8 +90,6 @@ def comparison(dataset, split, result, method_label, partial=False, native=None,
             row("COMBINER (reproduced, pending)", local_split, [None] * len(headers), ".2f")
     if split == paper_split and not partial:
         row("COMBINER (TIP 2026, paper)", split, paper, ".2f")
-    if native is not None:
-        row("Qwen3-VL-Embedding-2B (native)", local_split, _metric_values(dataset, split, native), ".2f")
     if split == paper_split and not partial and result is not None:
         delta = [local - reference for local, reference in zip(observed, paper)]
         row("Run − paper (pp)", split, delta, "+.2f")
@@ -161,21 +169,24 @@ def saved_official(run_dir, *, strict=True):
 
 
 def same_retrieval_source(left, right):
-    """Compare numerical source identities across the report-only auto-discovery migration."""
+    """Compare numerical source identities across compatible evaluator revisions."""
     if not isinstance(left, dict) or not isinstance(right, dict) or set(left) != set(right):
         return False
     if not {"evaluate.py", "report.py"} <= left.keys():
         return False
-    # These exact Linux file hashes differ only in report lookup, cache validation and output.
-    # Any subsequent evaluator edit retains its own hash. Ranking and model files compare byte for byte.
+    # These evaluator revisions share the original ranking code and existing encoder paths.
+    # The new adapter has its own source hash, included in its stage and gallery identities.
     report_only_revisions = {
         "e707f3b4dcc854433feb88b31dbaf59b43187f20bd1edb0e3df1df84f62cf4ca",
         "bf59207b979ea715a0b56c3b25a5d9aec317842bc7c8e0d413f8c40502a152c5",
         "16a0f56467c7458c8da229e14fb3cebb3eb9f1868b2d379281c3f83928d4dbc6",
+        "aa60f37588eeb438a943ca0a0fd886fcb65f9674e47573ab9a1a407eff3b4f55",
     }
     a, b = left["evaluate.py"], right["evaluate.py"]
     same_evaluator = a == b or {a, b} <= report_only_revisions
-    return same_evaluator and all(left[k] == right[k] for k in left if k not in {"evaluate.py", "report.py"})
+    # Both output modules consume rankings only after the scoring and shard writes are complete.
+    output_only = {"report.py", "visualize_retrieval.py"}
+    return same_evaluator and all(left[k] == right[k] for k in left if k != "evaluate.py" and k not in output_only)
 
 
 def matching_native(run_dir):
@@ -184,7 +195,7 @@ def matching_native(run_dir):
     if not (run_dir / "config.json").is_file():
         return None
     config = read_json(run_dir / "config.json")
-    if config.get("mode") not in {"full", "lora"}:
+    if config.get("mode") not in {"full", "lora", "plain_lora"}:
         return None
     # eval/<mode>/<split>/<scope> and eval/base/<split>/<scope> are siblings.
     base_dir = run_dir.parents[2] / "base" / config["split"] / run_dir.name
@@ -192,7 +203,13 @@ def matching_native(run_dir):
         return None
     baseline = read_json(base_dir / "config.json")
     keys = ("dataset", "split", "inputs", "base_model", "torch", "packages", "batch_size", "protocol")
-    if not same_retrieval_source(baseline.get("source"), config.get("source")):
+    source = config.get("source")
+    if config["mode"] == "plain_lora":
+        if not isinstance(source, dict) or "plain_lora.py" not in source:
+            return None
+        # Native embeddings do not execute the adapter. Compare their shared retrieval path.
+        source = {name: digest for name, digest in source.items() if name != "plain_lora.py"}
+    if not same_retrieval_source(baseline.get("source"), source):
         return None
     if baseline["mode"] != "base" or any(
         key not in baseline or key not in config or baseline[key] != config[key] for key in keys

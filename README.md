@@ -1,6 +1,6 @@
 # CIR · 意图指导的视觉特征变换
 
-用 Qwen3-VL-Embedding-2B 分别在 FashionIQ、CIRR 上做三个阶段的实验：原始模型评测、LoRA 与三个模块联合训练、微调后评测。查询输入是参考图和修改文本，图库每张图片只编码一次。
+用 Qwen3-VL-Embedding-2B 在 FashionIQ、CIRR 上比较原始模型、普通 LoRA + InfoNCE 和加入三个模块的完整方法。每个数据集单独训练。查询输入参考图和修改文本，图库只输入商品图或场景图。
 
 | 模块 | 默认实现 |
 | --- | --- |
@@ -110,7 +110,43 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 FashionIQ 验证分数保存在 `../CIR_data/runs/fashioniq/main/eval/base/val/all/metrics.json`。CIRR 在 `../CIR_data/runs/cirr/main/eval/base/test1/all/` 生成 `recall.json`（全库）和 `recall_subset.json`（组内）。将这两个文件下载到本地，分别提交到 [CIRR 官网](https://cirr.zheyuanliu.me/how-to) 获取原始模型的测试分数。
 
-### 2. 训练 LoRA 和三个模块
+### 2. 普通 LoRA + InfoNCE 微调
+
+在 `CIR_code/` 下运行。给语言解码器全部 28 层的 Q/K/V/O 加 LoRA（秩 8、alpha 16），冻结视觉编码器和原始权重。查询和图库共用一套 LoRA，只用查询到目标图的 InfoNCE 训练。每步全局 32 对，跨卡共享候选。两个数据集各保存一份第 3 轮结束时的权重。
+
+**FashionIQ**　训练完成后评测 val，与步骤 1 的 base 比较。
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
+  --dataset fashioniq --mode plain_lora --run main --limit 0 --epochs 3 --global-batch 32 --encoder-microbatch 4 \
+  --lora-rank 8 --lora-alpha 16 --lora-lr 2e-5 --temperature 0.05 --warmup-ratio 0.05 --save-every 50 \
+  --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
+
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
+  --dataset fashioniq --split val --mode plain_lora --run main --limit 0 --batch-size 8 \
+  --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
+```
+
+看 `../CIR_data/runs/fashioniq/main/eval/plain_lora/val/all/comparison.md`。同一 `main` 下已有匹配的 base 结果时，`Run − native (pp)` 逐列给出 Dress、Shirt、Tops & Tees 和三类平均 R@10、R@50 的变化（百分点）。
+
+**CIRR**　训练完成后导出 test1。
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
+  --dataset cirr --mode plain_lora --run main --limit 0 --epochs 3 --global-batch 32 --encoder-microbatch 4 \
+  --lora-rank 8 --lora-alpha 16 --lora-lr 2e-5 --temperature 0.05 --warmup-ratio 0.05 --save-every 50 \
+  --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
+
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
+  --dataset cirr --split test1 --mode plain_lora --run main --limit 0 --batch-size 8 \
+  --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
+```
+
+从 `../CIR_data/runs/cirr/main/eval/plain_lora/test1/all/` 下载 `recall.json` 和 `recall_subset.json`，手动提交 CIRR 官网。按步骤 5 登记返回的分数后，查看同目录的 `comparison.md`。
+
+权重、续训断点和 InfoNCE 曲线在 `../CIR_data/runs/<dataset>/main/train/plain_lora/`。中断后重跑原命令即可。单卡把进程数改为 1，保持全局 batch 为 32。显存紧张时，训练命令加 `--checkpoint-decoder`，并把 `--encoder-microbatch` 调小。
+
+### 3. 训练 LoRA 和三个模块
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
@@ -132,7 +168,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
 
 `train/full/` 保存权重、断点、`history.json` 和损失曲线 `loss.png`。`mechanism.png` 在同一批样本上比较原始视觉特征与变换后特征到目标的匹配损失，并显示相对改变量。正的匹配增益表示这一批预测特征更接近目标。
 
-### 3. 评测微调后的模型
+### 4. 评测完整方法
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
@@ -148,14 +184,17 @@ FashionIQ 的 `../CIR_data/runs/fashioniq/main/eval/full/val/all/` 保存 `metri
 
 对比表自动读取同数据集、同划分和同查询范围的 COMBINER 结果。使用其他目录时，可用 `--combiner-metrics` 指定 FashionIQ 的 `metrics.json` 或 CIRR 的 `official_metrics.json`。
 
-仅 LoRA 对照将步骤 2、3 的 `--mode full` 改为 `--mode lora`。消融视觉监督时，两步均用 `--run no_alignment`，训练时设 `--align-weight 0`。中断后重跑原命令即可续跑。同一实验仅调整评测 `--limit` 时复用已编码的完整图库。`--clean` 重建当前查询结果，`--clean-gallery` 同时重建对应的图库缓存。
+若要在与完整方法相同的前 14 层做 LoRA 消融，将步骤 3、4 的 `--mode full` 改为 `--mode lora`。消融视觉监督时，两步均用 `--run no_alignment`，训练时设 `--align-weight 0`。中断后重跑原命令即可续跑。同一实验仅调整评测 `--limit` 时复用已编码的完整图库。`--clean` 重建当前查询结果，`--clean-gallery` 同时重建对应的图库缓存。
 
-### 4. 登记 CIRR 官网分数
+### 5. 登记 CIRR 官网分数
 
 拿到官网分数后，在 `CIR_code/` 下把对应命令中的占位符换成该模型的百分数。每次登记会在对应目录写入 `official_metrics.json` 并更新 `comparison.md`。
 
 ```bash
 python report.py --run-dir ../CIR_data/runs/cirr/main/eval/base/test1/all \
+  --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
+
+python report.py --run-dir ../CIR_data/runs/cirr/main/eval/plain_lora/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 
 python report.py --run-dir ../CIR_data/runs/cirr/main/eval/full/test1/all \
