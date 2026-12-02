@@ -148,7 +148,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 ### 3. 训练 SR-LKA
 
-在 `CIR_code/` 下运行。以下命令默认全量、八卡；当前单卡服务器将进程数改为 1。小样本可在抽取和训练两步都设 `--limit 96 --run smoke`，训练用 `--epochs 1`。
+在 `CIR_code/` 下运行。以下命令默认全量、八卡。按可见 GPU 数设置进程数，单卡填 1，双卡填 2。小样本可在抽取和训练两步都设 `--limit 96 --run smoke`，训练用 `--epochs 1`。
 
 **抽取原始 HS**　保存第 28 层原始 2048 维 BF16 视觉、修改文本和末位 token，以及原生查询、纯图向量。纯图按训练三元组中的图像 ID 去重。中断后重跑同一条命令。
 
@@ -180,7 +180,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-候选池来自当前训练三元组出现过的图像。排除参考图、该参考图的所有已标注目标和目标近重复图。候选须同时满足两个条件：Base 图文查询偏好真实目标，且加入修改指令后，目标相对候选的分差比纯参考图又有增加。日志报告通过筛选的查询与候选数；无合格候选的样本只算 InfoNCE。筛选提供的是训练信号，候选的语义冲突尚需人工抽查。
+候选池来自本次选中训练三元组里的图像。即使设置了 `--limit`，也会查完整训练划分，排除同一参考图的所有已标注目标，同时排除参考图和目标近重复图。Base 图文查询须更偏好真实目标，加上修改指令后，目标相对候选的分差还须比纯参考图更大。日志报告通过筛选的查询与候选数。没有合格候选的样本只算 InfoNCE。候选是否存在语义冲突仍需人工抽查。
 
 **消融**　训练和评测使用相同的 `--mode`。全方法与普通 Adapter 默认都有 5,242,880 个可训练参数。
 

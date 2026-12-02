@@ -15,7 +15,7 @@ from gradient_cache import contrastive_loss
 from runtime import (arguments, atomic_file, distributed, experiment_dir, run_config,
                      save_tensor, stage_directory, synchronize, write_json)
 from sr_lka.cache import prepare_features
-from sr_lka.mining import mine_negatives
+from sr_lka.mining import known_targets_by_reference, mine_negatives, positive_index_signature
 from sr_lka.model import SRLKA, VARIANTS, dsc_loss, fit_calibration, variant_for
 from sr_lka.provenance import package_sources
 
@@ -35,7 +35,7 @@ def plot_history(history, path):
     plt.close(fig)
 
 
-def load_supervision(args, store, bench, path, rank, world, device):
+def load_supervision(args, store, bench, path, rank, world, device, known_targets):
     means, gallery = store.image_tables()
     calibration = None
     if variant_for(args.mode) in ("full", "random_basis"):
@@ -54,6 +54,7 @@ def load_supervision(args, store, bench, path, rank, world, device):
         file = path / "negatives.pt"
         if rank == 0 and not file.exists():
             labels = mine_negatives(bench.queries, store.image_names, gallery, store.query_embeddings(),
+                                    known_targets=known_targets,
                                     top_k=args.mine_top_k, keep=args.negatives, gap=args.positive_gap,
                                     edit_gap=args.edit_gap, duplicate_cos=args.duplicate_cos, device=device)
             save_tensor(file, labels)
@@ -82,9 +83,9 @@ def epoch_order(n, batch, epoch):
     return order
 
 
-def optimize(args, bench, store, path, config, rank, world, device):
+def optimize(args, bench, store, path, config, rank, world, device, known_targets):
     before = time.perf_counter()
-    gallery, calibration, labels = load_supervision(args, store, bench, path, rank, world, device)
+    gallery, calibration, labels = load_supervision(args, store, bench, path, rank, world, device, known_targets)
     lookup = {name: i for i, name in enumerate(store.image_names)}
     target_ids = torch.tensor([lookup[q.target] for q in bench.queries], dtype=torch.long)
     # Keep the native frozen embeddings in one compact table; only selected rows enter each batch.
@@ -209,9 +210,17 @@ def train(args, rank, world, device):
             if rank == 0:
                 print(f"Frozen train features ready: {store.directory}", flush=True)
             return
+        known_targets = None
+        if rank == 0 and args.mode in ("sr_lka", "sr_lka_random") and args.dsc_weight > 0:
+            train_rows = bench.queries
+            if len(train_rows) < bench.total_queries:
+                train_rows = load_split(args.data_root, args.dataset, "train", limit=0).queries
+            known_targets = known_targets_by_reference(train_rows, bench.queries, store.image_names)
+            # A positive annotated outside a debug subset can change its mined negatives.
+            config["train_positive_index_sha256"] = positive_index_signature(known_targets)
         path = experiment_dir(args) / "train" / args.mode
         with stage_directory(path, config, args.clean, rank):
-            optimize(args, bench, store, path, config, rank, world, device)
+            optimize(args, bench, store, path, config, rank, world, device, known_targets)
     finally:
         store.close()
 
