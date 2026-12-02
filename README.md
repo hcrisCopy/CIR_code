@@ -152,39 +152,52 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 仅 LoRA 对照将步骤 2、3 的 `--mode full` 改为 `--mode lora`。消融视觉监督时，两步均用 `--run no_alignment`，训练时设 `--align-weight 0`。中断后重跑原命令即可续跑。同一实验仅调整评测 `--limit` 时复用已编码的完整图库。`--clean` 重建当前查询结果，`--clean-gallery` 同时重建对应的图库缓存。
 
-## 对照 TIP 2026 COMBINER
+### 4. 导出本方法的 CIRR 测试结果
 
-两套模型使用同一批查询、候选图和召回计算。结果写入 `eval_combiner/`。[COMBINER 作者仓库](https://github.com/iLearn-Lab/TIP26-COMBINER)
-
-- **FashionIQ（论文表 II）**。每类候选取验证标注中所有参考图和目标图的并集，Dress、Shirt、Top&Tee 各有 2,628、3,089、2,902 张。验证前将三份 `correction_dict_*.json` 放入 `../CIR_data/datasets/FashionIQ/captions/`。排序排除当前参考图，报告各类 R@10/50 和宏平均。[拼写词典](https://github.com/iLearn-Lab/TPAMI24-LIMN/tree/7d7bc9b116f594a65ac22457491edf28a88d3c3e/correct_files)
-- **CIRR（论文表 III）**。rc2 全库和组内均排除参考图，报告 R@1/5/10/50、Rs@1/2/3 及 Avg. = (R@5 + Rs@1) / 2。验证集有 4,181 条标注，论文数值来自隐藏标签的 4,148 条 test1 查询。
-
-先完成 Qwen 评测、后拿到 COMBINER 指标时，运行以下命令即可刷新已有对照表。论文行只在对应的完整划分显示，同设置原始 2B 有结果时另列一行。
-
-```bash
-python report.py --run-dir ../CIR_data/runs/fashioniq/main/eval_combiner/full/val/all \
-  --combiner-metrics ../CIR_data/runs/fashioniq/combiner/eval/val/metrics.json
-
-python report.py --run-dir ../CIR_data/runs/cirr/main/eval_combiner/full/val/all \
-  --combiner-metrics ../CIR_data/runs/cirr/combiner/eval/val/metrics.json
-```
-
-导出 CIRR 测试预测：
+在 `CIR_code/` 下执行。将输出目录中的 `recall.json` 和 `recall_subset.json` 分别提交到 CIRR 官网，拿到分数后用第二条命令登记。[CIRR 官方评测](https://cirr.zheyuanliu.me/how-to)
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
   --dataset cirr --split test1 --mode full --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
-```
-
-分别提交两个方法各自导出的 `recall.json`（全库）与 `recall_subset.json`（组内）。COMBINER 的文件在 `../CIR_data/runs/cirr/combiner/eval/test1/`，Ours 的文件在 `../CIR_data/runs/cirr/main/eval_combiner/full/test1/all/`。按下列顺序登记，每条命令的占位符分别替换成**该方法**的官方百分数。表 III 取全库 R@1/5/10/50 和组内 Rs@1/2/3。[CIRR 官方提交流程](https://cirr.zheyuanliu.me/how-to)
-
-```bash
-python report.py --run-dir ../CIR_data/runs/cirr/combiner/eval/test1 \
-  --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 
 python report.py --run-dir ../CIR_data/runs/cirr/main/eval_combiner/full/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 ```
 
-每次登记生成与本方法两份提交文件 SHA-256 绑定的 `official_metrics.json`。第二条命令自动配对 COMBINER 的官方回分，打印两行实测值并写入 Ours 目录的 `comparison.md`。已有两份官方结果时，仅传 Ours 的 `--run-dir` 即可重印。自定义 COMBINER 目录时显式传 `--combiner-metrics 路径/official_metrics.json`。
+## COMBINER 官方代码复现
+
+FashionIQ 和 CIRR 分别用作者的 `train.py` 训练。以下命令均在与 `CIR_code/`、`CIR_data/` 同级的 **`TIP26-COMBINER/`** 下执行，使用 `combiner_env` 环境和前文准备的 OpenCLIP 权重。[作者仓库](https://github.com/iLearn-Lab/TIP26-COMBINER)
+
+**首次准备**　运行过本项目的 `prepare.py` 后，为原版加载器建立目录链接，并补齐 FashionIQ 的三份拼写词典。
+
+```bash
+conda activate combiner_env
+mkdir -p ../CIR_data/datasets/FashionIQ/resized_image data/CIR_data/cirr_data
+ln -sr -t ../CIR_data/datasets/FashionIQ/resized_image ../CIR_data/datasets/FashionIQ/{dress,shirt,toptee}
+ln -sr -t ../CIR_data/datasets/CIRR ../CIR_data/datasets/CIRR/cirr/{captions,image_splits}
+ln -srT ../CIR_data/datasets/CIRR data/CIR_data/cirr_data/CIRR
+wget -nc -P ../CIR_data/datasets/FashionIQ/captions https://raw.githubusercontent.com/iLearn-Lab/TPAMI24-LIMN/7d7bc9b116f594a65ac22457491edf28a88d3c3e/correct_files/correction_dict_{dress,shirt,toptee}.json
+```
+
+**训练与验证**　保留数据路径末尾的 `/`。其余参数采用作者代码默认值（batch size 64，最多 30 轮）。显存不足时可显式调小 `--batch_size`。
+
+```bash
+mkdir -p ../CIR_data/runs/{fashioniq,cirr}/combiner/train
+
+python train.py --dataset fashioniq --fashioniq_path ../CIR_data/datasets/FashionIQ/ \
+  --model_dir ../CIR_data/runs/fashioniq/combiner/train
+
+python train.py --dataset cirr --cirr_path ../CIR_data/datasets/CIRR/ \
+  --model_dir ../CIR_data/runs/cirr/combiner/train
+```
+
+FashionIQ 每轮自动验证，`train.log` 按 dress、shirt、toptee 记录 R@1/10/50，`metrics_best.json` 保存最佳验证轮的分项结果。CIRR 每轮记录全库和组内召回。两套训练都会在各自的 `--model_dir` 中保存每轮权重。
+
+**CIRR 测试**　在 `TIP26-COMBINER/` 下运行作者的提交脚本，传入训练输出目录。若提示缺少 `clip`，在 `combiner_env` 中执行 `python -m pip install git+https://github.com/openai/CLIP.git`。
+
+```bash
+python cirr_test_submission.py ../CIR_data/runs/cirr/combiner/train
+```
+
+脚本为目录中的各个权重导出两份 JSON。按 `train.log` 中验证集七项召回之和选定轮次，向官网分别提交该轮的 `CIRR_pred_ranks_recallmodel_epoch_N.json` 和 `CIRR_pred_ranks_recall_subsetmodel_epoch_N.json`，文件与权重同目录，`N` 从 0 开始。[作者测试脚本](https://github.com/iLearn-Lab/TIP26-COMBINER/blob/4feab4c9af99c4db6f0c24bcba4a32990806fc95/cirr_test_submission.py#L96)
