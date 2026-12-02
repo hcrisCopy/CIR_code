@@ -205,35 +205,10 @@ python train.py --dataset cirr --cirr_path ../CIR_data/datasets/CIRR/ \
   --model_dir ../CIR_data/runs/cirr/combiner/train
 ```
 
-**FashionIQ 测试（val）**　作者每轮自动评测 dress、shirt、toptee，按三类平均 R@10 选最佳轮。用下面的命令查看该轮分数。
+**FashionIQ 验证结果（val）**　训练时每轮自动评测 dress、shirt、toptee，按三类平均 R@10 选最佳轮。训练结束后，在 `TIP26-COMBINER/` 下直接查看该轮各类别的 R@1、R@10 和 R@50。
 
 ```bash
 python -m json.tool ../CIR_data/runs/fashioniq/combiner/train/metrics_best.json
-```
-
-要从权重重新评测，在 `TIP26-COMBINER/` 执行下面的命令，直接调用作者的 `test()`。本次最佳是第 3 轮，对应 `model_epoch_2.pt`（编号从 0 开始）。作者在训练结束时才写入 `best_model.pt`，其中是最后一轮的参数。
-
-```bash
-python - --dataset fashioniq --fashioniq_path ../CIR_data/datasets/FashionIQ/ \
-  --restore_file ../CIR_data/runs/fashioniq/combiner/train/model_epoch_2.pt --batch_size 32 <<'PY'
-import torch
-from train import args, load_dataset
-from test import test
-
-torch.backends.cuda.enable_flash_sdp(False)
-data = load_dataset()
-model = torch.load(args.restore_file, map_location="cuda")
-categories = ("dress", "shirt", "toptee")
-scores = {}
-for category in categories:
-    scores.update(test(args, model, data, category))
-
-print("Category    R@10   R@50")
-for category in categories:
-    print(f"{category:8}  {scores[category + '_r10']:5.2f}  {scores[category + '_r50']:5.2f}")
-averages = [sum(scores[f"{c}_r{k}"] for c in categories) / len(categories) for k in (10, 50)]
-print(f"Average   {averages[0]:5.2f}  {averages[1]:5.2f}")
-PY
 ```
 
 **CIRR 测试（test1）**　CIRR 训练完成后，在 `TIP26-COMBINER/` 用作者的脚本生成官网提交文件。
