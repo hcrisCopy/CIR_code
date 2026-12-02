@@ -2,6 +2,7 @@
 
 import math
 import time
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -38,11 +39,14 @@ def load_supervision(args, store, bench, path, rank, world, device):
     means, gallery = store.image_tables()
     calibration = None
     if variant_for(args.mode) in ("full", "random_basis"):
-        file = path / "calibration.pt"
-        if rank == 0 and not file.exists():
-            print(f"Calibrating {len(means)} distinct training images | ridge={args.ridge:g}", flush=True)
-            save_tensor(file, fit_calibration(means, gallery, ridge=args.ridge))
-        synchronize()
+        # Share the identical fit across ablations and across different worker counts.
+        calibration_dir = store.directory / "calibration" / f"ridge-{args.ridge:g}"
+        source = package_sources("model.py") if rank == 0 else {}
+        file = calibration_dir / "weights.pt"
+        with stage_directory(calibration_dir, {"ridge": args.ridge, "source": source}, False, rank):
+            if rank == 0 and not file.exists():
+                print(f"Calibrating {len(means)} distinct training images | ridge={args.ridge:g}", flush=True)
+                save_tensor(file, fit_calibration(means, gallery, ridge=args.ridge))
         calibration = torch.load(file, weights_only=True, map_location="cpu")
         store.prepare_bases(calibration, args.basis_rank, rank, world, device)
     labels = None
@@ -195,7 +199,8 @@ def train(args, rank, world, device):
     config = run_config(args, bench, rank, ("model.py", "data.py", "runtime.py", "gradient_cache.py"))
     if rank == 0:
         config["source"].update(package_sources("train.py", "cache.py", "model.py", "encoder.py", "mining.py"))
-    for key in ("cache_only", "clean_cache"):
+    # An imported archive and its already-verified local copy describe the same training data.
+    for key in ("cache_only", "clean_cache", "raw_cache"):
         config.pop(key)
     config["world_size"] = world
     store = prepare_features(args, bench, config, rank, world, device)
@@ -212,7 +217,6 @@ def train(args, rank, world, device):
 
 
 def main():
-    from pathlib import Path
     parser = arguments(__doc__)
     parser.add_argument("--mode", choices=tuple(VARIANTS), default="sr_lka")
     parser.add_argument("--layer", type=int, default=28)
