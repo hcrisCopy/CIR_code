@@ -12,7 +12,7 @@
 
 ## 环境与模型
 
-在服务器的 `CIR_code/` 下执行。模型放到 `../Qwen/`，数据和实验产物放到 `../CIR_data/`。
+本项目的命令在服务器的 `CIR_code/` 下执行。Qwen 权重放到 `../Qwen/`，数据和实验产物放到 `../CIR_data/`。
 
 已部署的 AutoDL 实例可从登录目录直接进入：
 
@@ -32,6 +32,15 @@ python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://downl
 python -m pip install -r requirements.txt
 
 hf download Qwen/Qwen3-VL-Embedding-2B --local-dir ../Qwen/Qwen3-VL-Embedding-2B
+```
+
+### 原版 COMBINER 的 CLIP 权重
+
+复现 COMBINER 时，在**作者仓库根目录**（原版 `train.py` 所在目录）执行。FashionIQ 和 CIRR 共用这份 OpenCLIP ViT-H/14 初始权重。[原版加载代码](https://github.com/iLearn-Lab/TIP26-COMBINER/blob/4feab4c9af99c4db6f0c24bcba4a32990806fc95/train.py#L96)
+
+```bash
+hf download laion/CLIP-ViT-H-14-laion2B-s32B-b79K open_clip_pytorch_model.bin \
+  --local-dir ./Pretrain_Model/CLIP-ViT-H-14-laion2B-s32B-b79K
 ```
 
 ## 数据准备
