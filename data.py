@@ -1,5 +1,6 @@
 """Read original benchmark files using the TIP 2026 COMBINER query and gallery definitions."""
 
+import filecmp
 import json
 import string
 from dataclasses import dataclass
@@ -40,6 +41,41 @@ def _json(path: Path):
         return json.load(handle)
 
 
+def _dataset_directory(root: Path, prepared: str, legacy: str) -> Path:
+    if not (root / prepared).exists() and (root / legacy).is_dir():
+        return root / legacy
+    return root / prepared
+
+
+def _fashion_image_paths(root: Path, galleries: dict[str, list[str]]) -> dict[str, Path]:
+    if root.name == "FashionIQ":
+        paths = {}
+        for category, names in galleries.items():
+            for name in names:
+                path = root / category / f"{name}.jpg"
+                if not path.is_file():
+                    raise FileNotFoundError(f"Missing FashionIQ image: {path}")
+                # The HF archive stores one image per ASIN, including ASINs shared by categories.
+                previous = paths.setdefault(name, path)
+                if previous != path and not filecmp.cmp(previous, path, shallow=False):
+                    raise ValueError(f"Conflicting copies of FashionIQ image {name}: {previous}, {path}")
+        return paths
+
+    # Previously prepared HF datasets keep all images in a single directory.
+    ids = dict.fromkeys(name for names in galleries.values() for name in names)
+    paths = {}
+    image_dir = root / "images"
+    for path in image_dir.iterdir():
+        if path.suffix.lower() in {".png", ".jpg", ".jpeg"} and path.stem in ids:
+            if path.stem in paths:
+                raise ValueError(f"Multiple files for FashionIQ image {path.stem}: {paths[path.stem]}, {path}")
+            paths[path.stem] = path
+    missing = ids.keys() - paths.keys()
+    if missing:
+        raise FileNotFoundError(f"{len(missing)} FashionIQ images missing in {image_dir}, e.g. {min(missing)}")
+    return {name: paths[name] for name in ids}
+
+
 def _cirr(root: Path, split: str, show_progress: bool, combiner_text: bool) -> Benchmark:
     if split not in {"train", "val", "test1"}:
         raise ValueError(f"Unsupported CIRR split {split!r}; use train, val or test1.")
@@ -68,7 +104,6 @@ def _fashioniq(root: Path, split: str, show_progress: bool, combiner_text: bool)
         raise ValueError(f"Use FashionIQ train or val for labeled retrieval, received {split!r}.")
     gallery_by_category = {}
     index_galleries = {}
-    image_ids = {}
     queries = []
     for category in FASHION_CATEGORIES:
         gallery = _json(root / "image_splits" / f"split.{category}.{split}.json")
@@ -76,7 +111,6 @@ def _fashioniq(root: Path, split: str, show_progress: bool, combiner_text: bool)
         if len(category_ids) != len(gallery):
             raise ValueError(f"Duplicate gallery ID in FashionIQ {category}/{split}.")
         index_galleries[category] = gallery
-        image_ids.update(dict.fromkeys(gallery))
         rows = _json(root / "captions" / f"cap.{category}.{split}.json")
         corrections = _json(root / "captions" / f"correction_dict_{category}.json") if combiner_text else None
         # datasets_openclip.FashionIQ.get_test_data visits source then target per query.
@@ -105,19 +139,8 @@ def _fashioniq(root: Path, split: str, show_progress: bool, combiner_text: bool)
             used[target] = None
         gallery_by_category[category] = list(used) if split == "val" else gallery
 
-    image_paths = {}
-    image_dir = root / "images"
-    for path in image_dir.iterdir():
-        if path.suffix.lower() in {".png", ".jpg", ".jpeg"} and path.stem in image_ids:
-            if path.stem in image_paths:
-                raise ValueError(f"Multiple files for FashionIQ image {path.stem}: {image_paths[path.stem]}, {path}")
-            image_paths[path.stem] = path
-    missing = image_ids.keys() - image_paths.keys()
-    if missing:
-        raise FileNotFoundError(f"{len(missing)} FashionIQ {split} images missing in {image_dir}, e.g. {min(missing)}")
-    # Some IDs occur in two categories. Keep one path and both gallery memberships.
-    ordered_paths = {name: image_paths[name] for name in image_ids}
-    return Benchmark("fashioniq", split, queries, ordered_paths, gallery_by_category, len(queries), index_galleries)
+    paths = _fashion_image_paths(root, index_galleries)
+    return Benchmark("fashioniq", split, queries, paths, gallery_by_category, len(queries), index_galleries)
 
 
 def load_split(data_root: str | Path, dataset: str, split: str, limit: int = 0,
@@ -129,9 +152,11 @@ def load_split(data_root: str | Path, dataset: str, split: str, limit: int = 0,
     # The Qwen training recipe predates TIP26. All evaluation uses the authors' text.
     combiner_text = split != "train" or combiner_training
     if dataset == "cirr":
-        result = _cirr(root / "cirr_dataset", split, show_progress, combiner_text)
+        directory = _dataset_directory(root, "CIRR", "cirr_dataset")
+        result = _cirr(directory, split, show_progress, combiner_text)
     elif dataset == "fashioniq":
-        result = _fashioniq(root / "fashionIQ_dataset", split, show_progress, combiner_text)
+        directory = _dataset_directory(root, "FashionIQ", "fashionIQ_dataset")
+        result = _fashioniq(directory, split, show_progress, combiner_text)
     else:
         raise ValueError(f"Unknown dataset {dataset!r}; use cirr or fashioniq.")
     if not result.queries or len({q.key for q in result.queries}) != len(result.queries):

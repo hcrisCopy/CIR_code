@@ -36,11 +36,14 @@ hf download Qwen/Qwen3-VL-Embedding-2B --local-dir ../Qwen/Qwen3-VL-Embedding-2B
 
 ## 数据准备
 
+在 `CIR_code/` 下执行。HF 已下载到 `../CIR_data/datasets/cir_dataset/` 时，只运行第二行。
+
 ```bash
-hf download BUAADreamer/cir_dataset --repo-type dataset --local-dir ../CIR_data/datasets
+hf download BUAADreamer/cir_dataset --repo-type dataset --local-dir ../CIR_data/datasets/cir_dataset
+python prepare.py --dataset both --data-root ../CIR_data/datasets
 ```
 
-[COMBINER README 中的目录布局](https://github.com/iLearn-Lab/TIP26-COMBINER#fashioniq)
+脚本将标注和图片整理到下列目录。两个数据集均通过 SHA-256 核对后，删除源压缩包。中断后重跑第二行即可。
 
 ```text
 CIR_data/datasets/
@@ -72,14 +75,6 @@ CIR_data/datasets/
         │   └── cap.rc2.[train | val | test1].json
         └── image_splits/
             └── split.rc2.[train | val | test1].json
-```
-
-作者的 FashionIQ 加载器实际读取 `FashionIQ/resized_image/<类别>/<ASIN>.jpg`。[COMBINER 加载代码](https://github.com/iLearn-Lab/TIP26-COMBINER/blob/4feab4c9af99c4db6f0c24bcba4a32990806fc95/datasets_openclip.py#L101)
-
-本项目直接使用 HF 下载的 `fashionIQ_dataset/` 和 `cirr_dataset/`，解压图包后即可读取图片。
-
-```bash
-python prepare.py --dataset both --data-root ../CIR_data/datasets
 ```
 
 ## 运行
@@ -152,7 +147,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 两套模型使用同一批查询、候选图和召回计算。结果写入 `eval_combiner/`。[COMBINER 作者仓库](https://github.com/iLearn-Lab/TIP26-COMBINER)
 
-- **FashionIQ（论文表 II）**。每类候选取验证标注中所有参考图和目标图的并集，Dress、Shirt、Top&Tee 各有 2,628、3,089、2,902 张。验证前将三份 `correction_dict_*.json` 放入 `../CIR_data/datasets/fashionIQ_dataset/captions/`。排序排除当前参考图，报告各类 R@10/50 和宏平均。[拼写词典](https://github.com/iLearn-Lab/TPAMI24-LIMN/tree/7d7bc9b116f594a65ac22457491edf28a88d3c3e/correct_files)
+- **FashionIQ（论文表 II）**。每类候选取验证标注中所有参考图和目标图的并集，Dress、Shirt、Top&Tee 各有 2,628、3,089、2,902 张。验证前将三份 `correction_dict_*.json` 放入 `../CIR_data/datasets/FashionIQ/captions/`。排序排除当前参考图，报告各类 R@10/50 和宏平均。[拼写词典](https://github.com/iLearn-Lab/TPAMI24-LIMN/tree/7d7bc9b116f594a65ac22457491edf28a88d3c3e/correct_files)
 - **CIRR（论文表 III）**。rc2 全库和组内均排除参考图，报告 R@1/5/10/50、Rs@1/2/3 及 Avg. = (R@5 + Rs@1) / 2。验证集有 4,181 条标注，论文数值来自隐藏标签的 4,148 条 test1 查询。
 
 先完成 Qwen 评测、后拿到 COMBINER 指标时，运行以下命令即可刷新已有对照表。论文行只在对应的完整划分显示，同设置原始 2B 有结果时另列一行。
