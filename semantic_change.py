@@ -3,7 +3,6 @@
 from collections import defaultdict
 from itertools import combinations
 import math
-import re
 
 import torch
 from torch import Tensor, nn
@@ -169,109 +168,26 @@ def paired_losses(query: Tensor, gallery: Tensor, predicted: Tensor, truth: Tens
     return pair_loss, difference_loss
 
 
-# Match complete edit clauses. For example, "longer sleeves" is a sleeve change,
-# while "longer" alone is a garment length change. Unmatched text supplies no evidence.
-_CLAUSES = {
-    "sleeves": {
-        "none": r"(?:is |looks )?sleeveless|(?:has |with )?no sleeves|without sleeves",
-        "short": r"(?:has |with )?short sleeves?|(?:is )?short sleeved",
-        "long": r"(?:has |with )?long sleeves?|(?:is )?long sleeved",
-    },
-    "sleeve_length_change": {
-        "longer": r"(?:has |with )?longer sleeves?|(?:the )?sleeves? (?:are|is) longer",
-        "shorter": r"(?:has |with )?shorter sleeves?|(?:the )?sleeves? (?:are|is) shorter",
-    },
-    "garment_length_change": {
-        "longer": r"(?:is |looks )?(?:a (?:bit|little) )?longer(?: in length)?",
-        "shorter": r"(?:is |looks )?(?:a (?:bit|little) )?shorter(?: in length)?",
-    },
-    "brightness_change": {
-        "lighter": r"(?:is |looks )?(?:a (?:bit|little) )?lighter(?: in colou?r)?|has a lighter colou?r",
-        "darker": r"(?:is |looks )?(?:a (?:bit|little) )?darker(?: in colou?r)?|has a darker colou?r",
-    },
-    "fit_change": {
-        "tighter": r"(?:is |looks )?(?:tighter|more (?:fitted|form fitting))",
-        "looser": r"(?:is |looks )?(?:looser|more (?:loose|baggy)|baggier)",
-    },
-}
-_CLAUSES = {axis: {value: re.compile(pattern) for value, pattern in values.items()}
-            for axis, values in _CLAUSES.items()}
-_SOLID_COLOR = re.compile(r"(?:is |looks )?(?:a )?(?:solid|entirely|all|completely) "
-                          r"(black|white|red|green|blue|pink|brown|purple|yellow|gray|grey|orange)")
-_FACING = re.compile(r"(?:(?:the |a |an )?([a-z]+)(?: is)? )?(?:facing|faces|looking|looks) "
-                     r"(?:to (?:the )?)?(left|right)")
-_AMOUNT = re.compile(r"(?:has |is |with )?(more|less|fewer) ([a-z]+(?: [a-z]+)?)")
-
-
-def _edit_constraints(caption):
-    constraints = defaultdict(set)
-    for clause in re.split(r"\band\b|[,.!?;]", caption.casefold().replace("-", " ")):
-        clause = " ".join(clause.split())
-        # Negated or comparative descriptions often mention the source's attributes.
-        if re.search(r"\b(?:not|than|instead|rather|or)\b|n't\b", clause):
-            continue
-        for axis, values in _CLAUSES.items():
-            for value, pattern in values.items():
-                if pattern.fullmatch(clause):
-                    constraints[axis].add(value)
-        color = _SOLID_COLOR.fullmatch(clause)
-        if color:
-            constraints["solid_color"].add(color.group(1).replace("grey", "gray"))
-        facing = _FACING.fullmatch(clause)
-        if facing:
-            # "the dog faces left" and "the man faces right" can both hold.
-            constraints[f"facing:{facing.group(1) or ''}"].add(facing.group(2))
-        amount = _AMOUNT.fullmatch(clause)
-        if amount:
-            constraints[f"amount:{amount.group(2)}"].add("up" if amount.group(1) == "more" else "down")
-    # Ambiguous edits cannot establish a directional label for this attribute.
-    return {axis: next(iter(values)) for axis, values in constraints.items() if len(values) == 1}
-
-
-def candidate_pairs(queries) -> list[tuple[int, int]]:
-    """Find distinct training edits whose annotated targets can serve as swapped negatives."""
-    groups = defaultdict(list)
-    constraints = []
-    captions = []
-    for i, query in enumerate(queries):
-        if query.target is None:
-            raise ValueError("Pair mining requires labeled training triples.")
-        groups[(query.category, query.reference)].append(i)
-        captions.append(tuple(re.findall(r"\w+", query.caption.casefold())))
-        constraints.append({} if query.category == "cirr" else _edit_constraints(query.caption))
-    candidates = []
-    for group in groups.values():
-        for a, b in combinations(group, 2):
-            qa, qb = queries[a], queries[b]
-            if qa.target == qb.target or not captions[a] or not captions[b] or captions[a] == captions[b]:
-                continue
-            if qa.category == "cirr":
-                # CIRR annotators saw the six-image set and described one unique target.
-                # Thus each swapped target must have been an actual distractor for the other edit.
-                # https://openaccess.thecvf.com/content/ICCV2021/papers/Liu_Image_Retrieval_on_Real-Life_Images_With_Pre-Trained_Vision-and-Language_Models_ICCV_2021_paper.pdf
-                supported = (len(qa.group) == len(qb.group) == 6
-                             and qb.target in qa.group and qa.target in qb.group)
-            else:
-                axes = constraints[a].keys() & constraints[b].keys()
-                supported = any(constraints[a][k] != constraints[b][k] for k in axes)
-            if supported:
-                candidates.append((a, b))
-    return candidates
-
-
-@torch.no_grad()
-def confident_pairs(queries, base_queries: Tensor, gallery_targets: Tensor,
+def confident_pairs(references, captions, target_ids, base_queries: Tensor, gallery_targets: Tensor,
                     margin: float = 0.02) -> list[tuple[int, int]]:
-    """Require reciprocal native preference on top of independent annotation evidence.
+    """Keep same-reference swaps when both frozen queries prefer their own labeled image.
 
-    Base query and target embeddings have one row per query. The two positive
-    margins verify that these labeled targets are distinguishable under the edits.
-    This conservative heuristic can legitimately yield no pairs on a small split.
+    Only aligned train triplets and native embeddings enter the rule. A shared
+    reference holds the image input fixed when comparing the two instructions.
     """
-    if (base_queries.ndim != 2 or base_queries.shape != gallery_targets.shape
-            or len(base_queries) != len(queries) or not math.isfinite(margin) or margin < 0):
-        raise ValueError("Pair mining requires aligned [n,hidden] embeddings and a nonnegative margin.")
-    candidates = candidate_pairs(queries)
+    count = len(references)
+    if (base_queries.ndim != 2 or base_queries.shape != gallery_targets.shape or len(base_queries) != count
+            or len(captions) != count or len(target_ids) != count or not math.isfinite(margin) or margin < 0):
+        raise ValueError("Pair mining requires aligned train triplets, embeddings and a nonnegative margin.")
+    groups = defaultdict(list)
+    edits = [" ".join(caption.casefold().split()) for caption in captions]
+    for i, reference in enumerate(references):
+        if target_ids[i] is None:
+            raise ValueError("Pair mining requires labeled training triples.")
+        if edits[i]:
+            groups[reference].append(i)
+    candidates = [(a, b) for indices in groups.values() for a, b in combinations(indices, 2)
+                  if target_ids[a] != target_ids[b] and edits[a] != edits[b]]
     base = F.normalize(base_queries.detach().float(), dim=-1)
     gallery = F.normalize(gallery_targets.detach().to(base), dim=-1)
     kept = []

@@ -166,7 +166,13 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-配对限于同参考图、不同指令和不同目标。FashionIQ 要求两条指令存在可识别的属性冲突，例如同一件衣服分别要求更长和更短。CIRR 用官方六图标注，要求彼此的目标都在对方指令的候选组中。两者都要求 Base 对各自目标的余弦分数比交换目标高出 `--confidence-margin`。日志打印合格配对数。批次没有合格配对时，只计算检索与变化回归。
+两套数据使用同一条训练配对规则。固定参考图，取不同指令和不同目标 A、B。只有当查询 A 更偏好目标 A、查询 B 更偏好目标 B，且两次余弦分差都超过 `--confidence-margin`，才对这两条指令施加交换配对损失。筛选只读训练三元组和冻结 Base 向量。日志打印合格配对数。
+
+只抽取训练 HS 时，给对应训练命令加 `--cache-only`。随后用同一 `--run`、样本范围、读取层和投影维度运行训练，直接读取已完成的分片。例如先为单卡 FashionIQ 全量训练准备特征：
+
+```bash
+python train.py --dataset fashioniq --run main --limit 0 --layer 28 --visual-dim 256 --cache-batch-size 4 --cache-only
+```
 
 实验目录是 `../CIR_data/runs/<dataset>/<run>/`。投影特征按层和样本范围分片保存在 `cache/semantic_features/`。缓存完成后释放 Qwen，后续训练轮次只读缓存。`train/semantic_change/` 保存 `adapter.pt`、固定基底与配对清单 `supervision.pt`、续训断点、`history.json` 和 `loss.png`。中断后重跑原命令。`--clean` 重训当前 Adapter，`--clean-cache` 重建对应的训练特征。
 

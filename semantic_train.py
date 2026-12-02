@@ -54,7 +54,8 @@ def training_supervision(path, args, store, bench, rank):
     file = path / "supervision.pt"
     if rank == 0 and not file.exists():
         q0, targets = store.pair_embeddings()
-        pairs = confident_pairs(bench.queries, q0, targets, margin=args.confidence_margin)
+        pairs = confident_pairs([q.reference for q in bench.queries], [q.caption for q in bench.queries],
+                                [q.target for q in bench.queries], q0, targets, margin=args.confidence_margin)
         del q0, targets
         state = None
         if args.mode == "semantic_change":
@@ -117,17 +118,23 @@ def train(args, rank, world, device):
         raise ValueError("Margins and loss weights must be nonnegative, warmup ratio must be in [0,1).")
     bench = load_split(args.data_root, args.dataset, "train", args.limit, rank == 0)
     n = len(bench.queries)
-    if n < args.global_batch:
+    if not args.cache_only and n < args.global_batch:
         raise ValueError(f"{n} queries for a global batch of {args.global_batch}. Reduce --global-batch.")
-    if args.mode == "semantic_change" and args.change_rank > min(n - 1, args.visual_dim):
+    if not args.cache_only and args.mode == "semantic_change" and args.change_rank > min(n - 1, args.visual_dim):
         raise ValueError("Use --change-rank <= min(number of training rows - 1, --visual-dim).")
     sources = ("semantic_train.py", "semantic_encoder.py", "semantic_cache.py", "semantic_change.py",
                "model.py", "data.py", "runtime.py", "gradient_cache.py")
     config = run_config(args, bench, rank, sources)
     config.pop("clean_cache")
+    config.pop("cache_only")
     config["world_size"] = world
     path = experiment_dir(args) / "train" / args.mode
     store = prepare_features(args, bench, config, rank, world, device)
+    if args.cache_only:
+        if rank == 0:
+            print(f"Frozen train features ready: {store.directory}", flush=True)
+        store.close()
+        return
     steps_per_epoch = math.ceil(n / args.global_batch)
     steps = args.epochs * steps_per_epoch
     local_batch = args.global_batch // world
@@ -228,6 +235,7 @@ def main():
     parser.add_argument("--slots", type=int, default=8)
     parser.add_argument("--ridge", type=float, default=0.01)
     parser.add_argument("--cache-batch-size", type=int, default=4, help="Frozen encoder examples per GPU forward.")
+    parser.add_argument("--cache-only", action="store_true", help="Prepare training hidden states and exit before fitting.")
     parser.add_argument("--clean-cache", action="store_true", help="Rebuild the selected training feature cache.")
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--global-batch", type=int, default=32)
