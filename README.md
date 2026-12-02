@@ -167,12 +167,37 @@ python report.py --run-dir ../CIR_data/runs/cirr/main/eval_combiner/full/test1/a
 
 ## COMBINER 官方代码复现
 
-FashionIQ 和 CIRR 分别用作者的 `train.py` 训练。以下命令均在与 `CIR_code/`、`CIR_data/` 同级的 **`TIP26-COMBINER/`** 下执行，使用 `combiner_env` 环境和前文准备的 OpenCLIP 权重。[作者仓库](https://github.com/iLearn-Lab/TIP26-COMBINER)
+以下命令均在 **`TIP26-COMBINER/`** 下执行，数据和结果放在同级的 `../CIR_data/`。[作者仓库](https://github.com/iLearn-Lab/TIP26-COMBINER)
 
-**训练与验证**　首次训练且输出目录尚未创建时，执行 `mkdir -p ../CIR_data/runs/{fashioniq,cirr}/combiner/train`。作者脚本启动时会在这里写 `train.log`。数据路径保留末尾的 `/`。
+**环境**　使用已装好 PyTorch 的 `combiner_env` 和前文准备的 OpenCLIP 权重。其余依赖首次运行时安装一次。
 
 ```bash
 conda activate combiner_env
+
+python -m pip install \
+  "transformers==4.30.2" "open_clip_torch==2.24.0" "timm==0.9.12" \
+  "faiss-cpu==1.7.4" "numpy==1.24.4" "Pillow==10.4.0" \
+  "ftfy==6.1.3" tqdm setproctitle "git+https://github.com/openai/CLIP.git" \
+  -i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn
+```
+
+**FashionIQ 训练前**，下载以下三个 JSON，保留原文件名，放入 `../CIR_data/datasets/FashionIQ/captions/`。[correction_dict_dress.json](https://raw.githubusercontent.com/iLearn-Lab/TPAMI24-LIMN/7d7bc9b116f594a65ac22457491edf28a88d3c3e/correct_files/correction_dict_dress.json) · [correction_dict_shirt.json](https://raw.githubusercontent.com/iLearn-Lab/TPAMI24-LIMN/7d7bc9b116f594a65ac22457491edf28a88d3c3e/correct_files/correction_dict_shirt.json) · [correction_dict_toptee.json](https://raw.githubusercontent.com/iLearn-Lab/TPAMI24-LIMN/7d7bc9b116f594a65ac22457491edf28a88d3c3e/correct_files/correction_dict_toptee.json)
+
+若图片由本项目的 `prepare.py` 放在 `FashionIQ/{dress,shirt,toptee}/`，执行一次以下命令。图片已在 `resized_image/<类别>/` 时直接训练。
+
+```bash
+(
+  cd ../CIR_data/datasets/FashionIQ || exit 1
+  mkdir -p resized_image
+  for c in dress shirt toptee; do
+    [ -d "resized_image/$c" ] || ln -s "../$c" "resized_image/$c"
+  done
+)
+```
+
+**训练与验证**　首次创建输出目录用 `mkdir -p ../CIR_data/runs/{fashioniq,cirr}/combiner/train`。数据路径保留末尾的 `/`。
+
+```bash
 python train.py --dataset fashioniq --fashioniq_path ../CIR_data/datasets/FashionIQ/ \
   --model_dir ../CIR_data/runs/fashioniq/combiner/train
 
@@ -182,7 +207,7 @@ python train.py --dataset cirr --cirr_path ../CIR_data/datasets/CIRR/ \
 
 FashionIQ 每轮自动验证，`train.log` 按 dress、shirt、toptee 记录 R@1/10/50，`metrics_best.json` 保存最佳验证轮的分项结果。CIRR 每轮记录全库和组内召回。两套训练都会在各自的 `--model_dir` 中保存每轮权重。
 
-**CIRR 测试**　在 `TIP26-COMBINER/` 下运行作者的提交脚本，传入训练输出目录。若提示缺少 `clip`，在 `combiner_env` 中执行 `python -m pip install git+https://github.com/openai/CLIP.git`。
+**CIRR 测试**　向提交脚本传入 CIRR 训练输出目录。
 
 ```bash
 python cirr_test_submission.py ../CIR_data/runs/cirr/combiner/train
@@ -191,14 +216,7 @@ python cirr_test_submission.py ../CIR_data/runs/cirr/combiner/train
 脚本为目录中的各个权重导出两份 JSON。按 `train.log` 中验证集七项召回之和选定轮次，向官网分别提交该轮的 `CIRR_pred_ranks_recallmodel_epoch_N.json` 和 `CIRR_pred_ranks_recall_subsetmodel_epoch_N.json`，文件与权重同目录，`N` 从 0 开始。[作者测试脚本](https://github.com/iLearn-Lab/TIP26-COMBINER/blob/4feab4c9af99c4db6f0c24bcba4a32990806fc95/cirr_test_submission.py#L96)
 
 <details>
-<summary>仅当原版脚本报找不到数据时，核对对应路径</summary>
-
-- FashionIQ 训练读取 `FashionIQ/resized_image/<类别>/`。若图片直接放在 `FashionIQ/{dress,shirt,toptee}/`，在 `TIP26-COMBINER/` 下执行以下两行。若缺少 `correction_dict_*.json`，将三份词典放入 `FashionIQ/captions/`。[词典](https://github.com/iLearn-Lab/TPAMI24-LIMN/tree/7d7bc9b116f594a65ac22457491edf28a88d3c3e/correct_files)
-
-  ```bash
-  mkdir -p ../CIR_data/datasets/FashionIQ/resized_image
-  ln -sr -t ../CIR_data/datasets/FashionIQ/resized_image ../CIR_data/datasets/FashionIQ/{dress,shirt,toptee}
-  ```
+<summary>CIRR 数据路径排查</summary>
 
 - CIRR 训练从 `CIRR/captions/` 和 `CIRR/image_splits/` 读标注。若两者位于 `CIRR/cirr/`，执行 `ln -sr -t ../CIR_data/datasets/CIRR ../CIR_data/datasets/CIRR/cirr/{captions,image_splits}`。
 - CIRR 测试脚本固定从 `./data/CIR_data/cirr_data/CIRR/` 取数据。若该入口缺失，执行 `mkdir -p data/CIR_data/cirr_data` 和 `ln -srT ../CIR_data/datasets/CIRR data/CIR_data/cirr_data/CIRR`。
