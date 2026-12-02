@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 from tqdm import tqdm
 
 from data import load_split
@@ -13,14 +14,30 @@ from gallery_cache import gallery_config, gallery_inputs, shard_file, shards, sh
 from metrics import PROTOCOL, cirr_submission, normalized_features, rank_query, scope_signature, summarize
 from model import CIRModel
 from plain_lora import PlainLoRA, adapter_stage, add_lora_targets
-from report import CIRR_COUNTS, matched_combiner, matching_native, render_report, same_retrieval_source
+from report import (CIRR_COUNTS, SEMANTIC_MODES, SEMANTIC_SOURCES, matched_combiner, matching_native,
+                    render_report, same_retrieval_source)
 from runtime import (arguments, distributed, experiment_dir, read_json, run_config,
                      stage_directory, synchronize, write_json)
 from visualize_retrieval import write_retrieval_examples
 
 
 LABELS = {"base": "Qwen3-VL-Embedding-2B", "lora": "Qwen3-VL-Embedding-2B + LoRA",
-          "plain_lora": "Plain LoRA + InfoNCE", "full": "Ours (Qwen3-VL-Embedding-2B)"}
+          "plain_lora": "Plain LoRA + InfoNCE", "full": "Ours (Qwen3-VL-Embedding-2B)",
+          "frozen_adapter": "Frozen Qwen + plain adapter", "semantic_change": "Semantic change adapter"}
+
+
+def frozen_gallery_root(experiment, split, identity, clean, rank, world):
+    """Reuse an existing main-run native gallery across experiments with the exact same inputs."""
+    local = experiment / "eval" / "base" / split / "gallery_cache"
+    if experiment.name == "main" or clean:
+        return local
+    main = experiment.parent / "main" / "eval" / "base" / split / "gallery_cache"
+    reuse = [False]
+    if rank == 0:
+        reuse[0] = any(read_json(path) == identity for path in main.glob("*/config.json"))
+    if world > 1:
+        dist.broadcast_object_list(reuse, src=0)
+    return main if reuse[0] else local
 
 
 @torch.inference_mode()
@@ -109,6 +126,8 @@ def evaluate(args, rank, world, device):
                "metrics.py", "report.py", "runtime.py", "visualize_retrieval.py")
     if args.mode == "plain_lora":
         sources += ("plain_lora.py",)
+    elif args.mode in SEMANTIC_MODES:
+        sources += SEMANTIC_SOURCES
     config = run_config(args, bench, rank, sources)
     clean_gallery = config.pop("clean_gallery", False)
     config.pop("combiner_metrics", None)  # A report input does not alter embeddings or rankings.
@@ -152,11 +171,18 @@ def evaluate(args, rank, world, device):
         config["gallery"] = gallery_config(config, image_signature, device)
         if args.mode == "plain_lora":
             config["gallery"]["source"]["plain_lora.py"] = config["source"]["plain_lora.py"]
+        elif args.mode in SEMANTIC_MODES:
+            # Both external adapters inherit the unmodified native image encoder.
+            config["gallery"].update(mode="base", adapter_sha256=None)
     with stage_directory(path, config, args.clean or clean_gallery, rank):
         settings = read_json(path / "config.json")
         if adapter and settings["adapter_sha256"] != config["adapter_sha256"]:
             raise ValueError("Workers loaded different adapter revisions. Relaunch with a stable checkpoint.")
-        encoder = PlainLoRA if args.mode == "plain_lora" else CIRModel
+        if args.mode in SEMANTIC_MODES:
+            from semantic_encoder import SemanticEncoder
+            encoder = SemanticEncoder
+        else:
+            encoder = PlainLoRA if args.mode == "plain_lora" else CIRModel
         model = encoder(args.model_path, **model_args)
         if adapter:
             model.load_adapter_state(adapter["weights"])
@@ -170,6 +196,9 @@ def evaluate(args, rank, world, device):
             print(f"Evaluation | {bench.dataset}/{bench.split} | {subset}: {query_count}/{bench.total_queries} "
                   f"queries | full galleries: {sizes} | {world} GPU(s) | {path}", flush=True)
         gallery_root = stage_dir / "gallery_cache"
+        if args.mode in SEMANTIC_MODES:
+            gallery_root = frozen_gallery_root(experiment, args.split, settings["gallery"],
+                                              clean_gallery, rank, world)
         indexed = shared_gallery(feature_bench, model, device, gallery_root, settings["gallery"],
                                  clean_gallery, rank, world)
         galleries = {}

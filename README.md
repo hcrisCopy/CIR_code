@@ -1,14 +1,12 @@
-# CIR · 意图指导的视觉特征变换
+# CIR · 语义变化学习
 
-用 Qwen3-VL-Embedding-2B 在 FashionIQ、CIRR 上比较原始模型、普通 LoRA + InfoNCE 和加入三个模块的完整方法。每个数据集单独训练。查询输入参考图和修改文本，图库只输入商品图或场景图。
+用 Qwen3-VL-Embedding-2B 在 FashionIQ、CIRR 上比较 Base、普通 LoRA、普通 Adapter 和语义变化学习。每个数据集单独训练。新方法冻结 Qwen，用训练三元组学习哪些视觉变化与指令有关，最后只改查询向量。图库沿用 Base 的纯图向量。
 
-| 模块 | 默认实现 |
-| --- | --- |
-| ① 读修改意图 | 在第 14 个解码块结束后，用末位有效 token 对修改文本和自身的上下文状态做注意力汇聚，得到意图向量。 |
-| ② 变换视觉特征 | 将同层视觉 token 投到固定的 256 维正交坐标系。意图产生秩 16 的残差变换系数、偏置和逐维门控，初始残差为零。 |
-| ③ 监督目标并写回 | 训练时，预测 token 与真实目标图的同层 token 使用同一投影，按双向软匹配计算视觉损失。查询末位 token 再对预测特征做交叉注意力，残差写回后继续走第 15–28 层。图库走原生池化路径。 |
+1. **缓存特征**　各训练查询只编码一次。保存第 28 层投影到 256 维的视觉和修改词 token，以及池化状态。每张不同的参考图或目标图再单独编码一次，保存视觉均值和图库向量。
+2. **拟合变化方向**　在训练集上，分别从语言特征和目标减参考的视觉差中回归掉参考图特征，对两组残差的交叉协方差做 SVD，取 64 个视觉方向。
+3. **训练查询 Adapter**　8 个意图槽读取修改词和图像区域，在固定方向上预测有符号的改变量，汇聚后加到原查询向量。训练使用 InfoNCE、语言加权的变化回归，以及同参考图互斥指令的配对损失。推理每条查询只调用一次 Qwen。
 
-前 14 层的 Q/K/V/O 使用共享 LoRA。总损失为查询到图库的 InfoNCE 加上 `0.1 × 视觉损失`。真实目标的视觉监督停止梯度，图库向量仍通过检索损失训练。日志会打印实际解码层数、hidden state 层级数、干预层、首批图像和修改文本的 token 数、池化位置及可训练参数量。[Qwen 官方实现](https://github.com/QwenLM/Qwen3-VL-Embedding/blob/main/src/models/qwen3_vl_embedding.py) · [数据与评测参考](https://github.com/ABaldrati/CLIP4Cir)
+图文输入和末位有效 token 池化沿用 [Qwen 官方实现](https://github.com/QwenLM/Qwen3-VL-Embedding/blob/main/src/models/qwen3_vl_embedding.py)。
 
 ## 环境与模型
 
@@ -148,45 +146,45 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 单卡把进程数改为 1，保持全局 batch 为 32。FashionIQ 显存紧张时也可加 `--checkpoint-decoder`。开启重算后若仍超显存，把 `--encoder-microbatch` 从 4 调到 2。
 
-### 3. 训练 LoRA 和三个模块
+### 3. 训练语义变化 Adapter
+
+在 `CIR_code/` 下运行。以下命令分别训练两个数据集的主方法。单卡把进程数改为 1。小样本可设 `--run smoke --limit 96 --epochs 1`。
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
-  --dataset fashioniq --mode full --run main --limit 0 --epochs 3 --global-batch 32 --encoder-microbatch 0 \
-  --layer 14 --visual-dim 256 --rank 16 --lora-rank 8 --lora-alpha 16 \
-  --lora-lr 2e-5 --editor-lr 1e-4 --warmup-ratio 0.05 --temperature 0.05 --align-weight 0.1 \
-  --save-every 50 \
+  --dataset fashioniq --mode semantic_change --run main --limit 0 --epochs 3 --global-batch 32 \
+  --layer 28 --visual-dim 256 --change-rank 64 --slots 8 --ridge 0.01 --cache-batch-size 4 \
+  --lr 1e-4 --temperature 0.05 --warmup-ratio 0.05 --trans-weight 1 --pair-weight 0.2 \
+  --diff-weight 0.2 --confidence-margin 0.02 --pair-margin 0.1 --save-every 50 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
-  --dataset cirr --mode full --run main --limit 0 --epochs 3 --global-batch 32 --encoder-microbatch 0 \
-  --layer 14 --visual-dim 256 --rank 16 --lora-rank 8 --lora-alpha 16 \
-  --lora-lr 2e-5 --editor-lr 1e-4 --warmup-ratio 0.05 --temperature 0.05 --align-weight 0.1 \
-  --save-every 50 \
+  --dataset cirr --mode semantic_change --run main --limit 0 --epochs 3 --global-batch 32 \
+  --layer 28 --visual-dim 256 --change-rank 64 --slots 8 --ridge 0.01 --cache-batch-size 4 \
+  --lr 1e-4 --temperature 0.05 --warmup-ratio 0.05 --trans-weight 1 --pair-weight 0.2 \
+  --diff-weight 0.2 --confidence-margin 0.02 --pair-margin 0.1 --save-every 50 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-全局 batch 为 32，跨卡共享候选，重复目标共享概率质量。24 GB 单卡训练时加 `--checkpoint-decoder`。FashionIQ 使用 `--encoder-microbatch 0`，CIRR 改为 `--encoder-microbatch 4`。后者每次编码 4 对，使用全部 32 个候选计算一次 InfoNCE，随后分块回传梯度。启动日志列出重算层、干预层和每卡编码对数。[GradCache 实现](https://github.com/luyug/GradCache)
+配对只用同参考图、不同目标且指令有明确属性冲突的训练样本。Base 还须让两条查询各自偏好自己的目标，余弦分差均超过 `--confidence-margin`。日志打印合格配对数。批次没有合格配对时，只计算检索与变化回归。
 
-`train/full/` 保存权重、断点、`history.json` 和损失曲线 `loss.png`。`mechanism.png` 在同一批样本上比较原始视觉特征与变换后特征到目标的匹配损失，并显示相对改变量。正的匹配增益表示这一批预测特征更接近目标。
+实验目录是 `../CIR_data/runs/<dataset>/<run>/`。投影特征按层和样本范围分片保存在 `cache/semantic_features/`。缓存完成后释放 Qwen，后续训练轮次只读缓存。`train/semantic_change/` 保存 `adapter.pt`、固定基底与配对清单 `supervision.pt`、续训断点、`history.json` 和 `loss.png`。中断后重跑原命令。`--clean` 重训当前 Adapter，`--clean-cache` 重建对应的训练特征。
 
-### 4. 评测完整方法
+普通 Adapter 对照将训练和评测命令都改为 `--mode frozen_adapter`。它在原查询向量上训练一个 256 维瓶颈，只用 InfoNCE，与主方法共享缓存及组批方式。层消融可以把 `--layer` 改为 14 或 20，并使用单独的 `--run`。
+
+### 4. 用 Base 图库评测
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset fashioniq --split val --mode full --run main --limit 0 --batch-size 8 \
+  --dataset fashioniq --split val --mode semantic_change --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset cirr --split test1 --mode full --run main --limit 0 --batch-size 8 \
+  --dataset cirr --split test1 --mode semantic_change --run main --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-FashionIQ 的 `../CIR_data/runs/fashioniq/main/eval/full/val/all/` 保存 `metrics.json`、`comparison.md` 和 `retrieval_examples.png`。CIRR 的 `../CIR_data/runs/cirr/main/eval/full/test1/all/` 保存微调模型的 `recall.json` 和 `recall_subset.json`，下载这一对文件到本地，分别提交官网。
-
-对比表自动读取同数据集、同划分和同查询范围的 COMBINER 结果。使用其他目录时，可用 `--combiner-metrics` 指定 FashionIQ 的 `metrics.json` 或 CIRR 的 `official_metrics.json`。
-
-若要在与完整方法相同的前 14 层做 LoRA 消融，将步骤 3、4 的 `--mode full` 改为 `--mode lora`。消融视觉监督时，两步均用 `--run no_alignment`，训练时设 `--align-weight 0`。中断后重跑原命令即可续跑。同一实验仅调整评测 `--limit` 时复用已编码的完整图库。`--clean` 重建当前查询结果，`--clean-gallery` 同时重建对应的图库缓存。
+FashionIQ 的 `eval/semantic_change/val/all/` 保存 `metrics.json`、`comparison.md` 和检索示例。CIRR 的 `eval/semantic_change/test1/all/` 保存提交官网的 `recall.json` 与 `recall_subset.json`。评测的 `--limit` 只限制查询数，候选图库按原协议保留。已有相同模型、数据和编码设置的 Base 图库时直接复用。
 
 ### 5. 登记 CIRR 官网分数
 
@@ -199,7 +197,7 @@ python report.py --run-dir ../CIR_data/runs/cirr/main/eval/base/test1/all \
 python report.py --run-dir ../CIR_data/runs/cirr/main/eval/plain_lora_all_linear/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 
-python report.py --run-dir ../CIR_data/runs/cirr/main/eval/full/test1/all \
+python report.py --run-dir ../CIR_data/runs/cirr/main/eval/semantic_change/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 ```
 

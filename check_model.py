@@ -13,6 +13,7 @@ from torch.nn import functional as F
 
 from data import load_split
 from model import CIRModel, MAX_PIXELS, MIN_PIXELS
+from semantic_encoder import SemanticEncoder
 
 
 def select_pair(bench, tokenizer):
@@ -79,13 +80,24 @@ def main():
     gc.collect()
     torch.cuda.empty_cache()
 
-    for mode, reference in (("base", "official"), ("full", "base")):
-        model = CIRModel(args.model_path, mode=mode).to("cuda").eval()
+    for mode in ("base", "semantic_change", "frozen_adapter"):
+        if mode == "base":
+            model = CIRModel(args.model_path, mode=mode)
+        else:
+            model = SemanticEncoder(args.model_path, mode=mode, layer=28, visual_dim=256,
+                                    change_rank=64, slots=8)
+        model.to("cuda").eval()
         query = model.encode_query(refs, edits).cpu()
         gallery = model.encode_gallery(targets).cpu()
-        compare(f"{reference} vs {mode} query", expected_query, query)
-        compare(f"{reference} vs {mode} gallery", expected_gallery, gallery)
-        expected_query, expected_gallery = query, gallery
+        if mode == "base":
+            compare("official vs base query", expected_query, query)
+            compare("official vs base gallery", expected_gallery, gallery)
+            # A zero-initialized external adapter returns its FP32-normalized native query.
+            # The frozen gallery retains Qwen's original BF16 normalization.
+            expected_query, expected_gallery = F.normalize(query, dim=-1), gallery
+        else:
+            compare(f"unit base vs {mode} query", expected_query, query)
+            compare(f"base vs {mode} gallery", expected_gallery, gallery)
         del model
         gc.collect()
         torch.cuda.empty_cache()

@@ -1,5 +1,6 @@
-"""Fine-tune one shared query/gallery encoder on one benchmark's training split."""
+"""Train the semantic change adapter or a LoRA baseline on one benchmark."""
 
+import argparse
 import math
 
 import torch
@@ -238,8 +239,18 @@ def train(args, rank, world, device):
 
 
 def main():
+    selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    selector.add_argument("--mode", default="semantic_change",
+                          choices=("semantic_change", "frozen_adapter", "plain_lora", "lora", "full"))
+    mode = selector.parse_known_args()[0].mode
+    if mode in {"semantic_change", "frozen_adapter"}:
+        from semantic_train import main as train_external_adapter
+        return train_external_adapter()
+    if mode == "full":
+        selector.error("The legacy three-module training mode 'full' is retired. "
+                       "Use --mode semantic_change to train the new main method.")
     parser = arguments(__doc__)
-    parser.add_argument("--mode", choices=["full", "lora", "plain_lora"], default="full")
+    parser.add_argument("--mode", choices=["lora", "plain_lora"], required=True)
     add_lora_targets(parser)
     parser.add_argument("--layer", type=int, default=14, help="1-based decoder block after which to intervene.")
     parser.add_argument("--visual-dim", type=int, default=256)

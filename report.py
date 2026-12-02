@@ -12,6 +12,8 @@ PAPER = "https://arxiv.org/html/2606.04604v1"
 FASHION_VAL = {"dress": 2017, "shirt": 2038, "toptee": 1961}
 CIRR_COUNTS = {"val": 4181, "test1": 4148}
 CIRR_KEYS = ("R@1", "R@5", "R@10", "R@50", "Rs@1", "Rs@2", "Rs@3")
+SEMANTIC_MODES = ("frozen_adapter", "semantic_change")
+SEMANTIC_SOURCES = ("semantic_change.py", "semantic_encoder.py")
 # Use the averages as printed, including the paper's rounding.
 COMBINER_CIRR = (52.60, 82.51, 90.12, 98.17, 81.33, 93.06, 97.23, 81.92)
 COMBINER_FASHION = (57.96, 79.08, 63.64, 81.84, 68.18, 85.87, 63.26, 82.27)
@@ -183,6 +185,7 @@ def same_retrieval_source(left, right, *, old_attention=False):
         "16a0f56467c7458c8da229e14fb3cebb3eb9f1868b2d379281c3f83928d4dbc6",
         "aa60f37588eeb438a943ca0a0fd886fcb65f9674e47573ab9a1a407eff3b4f55",
         "d5321c0bff142575d2097c8ab0a1356676877f565b4bbe4843bb08fc8608c76a",
+        "c9aab5c902d6b4c4e3ac74f8479645e7c5de88535a020e1d00fe6ebe857ee8f5",
     }
     a, b = left["evaluate.py"], right["evaluate.py"]
     same_evaluator = a == b or {a, b} <= report_only_revisions
@@ -200,7 +203,7 @@ def matching_native(run_dir):
     if not (run_dir / "config.json").is_file():
         return None
     config = read_json(run_dir / "config.json")
-    if config.get("mode") not in {"full", "lora", "plain_lora"}:
+    if config.get("mode") not in {"full", "lora", "plain_lora", *SEMANTIC_MODES}:
         return None
     # eval/<mode>/<split>/<scope> and eval/base/<split>/<scope> are siblings.
     base_dir = run_dir.parents[2] / "base" / config["split"] / run_dir.name
@@ -209,11 +212,14 @@ def matching_native(run_dir):
     baseline = read_json(base_dir / "config.json")
     keys = ("dataset", "split", "inputs", "base_model", "torch", "packages", "batch_size", "protocol")
     source = config.get("source")
+    adapter_sources = SEMANTIC_SOURCES if config["mode"] in SEMANTIC_MODES else ()
     if config["mode"] == "plain_lora":
-        if not isinstance(source, dict) or "plain_lora.py" not in source:
+        adapter_sources = ("plain_lora.py",)
+    if adapter_sources:
+        if not isinstance(source, dict) or not all(name in source for name in adapter_sources):
             return None
         # Native embeddings do not execute the adapter. Compare their shared retrieval path.
-        source = {name: digest for name, digest in source.items() if name != "plain_lora.py"}
+        source = {name: digest for name, digest in source.items() if name not in adapter_sources}
     if not same_retrieval_source(baseline.get("source"), source):
         return None
     if baseline["mode"] != "base" or any(
