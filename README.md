@@ -169,22 +169,10 @@ python report.py --run-dir ../CIR_data/runs/cirr/main/eval_combiner/full/test1/a
 
 FashionIQ 和 CIRR 分别用作者的 `train.py` 训练。以下命令均在与 `CIR_code/`、`CIR_data/` 同级的 **`TIP26-COMBINER/`** 下执行，使用 `combiner_env` 环境和前文准备的 OpenCLIP 权重。[作者仓库](https://github.com/iLearn-Lab/TIP26-COMBINER)
 
-**首次准备**　运行过本项目的 `prepare.py` 后，为原版加载器建立目录链接，并补齐 FashionIQ 的三份拼写词典。
+**训练与验证**　首次训练且输出目录尚未创建时，执行 `mkdir -p ../CIR_data/runs/{fashioniq,cirr}/combiner/train`。作者脚本启动时会在这里写 `train.log`。数据路径保留末尾的 `/`。
 
 ```bash
 conda activate combiner_env
-mkdir -p ../CIR_data/datasets/FashionIQ/resized_image data/CIR_data/cirr_data
-ln -sr -t ../CIR_data/datasets/FashionIQ/resized_image ../CIR_data/datasets/FashionIQ/{dress,shirt,toptee}
-ln -sr -t ../CIR_data/datasets/CIRR ../CIR_data/datasets/CIRR/cirr/{captions,image_splits}
-ln -srT ../CIR_data/datasets/CIRR data/CIR_data/cirr_data/CIRR
-wget -nc -P ../CIR_data/datasets/FashionIQ/captions https://raw.githubusercontent.com/iLearn-Lab/TPAMI24-LIMN/7d7bc9b116f594a65ac22457491edf28a88d3c3e/correct_files/correction_dict_{dress,shirt,toptee}.json
-```
-
-**训练与验证**　保留数据路径末尾的 `/`。其余参数采用作者代码默认值（batch size 64，最多 30 轮）。显存不足时可显式调小 `--batch_size`。
-
-```bash
-mkdir -p ../CIR_data/runs/{fashioniq,cirr}/combiner/train
-
 python train.py --dataset fashioniq --fashioniq_path ../CIR_data/datasets/FashionIQ/ \
   --model_dir ../CIR_data/runs/fashioniq/combiner/train
 
@@ -201,3 +189,18 @@ python cirr_test_submission.py ../CIR_data/runs/cirr/combiner/train
 ```
 
 脚本为目录中的各个权重导出两份 JSON。按 `train.log` 中验证集七项召回之和选定轮次，向官网分别提交该轮的 `CIRR_pred_ranks_recallmodel_epoch_N.json` 和 `CIRR_pred_ranks_recall_subsetmodel_epoch_N.json`，文件与权重同目录，`N` 从 0 开始。[作者测试脚本](https://github.com/iLearn-Lab/TIP26-COMBINER/blob/4feab4c9af99c4db6f0c24bcba4a32990806fc95/cirr_test_submission.py#L96)
+
+<details>
+<summary>仅当原版脚本报找不到数据时，核对对应路径</summary>
+
+- FashionIQ 训练读取 `FashionIQ/resized_image/<类别>/`。若图片直接放在 `FashionIQ/{dress,shirt,toptee}/`，在 `TIP26-COMBINER/` 下执行以下两行。若缺少 `correction_dict_*.json`，将三份词典放入 `FashionIQ/captions/`。[词典](https://github.com/iLearn-Lab/TPAMI24-LIMN/tree/7d7bc9b116f594a65ac22457491edf28a88d3c3e/correct_files)
+
+  ```bash
+  mkdir -p ../CIR_data/datasets/FashionIQ/resized_image
+  ln -sr -t ../CIR_data/datasets/FashionIQ/resized_image ../CIR_data/datasets/FashionIQ/{dress,shirt,toptee}
+  ```
+
+- CIRR 训练从 `CIRR/captions/` 和 `CIRR/image_splits/` 读标注。若两者位于 `CIRR/cirr/`，执行 `ln -sr -t ../CIR_data/datasets/CIRR ../CIR_data/datasets/CIRR/cirr/{captions,image_splits}`。
+- CIRR 测试脚本固定从 `./data/CIR_data/cirr_data/CIRR/` 取数据。若该入口缺失，执行 `mkdir -p data/CIR_data/cirr_data` 和 `ln -srT ../CIR_data/datasets/CIRR data/CIR_data/cirr_data/CIRR`。
+
+</details>
