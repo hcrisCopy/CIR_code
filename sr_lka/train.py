@@ -13,13 +13,15 @@ from tqdm import tqdm
 
 from data import load_split
 from gradient_cache import contrastive_loss
+from metrics import scope_signature
 from runtime import (arguments, atomic_file, distributed, experiment_dir, run_config,
                      save_tensor, stage_directory, synchronize, write_json)
 from sr_lka.cache import prepare_features
+from sr_lka.gallery_objective import GalleryObjective
 from sr_lka.mining import known_targets_by_reference, mine_negatives, positive_index_signature
 from sr_lka.model import SRLKA, VARIANTS, dsc_loss, fit_calibration, variant_for
 from sr_lka.paired import annotated_edit_targets, build_partner_table, plan_batch_pairs, swap_loss_sum
-from sr_lka.provenance import compatible_unpaired_manifest, package_sources
+from sr_lka.provenance import compatible_batch_manifest, package_sources
 from sr_lka.recovery import mine_recovery
 
 
@@ -28,7 +30,8 @@ def plot_history(history, path):
     matplotlib.use("Agg")
     from matplotlib import pyplot as plt
     fig, ax = plt.subplots(figsize=(7, 4))
-    keys = ["loss", "InfoNCE", "ranking"]
+    retrieval_key = "retrieval_CE" if history and "retrieval_CE" in history[0] else "InfoNCE"
+    keys = ["loss", retrieval_key, "ranking"]
     if history and "swap" in history[0]:
         keys.append("swap")
     for key in keys:
@@ -125,6 +128,11 @@ def optimize(args, bench, store, path, config, rank, world, device, known_target
     partners = load_partners(args, bench, target_ids, gallery, path, rank, edit_targets) if args.pair_weight else None
     # Keep the native frozen embeddings in one compact table; only selected rows enter each batch.
     gallery = F.normalize(gallery.to(device), dim=-1)
+    retrieval = None
+    if args.retrieval_loss != "batch":
+        retrieval = GalleryObjective(bench, bench.queries, store.image_names, gallery, known_targets=known_targets)
+        if rank == 0:
+            print(f"Retrieval CE | {args.retrieval_loss} | eligible train gallery {retrieval.gallery_counts}", flush=True)
     torch.manual_seed(42)
     model = SRLKA(store.hidden_size, args.dim, args.basis_rank, variant_for(args.mode)).to(device)
     model_args = dict(mode=args.mode, layer=args.layer, dim=args.dim, basis_rank=args.basis_rank)
@@ -186,7 +194,11 @@ def optimize(args, bench, store, path, config, rank, world, device, known_target
                 output = {key: value[:local_size] if value is not None else None for key, value in output.items()}
             ids = target_ids[batch].to(device)
             target = gallery[ids.chunk(world)[rank]]
-            nce = contrastive_loss(output["query"], target, ids, rank, world, args.temperature)
+            if retrieval is None:
+                nce = contrastive_loss(output["query"], target, ids, rank, world, args.temperature)
+            else:
+                pool = "gallery" if args.retrieval_loss == "gallery" else "batch"
+                nce = retrieval.loss_sum(output["query"], local, batch, pool, args.temperature) / local_size
             auxiliary = nce.new_zeros(())
             valid_count = 0
             if labels is not None:
@@ -223,9 +235,10 @@ def optimize(args, bench, store, path, config, rank, world, device, known_target
             optimizer.step()
             scheduler.step()
             if rank == 0:
-                total, retrieval, ranking, *extra = metrics.tolist()
-                history.append(dict(step=step, epoch=epoch + 1, loss=total, InfoNCE=retrieval, ranking=ranking,
+                total, ce, ranking, *extra = metrics.tolist()
+                history.append(dict(step=step, epoch=epoch + 1, loss=total, ranking=ranking,
                                     negative_pairs=valid_count, grad_norm=norm.item(), lr=lr))
+                history[-1]["InfoNCE" if retrieval is None else "retrieval_CE"] = ce
                 if partners is not None:
                     history[-1].update(swap=extra[0], same_reference_pairs=pair_count)
                 progress.set_postfix(loss=f"{total:.3f}", pairs=valid_count,
@@ -273,6 +286,10 @@ def train(args, rank, world, device):
             config["source"].update(package_sources("recovery.py"))
         if args.pair_weight:
             config["source"].update(package_sources("paired.py"))
+        if args.retrieval_loss != "batch":
+            config["source"].update(package_sources("gallery_objective.py"))
+    if args.retrieval_loss == "batch":
+        config.pop("retrieval_loss")
     if not args.pair_weight:
         config.pop("pair_weight")
         config.pop("pair_fraction")
@@ -300,20 +317,22 @@ def train(args, rank, world, device):
             return
         known_targets, edit_targets = None, None
         needs_mining = args.mode in ("sr_lka", "sr_lka_random") and args.dsc_weight > 0
-        if rank == 0 and (needs_mining or args.pair_weight):
-            train_rows = bench.queries
-            if len(train_rows) < bench.total_queries:
-                train_rows = load_split(args.data_root, args.dataset, "train", limit=0).queries
-            if needs_mining:
-                known_targets = known_targets_by_reference(train_rows, bench.queries, store.image_names)
-                config["train_positive_index_sha256"] = positive_index_signature(known_targets)
-            if args.pair_weight:
-                edit_targets = annotated_edit_targets(train_rows, bench.queries)
+        masked_retrieval = args.retrieval_loss != "batch"
+        if masked_retrieval or (rank == 0 and (needs_mining or args.pair_weight)):
+            complete = bench if len(bench.queries) == bench.total_queries else load_split(args.data_root, args.dataset, "train")
+            if needs_mining or masked_retrieval:
+                known_targets = known_targets_by_reference(complete.queries, bench.queries, store.image_names)
+                if rank == 0:
+                    config["train_positive_index_sha256"] = positive_index_signature(known_targets)
+            if rank == 0 and masked_retrieval:
+                config["complete_train_scope_sha256"] = scope_signature(complete)
+            if rank == 0 and args.pair_weight:
+                edit_targets = annotated_edit_targets(complete.queries, bench.queries)
                 # Even a target outside the limited gallery can be annotated for both edits.
                 config["train_edit_targets_sha256"] = positive_index_signature(edit_targets)
         path = experiment_dir(args) / "train" / args.mode
-        if rank == 0 and not args.clean and not args.pair_weight:
-            config = compatible_unpaired_manifest(config, path / "config.json")
+        if rank == 0 and not args.clean and not masked_retrieval:
+            config = compatible_batch_manifest(config, path / "config.json")
         with stage_directory(path, config, args.clean, rank):
             optimize(args, bench, store, path, config, rank, world, device, known_targets, edit_targets)
     finally:
@@ -336,6 +355,8 @@ def main():
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--temperature", type=float, default=0.05)
+    parser.add_argument("--retrieval-loss", choices=("batch", "masked-batch", "gallery"), default="batch",
+                        help="Original batch InfoNCE, or train-label-masked CE over batch targets or the cached gallery.")
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
     parser.add_argument("--save-every", type=int, default=50)
     parser.add_argument("--mine-top-k", type=int, default=64)
