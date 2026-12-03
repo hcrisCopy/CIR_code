@@ -213,7 +213,14 @@ def main():
             direction = images[[targets[j] for j in pos]] - images[alt_targets]
             edit = q0[pos] - q0[len(rows) + a:len(rows) + b]
             total = (edit * direction).sum(-1) / 2
-            batch = {'correct_minus_swapped_margin': total, 'correct_pairing_win': win(total)}
+            first = (q0[pos] * direction).sum(-1)
+            second = -(q0[len(rows) + a:len(rows) + b] * direction).sum(-1)
+            # Positive total can coexist with one wrong direction when both queries favor one image.
+            both = (first > 0) & (second > 0)
+            batch = {'correct_minus_swapped_margin': total, 'correct_pairing_win': win(total),
+                     'both_directions_correct': both.float(),
+                     'assignment_correct_but_one_direction_fails': ((total > 0) & ~both).float(),
+                     'absolute_shared_target_preference': ((first - second) / 2).abs()}
             for label, indices in [('matched', pos), ('shuffled', [control[j] for j in pos])]:
                 basis = bases[indices].to(args.device)
                 parallel = ((edit[:, None] @ basis) * (direction[:, None] @ basis)).sum((1, 2)) / 2

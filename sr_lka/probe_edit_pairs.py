@@ -81,20 +81,33 @@ def score_pairs(pairs, images, bench, model, heads, calibration, basis_rank):
     features = model.read_features([bench.image_paths[q.reference] for q in rows], [q.caption for q in rows])
     basis = torch.stack([reference_basis(tokens[mask], calibration, basis_rank)
                          for tokens, mask in zip(features['visual'], features['visual_mask'])])
-    queries = {'base': normalized_features(features['q0'])}
+    q0 = features['q0']
+    parallel = (basis @ (basis.transpose(1, 2) @ q0.unsqueeze(-1))).squeeze(-1)
+    outputs = {'base': dict(query=q0, parallel=parallel, complement=q0 - parallel)}
     for key, head in heads.items():
         # Identical to SRLKAEncoder.encode_query after the shared frozen readout and calibration.
-        out = head(features['visual'], features['visual_mask'], features['text'],
-                   features['text_mask'], features['q0'], basis)
-        queries[key] = normalized_features(out['query'])
+        outputs[key] = head(features['visual'], features['visual_mask'], features['text'],
+                            features['text_mask'], q0, basis)
+    queries, branches = {}, {}
+    for key, out in outputs.items():
+        native = out['query'].float().cpu().numpy()
+        queries[key] = normalized_features(native)
+        # The head already divides both branches by its single total norm. Apply the final
+        # evaluator normalization to both using the same NumPy row norm as normalized_features.
+        norm = np.array([np.linalg.norm(row) for row in native], dtype=np.float32)[:, None]
+        branches[key] = {k: out[k].float().cpu().numpy() / norm for k in ('parallel', 'complement')}
     results = []
     for i, (a, b) in enumerate(pairs):
         targets = np.stack([images[a.target], images[b.target]])
-        scores = {key: (x[2*i:2*i+2] @ targets.T).tolist() for key, x in queries.items()}
+        which = slice(2*i, 2*i+2)
+        scores = {key: (x[which] @ targets.T).tolist() for key, x in queries.items()}
+        target_delta = targets - targets[::-1]
+        branch_margins = {key: {k: np.sum(x[which] * target_delta, axis=1).tolist()
+                                for k, x in parts.items()} for key, parts in branches.items()}
         wins = {key: [s[0][0] > s[0][1], s[1][1] > s[1][0]] for key, s in scores.items()}
         results.append(dict(reference=a.reference, category=a.category, ids=[a.key, b.key],
                             captions=[a.caption, b.caption], targets=[a.target, b.target],
-                            scores=scores, correct=wins))
+                            scores=scores, branch_margins=branch_margins, correct=wins))
     return results
 
 
@@ -120,6 +133,13 @@ def summarize(rows, ranks):
     def interval(values):
         return dict(mean=float(values.mean()), ci95=np.quantile(weights @ values, [.025, .975]).tolist())
 
+    def reconstruction_error(stats):
+        error = max(float(np.abs(stats[f'margin_{side}'] - stats[f'parallel_{side}']
+                                 - stats[f'complement_{side}']).max()) for side in ('A', 'B'))
+        if not np.isfinite(error) or error > 3e-6:
+            raise ValueError(f'Branch margins do not reconstruct the normalized score difference: {error}')
+        return error
+
     all_values, summary, comparisons = {}, {}, {}
     for name in rows[0]['scores']:
         matrix = np.array([r['scores'][name] for r in rows])
@@ -127,7 +147,13 @@ def summarize(rows, ranks):
         wins = margins > 0
         stats = dict(mean_margin=margins.mean(axis=1), directional_accuracy=wins.mean(axis=1),
                      both_correct=wins.all(axis=1), mean_assignment_correct=margins.mean(axis=1) > 0)
+        stats['margin_A'], stats['margin_B'] = margins.T
+        for branch in ('parallel', 'complement'):
+            contribution = np.array([r['branch_margins'][name][branch] for r in rows])
+            stats[branch + '_A'], stats[branch + '_B'] = contribution.T
+            stats[branch + '_mean_margin'] = contribution.mean(axis=1)
         summary[name] = {k: interval(v) for k, v in stats.items()}
+        summary[name]['max_branch_reconstruction_error'] = reconstruction_error(stats)
         summary[name].update(tied_directions=int((margins == 0).sum()), correct_A=int(wins[:, 0].sum()),
                              correct_B=int(wins[:, 1].sum()))
         all_values[name] = stats, wins
@@ -146,7 +172,9 @@ def summarize(rows, ranks):
         cur, wins = all_values[after]
         old, prior = all_values[before]
         both, was_both = cur['both_correct'], old['both_correct']
-        changes = {k: interval(cur[k].astype(float) - old[k].astype(float)) for k in cur}
+        deltas = {k: cur[k].astype(float) - old[k].astype(float) for k in cur}
+        changes = {k: interval(v) for k, v in deltas.items()}
+        changes['max_branch_reconstruction_error'] = reconstruction_error(deltas)
         changes.update(fixed_directions=int((wins & ~prior).sum()), broken_directions=int((~wins & prior).sum()),
                        fixed_both=int((both & ~was_both).sum()), broken_both=int((~both & was_both).sum()))
         comparisons[f'{after}_minus_{before}'] = changes
@@ -212,7 +240,7 @@ def probe(args, rank, world, device):
             ranks['base'] = official_top1(root / 'main/eval/base/val/all', bench, None, identity)
             scores, comparisons = summarize(rows, ranks)
             write_json(dest / 'summary.json', dict(coverage=coverage, methods=scores, comparisons=comparisons,
-                       interpretation='Validation diagnostic only. One sampled pair per eligible reference. Columns and rows follow the two annotated targets and edits. A direction wins at a strictly positive own-minus-other margin. Unknown acceptable alternatives may remain. Intervals resample paired references conditional on the trained heads.'))
+                       interpretation='Validation diagnostic only. One sampled pair per eligible reference. Columns and rows follow the two annotated targets and edits. A direction wins at a strictly positive own-minus-other margin. Branch margins add algebraically within that score and do not measure causal effects. Unknown acceptable alternatives may remain. Intervals resample paired references conditional on the trained heads.'))
             print(f'{args.dataset} | {len(rows)} references | paired minus control:', comparisons['paired_minus_control'],
                   f'| {dest}', flush=True)
 
