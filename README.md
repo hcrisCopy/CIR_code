@@ -208,6 +208,19 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 FashionIQ 的 `eval/sr_lka/val/all/` 保存 `metrics.json`、`comparison.md` 和检索示例。CIRR 的 `eval/sr_lka/test1/all/` 保存提交官网的 `recall.json` 与 `recall_subset.json`。评测的 `--limit` 只限制查询数，候选图库按原协议保留。已有相同模型、数据和编码设置的 Base 图库时直接复用。
 
+**查看 CIRR 验证集错例**　用同一份 SR-LKA 权重评测 `val`。4,181 条查询都有标注目标，可以检查全图库和组内排名。
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
+  --dataset cirr --split val --mode sr_lka --run main --limit 0 --batch-size 8 \
+  --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
+
+python -m sr_lka.review_val --run-dir ../CIR_data/runs/cirr/main/eval/sr_lka/val/all \
+  --data-root ../CIR_data/datasets
+```
+
+分数在 `../CIR_data/runs/cirr/main/eval/sr_lka/val/all/metrics.json`。下载同目录的 `error_review/index.html`，可离线按排名、指令或查询 ID 筛选，并排查看参考图、模型第一名和标注目标。
+
 ### 5. 登记 CIRR 官网分数
 
 拿到官网分数后，在 `CIR_code/` 下把对应命令中的占位符换成该模型的百分数。每次登记会在对应目录写入 `official_metrics.json` 并更新 `comparison.md`。
