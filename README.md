@@ -1,6 +1,6 @@
 # CIR · SR-LKA
 
-SR-LKA 在冻结的 Qwen3-VL-Embedding-2B 上联合训练一个轻量检索模块。查询分支读取修改词，图库分支读取候选图的视觉细节，两者共同决定检索分数。FashionIQ 和 CIRR 使用同一套方法，各自在训练集拟合。图文模板和原生查询的池化沿用 [Qwen 官方实现](https://github.com/QwenLM/Qwen3-VL-Embedding/blob/main/src/models/qwen3_vl_embedding.py)。
+SR-LKA 冻结 Qwen3-VL-Embedding-2B，根据参考图和修改文字预测目标图的表示。FashionIQ 与 CIRR 使用同一套方法和超参数，各自在训练集拟合。图文输入和末位向量的读取沿用 [Qwen 官方实现](https://github.com/QwenLM/Qwen3-VL-Embedding/blob/main/src/models/qwen3_vl_embedding.py)。
 
 ## 环境与模型
 
@@ -142,42 +142,43 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 ### 3. 训练 SR-LKA
 
-冻结 Qwen，随机初始化查询分支和图库分支。查询分支读参考图和修改文字的第 14、28 层修改词；图库分支读每张候选图第 28 层的局部视觉残差。整图分数加上由修改文字决定的局部修正分，用同一个训练图库对比损失更新两个分支。两个数据集使用相同配置，各自在训练集拟合。
+参考图与修改文字一起输入冻结的 Qwen，从语言主干第 14、28 层读取修改词；修改文字再单独编码一次。每张训练图单独输入 Qwen，取语言主干最后一个有效 token 的归一化向量，作为整图向量。在这些向量上拟合 128 个主方向并白化。检索头利用参考图和修改文字预测目标图在这 128 个方向上的坐标，用它给符合修改要求的候选图加分。验证和测试都使用训练时拟合的坐标系。
 
 ```bash
-python -m torch.distributed.run --standalone --nproc_per_node=2 -- train.py \
-  --dataset fashioniq --mode sr_lka --run sr_lka_joint --limit 0 \
-  --epochs 12 --global-batch 256 --cache-batch-size 4 --dim 256 --score-width 32 --factors 32 --beta 0.1 --lr 0.0003 --temperature 0.05
+python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.train_location \
+  --dataset fashioniq --variant native --run sr_lka_native_location --limit 0 \
+  --epochs 12 --global-batch 256 --cache-batch-size 4 --rank 64 --width 128 \
+  --beta 0.1 --weight 0.1 --lr 0.0003 --temperature 0.05
 ```
 
-CIRR 将 `--dataset` 改为 `cirr`。进程数按可用 GPU 数设置。首次运行从训练集的修改词拟合 32 个方向，再用训练单图拟合整图向量到局部响应的岭回归。重跑原命令可复用特征并续训。权重和损失曲线在 `../CIR_data/runs/<dataset>/sr_lka_joint/train/sr_lka/`。第 4 节的评测命令使用相同的 `--run sr_lka_joint`。旧查询头的权重和完整验证结果保存在 `sr_lka_tokens`，FashionIQ 为 65.22、CIRR 为 71.55。
+CIRR 把 `--dataset` 改为 `cirr`。默认依次训练双层逐词头、纯文字与图文共同打分的头、目标位置预测头，每阶段 12 轮，都用训练图库对比损失。再次执行会复用已完成的阶段和缓存。权重与最后阶段的损失曲线在 `../CIR_data/runs/<dataset>/sr_lka_native_location/train/sr_lka/`。
 
 ### 4. 评测 SR-LKA
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset fashioniq --split val --mode sr_lka --run sr_lka_joint --limit 0 --batch-size 8 \
+  --dataset fashioniq --split val --mode sr_lka --run sr_lka_native_location --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset cirr --split test1 --mode sr_lka --run sr_lka_joint --limit 0 --batch-size 8 \
+  --dataset cirr --split test1 --mode sr_lka --run sr_lka_native_location --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
-FashionIQ 的 `eval/sr_lka/val/all/` 保存 `metrics.json`、`comparison.md` 和检索示例。CIRR 的 `eval/sr_lka/test1/all/` 保存提交官网的 `recall.json` 与 `recall_subset.json`。评测的 `--limit` 只限制查询数，候选图库按原协议保留。首次评测用训练好的图库分支离线编码本划分的图片，后续复用同一权重的图库缓存。
+FashionIQ 的 `eval/sr_lka/val/all/` 保存 `metrics.json`、`comparison.md` 和检索示例。CIRR 的 `eval/sr_lka/test1/all/` 保存提交官网的 `recall.json` 与 `recall_subset.json`。评测的 `--limit` 只限制查询数，候选图库按原协议保留。首次评测用冻结的 Qwen 编码该划分的图库，并缓存每张图的 2,113 维检索向量。相同权重可复用图库缓存。
 
 **查看 CIRR 验证集错例**　用同一份 SR-LKA 权重评测 `val`。4,181 条查询都有标注目标，可以检查全图库和组内排名。
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset cirr --split val --mode sr_lka --run sr_lka_joint --limit 0 --batch-size 8 \
+  --dataset cirr --split val --mode sr_lka --run sr_lka_native_location --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
-python -m sr_lka.review_val --run-dir ../CIR_data/runs/cirr/sr_lka_joint/eval/sr_lka/val/all \
+python -m sr_lka.review_val --run-dir ../CIR_data/runs/cirr/sr_lka_native_location/eval/sr_lka/val/all \
   --data-root ../CIR_data/datasets
 ```
 
-分数在 `../CIR_data/runs/cirr/sr_lka_joint/eval/sr_lka/val/all/metrics.json`。下载同目录的 `error_review/index.html`，可离线按排名、指令或查询 ID 筛选，并排查看参考图、模型第一名和标注目标。
+分数在 `../CIR_data/runs/cirr/sr_lka_native_location/eval/sr_lka/val/all/metrics.json`。下载同目录的 `error_review/index.html`，可离线按排名、指令或查询 ID 筛选，并排查看参考图、模型第一名和标注目标。
 
 ### 5. 登记 CIRR 官网分数
 
@@ -190,7 +191,7 @@ python report.py --run-dir ../CIR_data/runs/cirr/main/eval/base/test1/all \
 python report.py --run-dir ../CIR_data/runs/cirr/main/eval/plain_lora_all_linear/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 
-python report.py --run-dir ../CIR_data/runs/cirr/sr_lka_joint/eval/sr_lka/test1/all \
+python report.py --run-dir ../CIR_data/runs/cirr/sr_lka_native_location/eval/sr_lka/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 ```
 
