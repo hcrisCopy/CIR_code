@@ -217,6 +217,17 @@ python -m sr_lka.probe_readout --dataset cirr --fit 4096 --heldout 1024 --rank 3
 python -m sr_lka.probe_edit_pairs --dataset cirr --control-run lk_control --paired-run lk_paired --sample 512 --batch-size 8
 ```
 
+**比较数学方法**　五种方法分别用条件降秩回归、广义特征分解、对比 PCA、局部核岭回归和球面平行移动产生查询向量。先在训练集内按参考图留出，再在完整验证集按原协议评分。两库使用相同的命令和参数。
+
+```bash
+python -m sr_lka.compare_math --dataset cirr --scope train-holdout --fit 4096 --heldout 1024 --rank 32 --ridge 1 --device cuda
+python -m sr_lka.math_val_cache --dataset cirr
+python -m sr_lka.compare_math --dataset cirr --scope val --fit-all --rank 32 --ridge 1 --device cuda
+python -m sr_lka.probe_transport --dataset cirr --sample 128 --max-tokens 32 --epsilon 0.07 --attention-temperature 0.1 --device cpu
+```
+
+完整验证缓存只抽取一次，复用 `lk_control` 已核验的冻结图库。各方法的排名、指标与配对区间在 `main/analysis/sr_lka/math-directions/`。最后一条用第 28 层视觉 token 做局部最优传输诊断，结果在 `main/analysis/sr_lka/transport-*.json`。
+
 ### 4. 用 Base 图库评测
 
 ```bash
