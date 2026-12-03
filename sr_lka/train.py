@@ -2,6 +2,7 @@
 
 import math
 import time
+from copy import copy
 from pathlib import Path
 
 import torch
@@ -18,6 +19,7 @@ from sr_lka.cache import prepare_features
 from sr_lka.mining import known_targets_by_reference, mine_negatives, positive_index_signature
 from sr_lka.model import SRLKA, VARIANTS, dsc_loss, fit_calibration, variant_for
 from sr_lka.provenance import package_sources
+from sr_lka.recovery import mine_recovery, original_manifest
 
 
 def plot_history(history, path):
@@ -53,10 +55,19 @@ def load_supervision(args, store, bench, path, rank, world, device, known_target
     if args.mode in ("sr_lka", "sr_lka_random") and args.dsc_weight > 0:
         file = path / "negatives.pt"
         if rank == 0 and not file.exists():
-            labels = mine_negatives(bench.queries, store.image_names, gallery, store.query_embeddings(),
-                                    known_targets=known_targets,
-                                    top_k=args.mine_top_k, keep=args.negatives, gap=args.positive_gap,
-                                    edit_gap=args.edit_gap, duplicate_cos=args.duplicate_cos, device=device)
+            settings = dict(known_targets=known_targets, top_k=args.mine_top_k, keep=args.negatives,
+                            gap=args.positive_gap, edit_gap=args.edit_gap, duplicate_cos=args.duplicate_cos,
+                            device=device)
+            inputs = (bench.queries, store.image_names, gallery, store.query_embeddings())
+            if args.mining_policy == "original":
+                labels = mine_negatives(*inputs, **settings)
+            else:
+                labels, summary, details = mine_recovery(
+                    *inputs, **settings, match_counts=args.mining_policy == "edit-recovery-matched")
+                write_json(path / "mining_summary.json", summary)
+                save_tensor(path / "mining_details.pt", details)
+                print(f"Edit recovery | {summary['recovery']['pairs']} recovery pairs | "
+                      f"{summary['newly_covered_queries']} previously uncovered queries", flush=True)
             save_tensor(file, labels)
         synchronize()
         labels = torch.load(file, map_location="cpu", weights_only=True)
@@ -188,6 +199,8 @@ def optimize(args, bench, store, path, config, rank, world, device, known_target
 
 
 def train(args, rank, world, device):
+    if args.mining_policy != "original" and (args.mode not in ("sr_lka", "sr_lka_random") or args.dsc_weight <= 0):
+        raise ValueError("Edit-recovery mining needs a model with an active ranking loss.")
     bench = load_split(args.data_root, args.dataset, "train", args.limit, rank == 0)
     if not args.cache_only and (not 2 <= args.global_batch <= len(bench.queries) or args.global_batch % world):
         raise ValueError("The global batch must be between 2 and the training count and divisible by GPU count.")
@@ -200,11 +213,25 @@ def train(args, rank, world, device):
     config = run_config(args, bench, rank, ("model.py", "data.py", "runtime.py", "gradient_cache.py"))
     if rank == 0:
         config["source"].update(package_sources("train.py", "cache.py", "model.py", "encoder.py", "mining.py"))
+        if args.mining_policy != "original":
+            config["source"].update(package_sources("recovery.py"))
+    if args.mining_policy == "original":
+        config.pop("mining_policy")
     # An imported archive and its already-verified local copy describe the same training data.
-    for key in ("cache_only", "clean_cache", "raw_cache"):
+    for key in ("cache_only", "clean_cache", "raw_cache", "cache_run"):
         config.pop(key)
     config["world_size"] = world
-    store = prepare_features(args, bench, config, rank, world, device)
+    cache_args = args
+    if args.cache_run and args.cache_run != args.run:
+        if args.clean_cache:
+            raise ValueError("Cannot clean another run's shared cache.")
+        cache_args = copy(args)
+        cache_args.run = args.cache_run
+        scope = f"first-{args.limit}" if args.limit else "all"
+        cache_path = experiment_dir(cache_args) / "cache/sr_lka" / f"layer-{args.layer}" / scope
+        if not (cache_path / "config.json").is_file():
+            raise FileNotFoundError(f"No existing training cache in {cache_path}")
+    store = prepare_features(cache_args, bench, config, rank, world, device)
     try:
         if args.cache_only:
             if rank == 0:
@@ -219,6 +246,8 @@ def train(args, rank, world, device):
             # A positive annotated outside a debug subset can change its mined negatives.
             config["train_positive_index_sha256"] = positive_index_signature(known_targets)
         path = experiment_dir(args) / "train" / args.mode
+        if rank == 0 and not args.clean and args.mining_policy == "original":
+            config = original_manifest(config, path / "config.json")
         with stage_directory(path, config, args.clean, rank):
             optimize(args, bench, store, path, config, rank, world, device, known_targets)
     finally:
@@ -233,6 +262,7 @@ def main():
     parser.add_argument("--basis-rank", type=int, default=32)
     parser.add_argument("--ridge", type=float, default=0.01)
     parser.add_argument("--raw-cache", type=Path, help="Import matching archived training HS from a previous run.")
+    parser.add_argument("--cache-run", help="Reuse an existing, identity-checked SR-LKA train cache in this dataset.")
     parser.add_argument("--cache-batch-size", type=int, default=4)
     parser.add_argument("--cache-only", action="store_true")
     parser.add_argument("--clean-cache", action="store_true")
@@ -243,6 +273,8 @@ def main():
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
     parser.add_argument("--save-every", type=int, default=50)
     parser.add_argument("--mine-top-k", type=int, default=64)
+    parser.add_argument("--mining-policy", choices=("original", "edit-recovery", "edit-recovery-matched"),
+                        default="original", help="Matched recovery preserves the original pair count per query.")
     parser.add_argument("--negatives", type=int, default=4)
     parser.add_argument("--positive-gap", type=float, default=0.02)
     parser.add_argument("--edit-gap", type=float, default=0.02)
