@@ -2,7 +2,6 @@
 
 import math
 from pathlib import Path
-import shutil
 import time
 
 import torch
@@ -41,40 +40,6 @@ def plot_loss(history, path):
     with atomic_file(path, "wb") as stream:
         fig.savefig(stream, format="png", dpi=140)
     plt.close(fig)
-
-
-def export_trained(args, dest, complete, signature, rank):
-    source = args.from_trained / "train/math_token"
-    val_dir = args.from_trained / "eval/math_token/val/all"
-    adapter = source / "adapter.pt"
-    recipe, val_cfg = read_json(source / "config.json"), read_json(val_dir / "config.json")
-    state = load_tensor(adapter)
-    checksum = digest_file(adapter)
-    expected = dict(dataset=args.dataset, split="train", arm="aligned", limit=args.limit,
-                    width=args.dim, score_width=args.score_width, seed=42, train_scope=scope_signature(complete))
-    if (any(recipe.get(key) != value for key, value in expected.items())
-            or state["base_model"] != signature or state["dataset"] != args.dataset or state["arm"] != "aligned"
-            or (state["width"], state["score_width"]) != (args.dim, args.score_width)
-            or val_cfg.get("dataset") != args.dataset or val_cfg.get("arm") != "aligned"
-            or val_cfg.get("split") != "val" or val_cfg.get("limit") != 0
-            or val_cfg.get("adapter_sha256") != checksum or not (val_dir / "metrics.json").is_file()):
-        raise ValueError("The source must be the aligned head evaluated on this dataset with this Base model")
-    config = dict(dataset=args.dataset, mode="sr_lka", architecture="aligned_tokens", base_model=signature,
-                  source_run=args.from_trained.name, adapter_sha256=checksum,
-                  training_manifest=digest_file(source / "config.json"),
-                  validation_manifest=digest_file(val_dir / "config.json"))
-    with stage_directory(dest, config, args.clean, rank):
-        if rank == 0:
-            # Strict loading checks parameter names and shapes without refitting the validated model.
-            head = WeightedPlane(state["hidden"], args.dim, args.score_width)
-            head.load_state_dict(state["head"], strict=True)
-            for name in ("timing.json", "history.json", "loss.png"):
-                with (source / name).open("rb") as old, atomic_file(dest / name, "wb") as new:
-                    shutil.copyfileobj(old, new)
-            # Publish last, so a successful checkpoint also implies complete ancillary files.
-            if not (dest / "adapter.pt").exists():
-                publish(dest, args, head, signature)
-            print(f"Verified and exported the trained aligned head to {dest / 'adapter.pt'}", flush=True)
 
 
 def fit(args, dest, bench, rows, names, features, signature, rank, world, device):
@@ -155,9 +120,7 @@ def main():
     parser.add_argument("--cache-batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--temperature", type=float, default=.05)
-    action = parser.add_mutually_exclusive_group()
-    action.add_argument("--cache-only", action="store_true", help="Prepare and verify frozen training inputs.")
-    action.add_argument("--from-trained", type=Path, metavar="RUN", help="Export a verified aligned research run.")
+    parser.add_argument("--cache-only", action="store_true", help="Prepare and verify frozen training inputs.")
     args = parser.parse_args()
     if (min(args.dim, args.score_width, args.epochs, args.global_batch, args.cache_batch_size) < 1 or args.limit < 0
             or not all(math.isfinite(x) and x > 0 for x in (args.lr, args.temperature))):
@@ -168,16 +131,13 @@ def main():
         bench = load_split(args.data_root, args.dataset, "train", args.limit) if args.limit else complete
         if rank == 0:
             signature = model_signature(args.model_path)
-            inputs = inputs_signature(args, bench) if args.from_trained is None else None
+            inputs = inputs_signature(args, bench)
         else:
             signature, inputs = None, None
         if world > 1:
             shared = [signature, inputs]
             dist.broadcast_object_list(shared, src=0, device=device)
             signature, inputs = shared
-        if args.from_trained is not None:
-            export_trained(args, dest, complete, signature, rank)
-            return
         if args.cache_only:
             training_features(args, bench, inputs, signature, rank, world, device)
             return
@@ -188,11 +148,20 @@ def main():
                       limit=args.limit, dim=args.dim, score_width=args.score_width, seed=42, epochs=args.epochs,
                       global_batch=args.global_batch, cache_batch_size=args.cache_batch_size, world=world,
                       lr=args.lr, temperature=args.temperature, source={s: digest_file(root / s) for s in sources})
-        with stage_directory(dest, config, args.clean, rank):
-            if (dest / "adapter.pt").is_file():
+        adapter = dest / "adapter.pt"
+        manifest = dest / "config.json"
+        stage_config = config
+        if not args.clean and adapter.is_file() and manifest.is_file():
+            saved = read_json(manifest)
+            # A completed fit can be reused across launch sizes; preserve its recorded settings.
+            stage_config = {**config, **{k: saved[k] for k in ("world", "cache_batch_size") if k in saved}}
+        with stage_directory(dest, stage_config, args.clean, rank):
+            if adapter.is_file():
                 if rank == 0:
-                    print(f"Already trained: {dest / 'adapter.pt'}", flush=True)
+                    print(f"Already trained: {adapter}", flush=True)
                 return
+            if read_json(manifest) != config:
+                raise ValueError("Resuming an incomplete fit requires the original training and launch settings")
             names, features = training_features(args, bench, inputs, signature, rank, world, device)
             fit(args, dest, complete, bench.queries, names, features, signature, rank, world, device)
 
