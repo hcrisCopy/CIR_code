@@ -246,6 +246,7 @@ done
 python -m sr_lka.patch_mean_cache --dataset "$ds" --device cuda
 for teacher in real permute; do
   python -m sr_lka.train_patch_teacher "${common[@]}" --teacher "$teacher" --teacher-weight 0.5 --epochs 12
+  python -m sr_lka.train_relational "${common[@]}" --teacher "$teacher" --neighbors 32 --relational-weight 0.5 --teacher-temperature 0.05 --epochs 12
 done
 
 for panel in visual random; do
@@ -256,12 +257,13 @@ for weights in real permute; do
 done
 ```
 
-第一条训练平面头 `math_plane_gallery`。用 `--structure free` 比较自由残差，用 `--objective batch` 比较批内候选。其余四组实验的对照如下。
+第一条训练平面头 `math_plane_gallery`。用 `--structure free` 比较自由残差，用 `--objective batch` 比较批内候选。
 
 | 实验 | 两次训练只替换的部分 |
 |---|---|
 | 修改词汇聚 | 同一批文字 token 按注意力或均匀加权 |
 | 局部视觉监督 | 训练时预测参考图到目标图的 patch 分布差，或在训练类别内打乱该监督 |
+| 目标图的邻居 | 学习目标图与 32 张训练近邻的相似程度，或将同一组概率分给随机图片 |
 | 固定候选 | 按参考图相似度选近邻，或为每条查询抽等数量的随机图 |
 | 自适应权重 | 在同一近邻面板上按“文字缩小了目标差距但仍落后”的程度分配训练权重，或在同类别、同面板大小的样本间打乱权重 |
 

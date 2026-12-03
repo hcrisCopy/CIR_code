@@ -17,6 +17,7 @@ from sr_lka.summarize_experiments import ENDPOINTS, load_run, paired_effect
 EXPECTED = {"lk_control": "sr_lka", "token_attention_gallery": "math_token", "token_uniform_gallery": "math_token"}
 
 CONTROLS = {"math_patch_real": "math_patch_permute",
+            "math_relational_real": "math_relational_permute",
             "math_competition_visual": "math_competition_random",
             "math_adaptive_real": "math_adaptive_permute",
             "token_attention_gallery": "token_uniform_gallery"}
