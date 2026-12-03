@@ -289,11 +289,15 @@ for arm in plain28 only14 repeat28 concat14 innovation shuffled; do
 done
 python -m sr_lka.train_two_layers --dataset "$ds" --compare --draws 2000
 python -m sr_lka.analyze_two_layer_errors --dataset "$ds" --draws 2000
+for arm in late aligned shifted; do
+  python -m sr_lka.train_layer_token_pool --dataset "$ds" --arm "$arm" --epochs 12 --width 256 --score-width 32 --batch-size 256 --limit 0
+done
+python -m sr_lka.train_layer_token_pool --dataset "$ds" --compare --draws 2000
 python -m sr_lka.cache_pair_visual_layers --dataset "$ds"
 python -m sr_lka.probe_pair_local_layers --dataset "$ds" --tau 0.10 --draws 2000 --device cuda
 ```
 
-六组检索头依次比较末层文字、中层文字、两个末层投影、中层与末层拼接、末层预测不了的中层成分，以及打乱该成分的对照。分数在 `../CIR_data/runs/math_exploration_1203/two_layers/all/`。最后两步在每库固定的 512 对同参考图指令中比较文字与目标图局部的匹配。诊断在 `../CIR_data/runs/two_layers_14_28/`。两库完成后用 `python -m sr_lka.plot_two_layers` 生成完整验证集对照图。
+前六组比较两层的文字均值、投影拼接和末层预测不了的中层成分，分数在 `../CIR_data/runs/math_exploration_1203/two_layers/all/`。逐词实验比较用末层词、同位置中层词、错开位置的中层词来决定词权重，三组最终都对第 28 层词向量加权。最后两步在每库固定的 512 对同参考图指令中比较文字与目标图局部的匹配。诊断在 `../CIR_data/runs/two_layers_14_28/`。两库完成后用 `python -m sr_lka.plot_two_layers` 生成完整验证集对照图。
 
 ### 4. 用 Base 图库评测
 
