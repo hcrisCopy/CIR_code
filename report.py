@@ -195,6 +195,7 @@ def same_retrieval_source(left, right, *, old_attention=False):
         "0772731dd8c630d8c6786f2ffcc0326f74ce23fce686d67ff1434e774663b007",
         "a4ad32e1faf7460343b2e4289d11f05f469fc32770ef4c5214e3bffacc5c4ddb",
         "7115ad9b0931bb89c789604580a5019f33522fee25991f2b955d6d88d4ee88da",
+        "1bf84309d420883306821b4cf985f2e3862ee94cd20bf931e34c8d4a2aa3020e",
     }
     a, b = left["evaluate.py"], right["evaluate.py"]
     same_evaluator = a == b or {a, b} <= report_only_revisions
@@ -237,6 +238,10 @@ def matching_native(run_dir):
         adapter_sources += ("sr_lka/joint.py", "sr_lka/visual_cache.py")
     if adapter_sources and isinstance(source, dict) and "sr_lka/dual_view.py" in source:
         adapter_sources += ("sr_lka/dual_view.py",)
+    if adapter_sources and isinstance(source, dict) and "sr_lka/location.py" in source:
+        adapter_sources += ("sr_lka/location.py",)
+    if adapter_sources and isinstance(source, dict) and "sr_lka/vision_retrieval.py" in source:
+        adapter_sources += ("sr_lka/vision_retrieval.py",)
     if config["mode"] == "plain_lora":
         adapter_sources = ("plain_lora.py",)
     if adapter_sources:

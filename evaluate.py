@@ -152,7 +152,7 @@ def evaluate(args, rank, world, device):
         if rank == 0 and adapter["base_model"] != config["base_model"]:
             raise ValueError(f"Base model files differ from those used to train {checkpoint}.")
     architecture = model_args.get("architecture")
-    learned_gallery = architecture in {"joint_visual", "dual_view"}
+    learned_gallery = architecture in {"joint_visual", "dual_view", "target_location", "vision_retrieval"}
     if rank == 0:
         if args.mode in SR_LKA_LABELS:
             from sr_lka.provenance import package_sources
@@ -163,6 +163,12 @@ def evaluate(args, rank, world, device):
             elif architecture == "dual_view":
                 modules.append("dual_view.py")
                 context["method_label"] = "SR-LKA (dual view)"
+            elif architecture == "target_location":
+                modules.extend(["dual_view.py", "location.py"])
+                context["method_label"] = f"SR-LKA (target location, {model_args['variant']})"
+            elif architecture == "vision_retrieval":
+                modules.append("vision_retrieval.py")
+                context["method_label"] = f"SR-LKA (visual retrieval, {model_args['view']})"
             config["source"].update(package_sources(*modules))
         image_signature = gallery_inputs(feature_bench, args.data_root)
         # Scope comparisons also include pixel bytes if an image was replaced with identical file metadata.
@@ -189,7 +195,13 @@ def evaluate(args, rank, world, device):
         settings = read_json(path / "config.json")
         if adapter and settings["adapter_sha256"] != config["adapter_sha256"]:
             raise ValueError("Workers loaded different adapter revisions. Relaunch with a stable checkpoint.")
-        if architecture == "dual_view":
+        if architecture == "target_location":
+            from sr_lka.location import LocationEncoder
+            encoder = LocationEncoder
+        elif architecture == "vision_retrieval":
+            from sr_lka.vision_retrieval import VisionRetrievalEncoder
+            encoder = VisionRetrievalEncoder
+        elif architecture == "dual_view":
             from sr_lka.dual_view import DualViewEncoder
             encoder = DualViewEncoder
         elif args.mode in SR_LKA_LABELS:
