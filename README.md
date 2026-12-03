@@ -150,7 +150,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=2 -- train.py \
   --epochs 12 --global-batch 256 --cache-batch-size 4 --dim 256 --score-width 32 --lr 0.0003 --temperature 0.05
 ```
 
-CIRR 将 `--dataset` 改为 `cirr`。进程数按可用 GPU 数设置。首次训练准备冻结特征，重跑同一命令可续训。权重和损失曲线在 `../CIR_data/runs/<dataset>/sr_lka_tokens/train/sr_lka/`。第 4 节的评测命令使用相同的 `--run sr_lka_tokens`。本版在完整验证集的主分数为 FashionIQ **65.17**、CIRR **71.50**（seed 42，单卡训练）。
+CIRR 将 `--dataset` 改为 `cirr`。进程数按可用 GPU 数设置。首次训练准备冻结特征，重跑同一命令可续训。权重和损失曲线在 `../CIR_data/runs/<dataset>/sr_lka_tokens/train/sr_lka/`。第 4 节的评测命令使用相同的 `--run sr_lka_tokens`。第 4 节原评测入口的完整验证主分数为 FashionIQ **65.22**（6,016 条）、CIRR **71.55**（4,181 条），权重来自 seed 42 单卡训练。
 
 ### 4. 用 Base 图库评测
 
