@@ -228,6 +228,17 @@ python -m sr_lka.probe_transport --dataset cirr --sample 128 --max-tokens 32 --e
 
 完整验证缓存只抽取一次，复用 `lk_control` 已核验的冻结图库。各方法的排名、指标与配对区间在 `main/analysis/sr_lka/math-directions/`。最后一条用第 28 层视觉 token 做局部最优传输诊断，结果在 `main/analysis/sr_lka/transport-*.json`。
 
+**把数学读出训练成检索头**　以下三条训练路线都冻结 Base，复用上一步的验证特征。将数据集名替换为 `fashioniq` 即可在第二库复现。
+
+```bash
+python -m sr_lka.train_math_head --dataset cirr --structure plane --objective gallery --width 256 --epochs 12 --batch-size 256 --lr 0.0003 --temperature 0.05
+python -m sr_lka.train_competition --dataset cirr --panel visual
+python -m sr_lka.math_token_cache --dataset cirr --split both
+python -m sr_lka.train_token_head --dataset cirr --pool attention --objective gallery --width 256 --epochs 24 --batch-size 256 --lr 0.0003 --temperature 0.05
+```
+
+第一条学习查询沿修改方向移动多少，以及平面之外还要补什么；用 `--structure free` 比较同参数自由残差，用 `--objective batch` 比较批内候选。第二条对视觉近邻额外计算排序损失，`--panel random` 用相同数量的随机候选。最后两条保留逐个修改词，用 `--pool uniform` 比较均匀池化。每次运行的权重与损失曲线在对应 run 的 `train/`，验证指标和排名在 `eval/`。运行 `python -m sr_lka.compare_heads` 生成两库汇总 `../CIR_data/runs/math_exploration_1203/heads.md`。
+
 ### 4. 用 Base 图库评测
 
 ```bash
