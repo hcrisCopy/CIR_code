@@ -193,11 +193,23 @@ def same_retrieval_source(left, right, *, old_attention=False):
         "d5321c0bff142575d2097c8ab0a1356676877f565b4bbe4843bb08fc8608c76a",
         "c9aab5c902d6b4c4e3ac74f8479645e7c5de88535a020e1d00fe6ebe857ee8f5",
         "0772731dd8c630d8c6786f2ffcc0326f74ce23fce686d67ff1434e774663b007",
+        "a4ad32e1faf7460343b2e4289d11f05f469fc32770ef4c5214e3bffacc5c4ddb",
     }
     a, b = left["evaluate.py"], right["evaluate.py"]
     same_evaluator = a == b or {a, b} <= report_only_revisions
     # Both output modules consume rankings only after the scoring and shard writes are complete.
     numerical_files = left.keys() - {"evaluate.py", "report.py", "visualize_retrieval.py"}
+    if "sr_lka/joint.py" not in left:
+        # These revisions retain the same forward path for pre-joint checkpoints.
+        legacy_encoder_files = {
+            "sr_lka/encoder.py": {"dae02fa1bd0a4de16bebf33bbcf44cafded44e2b6c8a2190b1e0a844396a4277",
+                                  "2a368c47b54f727da463468561c5b677196c7f34472480fdf5de8b0823d46941"},
+            "sr_lka/model.py": {"27b99501da2db915c722c10542cd66c7ffdfd1a4dd8f30b2c933508006420053",
+                                "6c1f1470456b2cf86967264651ccb4a02d2e401469d93ace1cbd871d8978acfa"},
+        }
+        for name, revisions in legacy_encoder_files.items():
+            if name in numerical_files and {left[name], right[name]} <= revisions:
+                numerical_files.remove(name)
     if old_attention and (left.get("plain_lora.py"), right.get("plain_lora.py")) == ATTENTION_ADAPTER_REVISIONS:
         # For this migration the explicit attention path selects the same modules, in the same order.
         numerical_files.remove("plain_lora.py")
@@ -220,6 +232,8 @@ def matching_native(run_dir):
     keys = ("dataset", "split", "inputs", "base_model", "torch", "packages", "batch_size", "protocol")
     source = config.get("source")
     adapter_sources = SR_LKA_SOURCES if config["mode"] in SR_LKA_LABELS else ()
+    if adapter_sources and isinstance(source, dict) and "sr_lka/joint.py" in source:
+        adapter_sources += ("sr_lka/joint.py", "sr_lka/visual_cache.py")
     if config["mode"] == "plain_lora":
         adapter_sources = ("plain_lora.py",)
     if adapter_sources:

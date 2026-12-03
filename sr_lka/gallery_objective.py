@@ -43,10 +43,14 @@ class GalleryObjective:
         self.blocked = pad_sequence(exclusions, batch_first=True, padding_value=-1).to(device)
 
     def loss_sum(self, encoded, local, temperature):
-        """Local query CE sum. DDP callers normalize by the number of primary queries globally."""
+        return self.loss_from_scores(encoded @ self.gallery.T, local, temperature)
+
+    def loss_from_scores(self, scores, local, temperature):
+        """Mask the same training pool for both global and joint retrieval scores."""
+        if scores.shape != (len(local), len(self.gallery)):
+            raise ValueError("Training scores must cover each query and its ordered training gallery")
         target = self.target[local]
         blocked = self.blocked[local]
-        scores = encoded @ self.gallery.T
         allowed = self.allowed[self.category[local]]
         row, slot = (blocked >= 0).nonzero(as_tuple=True)
         allowed[row, blocked[row, slot]] = False

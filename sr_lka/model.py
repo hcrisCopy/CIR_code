@@ -23,13 +23,14 @@ def variant_for(mode: str) -> str:
 class EditPlane(nn.Module):
     """Rotate the native query in its reference plane and add an orthogonal correction."""
 
-    def __init__(self, hidden, width):
+    def __init__(self, hidden, width, start_at_base=True):
         super().__init__()
         self.scale = math.sqrt(hidden)
         self.project = nn.Linear(3 * hidden, width)
         self.readout = nn.Linear(width, hidden + 1)
-        nn.init.zeros_(self.readout.weight)
-        nn.init.zeros_(self.readout.bias)
+        if start_at_base:
+            nn.init.zeros_(self.readout.weight)
+            nn.init.zeros_(self.readout.bias)
 
     def forward(self, query, reference, text):
         q = F.normalize(query, dim=-1)
@@ -50,17 +51,18 @@ class EditPlane(nn.Module):
 class WeightedPlane(nn.Module):
     """Combine aligned hidden states to score each edit token, then produce one retrieval vector."""
 
-    def __init__(self, hidden, width, score_width):
+    def __init__(self, hidden, width, score_width, start_at_base=True):
         super().__init__()
-        self.plane = EditPlane(hidden, width)
+        self.plane = EditPlane(hidden, width, start_at_base)
         self.context = nn.Linear(2 * hidden, score_width)
         self.late = nn.Linear(hidden, score_width, bias=False)
         self.aux = nn.Linear(hidden, score_width, bias=False)
         self.score = nn.Linear(score_width, 1, bias=False)
-        nn.init.zeros_(self.score.weight)
+        if start_at_base:
+            nn.init.zeros_(self.score.weight)
         self.scale = math.sqrt(hidden)
 
-    def forward(self, q, r, late, early, mask):
+    def pool_edit(self, q, r, late, early, mask):
         context = torch.cat((F.normalize(q, dim=1), F.normalize(r, dim=1)), dim=1)
         late = late.float()
         # Both projections see the same edit position in the original prompt.
@@ -68,8 +70,10 @@ class WeightedPlane(nn.Module):
         keys = keys + F.gelu(self.aux(F.normalize(early.float(), dim=-1) * self.scale))
         logits = self.score(torch.tanh(keys + self.context(context * self.scale)[:, None])).squeeze(-1)
         weights = logits.masked_fill(~mask, torch.finfo(logits.dtype).min).softmax(1) * mask
-        pooled = (late * weights[:, :, None]).sum(1)
-        return self.plane(q, r, pooled)
+        return (late * weights[:, :, None]).sum(1)
+
+    def forward(self, q, r, late, early, mask):
+        return self.plane(q, r, self.pool_edit(q, r, late, early, mask))
 
 
 def _orient_tied_block(block: Tensor, count: int) -> Tensor:

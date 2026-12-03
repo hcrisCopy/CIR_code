@@ -126,9 +126,6 @@ def evaluate(args, rank, world, device):
     if args.mode == "plain_lora":
         sources += ("plain_lora.py",)
     config = run_config(args, bench, rank, sources)
-    if rank == 0 and args.mode in SR_LKA_LABELS:
-        from sr_lka.provenance import package_sources
-        config["source"].update(package_sources("encoder.py", "model.py"))
     clean_gallery = config.pop("clean_gallery", False)
     config.pop("combiner_metrics", None)  # A report input does not alter embeddings or rankings.
     config["protocol"] = PROTOCOL
@@ -154,7 +151,15 @@ def evaluate(args, rank, world, device):
                 raise ValueError(f"{checkpoint} uses {targets!r} projections, requested {args.lora_targets!r}.")
         if rank == 0 and adapter["base_model"] != config["base_model"]:
             raise ValueError(f"Base model files differ from those used to train {checkpoint}.")
+    joint_gallery = model_args.get("architecture") == "joint_visual"
     if rank == 0:
+        if args.mode in SR_LKA_LABELS:
+            from sr_lka.provenance import package_sources
+            modules = ["encoder.py", "model.py"]
+            if joint_gallery:
+                modules.extend(["joint.py", "visual_cache.py"])
+                context["method_label"] = "SR-LKA (joint visual)"
+            config["source"].update(package_sources(*modules))
         image_signature = gallery_inputs(feature_bench, args.data_root)
         # Scope comparisons also include pixel bytes if an image was replaced with identical file metadata.
         config["inputs"] = hashlib.sha256((config["inputs"] + image_signature).encode()).hexdigest()
@@ -171,8 +176,10 @@ def evaluate(args, rank, world, device):
         config["gallery"] = gallery_config(config, image_signature, device)
         if args.mode == "plain_lora":
             config["gallery"]["source"]["plain_lora.py"] = config["source"]["plain_lora.py"]
+        elif joint_gallery:
+            config["gallery"]["source"].update({k: v for k, v in config["source"].items()
+                                                if k.startswith("sr_lka/")})
         elif args.mode in SR_LKA_LABELS:
-            # All SR-LKA variants inherit the native image encoder.
             config["gallery"].update(mode="base", adapter_sha256=None)
     with stage_directory(path, config, args.clean or clean_gallery, rank):
         settings = read_json(path / "config.json")
@@ -196,7 +203,7 @@ def evaluate(args, rank, world, device):
             print(f"Evaluation | {bench.dataset}/{bench.split} | {subset}: {query_count}/{bench.total_queries} "
                   f"queries | full galleries: {sizes} | {world} GPU(s) | {path}", flush=True)
         gallery_root = stage_dir / "gallery_cache"
-        if args.mode in SR_LKA_LABELS:
+        if args.mode in SR_LKA_LABELS and not joint_gallery:
             gallery_root = frozen_gallery_root(experiment, args.split, settings["gallery"],
                                               clean_gallery, rank, world)
         indexed = shared_gallery(feature_bench, model, device, gallery_root, settings["gallery"],

@@ -12,6 +12,7 @@ from gallery_cache import shard_file, shards
 from metrics import scope_signature
 from runtime import digest_file, read_json, save_tensor, stage_directory, synchronize
 from sr_lka.encoder import FrozenReadout
+from sr_lka.visual_cache import edit_directions, visual_responses
 
 
 def load_tensor(path):
@@ -25,6 +26,8 @@ class Features:
     late: torch.Tensor
     early: torch.Tensor
     offsets: torch.Tensor
+    directions: torch.Tensor | None = None
+    responses: torch.Tensor | None = None
 
     def batch(self, rows):
         starts = self.offsets[rows, None]
@@ -39,8 +42,9 @@ class Features:
         return self.late[idx], self.early[idx], valid
 
     def on(self, device):
-        return Features(*(tensor.to(device) for tensor in
-                          (self.query, self.images, self.late, self.early, self.offsets)))
+        return Features(*(tensor.to(device) if tensor is not None else None for tensor in
+                          (self.query, self.images, self.late, self.early, self.offsets,
+                           self.directions, self.responses)))
 
 
 def image_names(rows):
@@ -119,7 +123,24 @@ def _legacy(base, bench, names, inputs, signature, rank):
 @torch.inference_mode()
 def _extract(args, directory, bench, names, rank, world, device):
     model = None
+    centers = None
     for kind, rows in (("queries", bench.queries), ("images", names)):
+        if kind == "images" and getattr(args, "factors", None):
+            # Each single-image pass produces native and local features together.
+            synchronize()
+            center_path = directory / "directions.pt"
+            if rank == 0 and not center_path.is_file():
+                tokens = []
+                for a, b in shards(len(bench.queries), args.cache_batch_size):
+                    part = load_tensor(shard_file(directory / "queries", a, b, "pt"))
+                    if part["ids"] != [q.key for q in bench.queries[a:b]]:
+                        raise ValueError(f"Training edit-token rows disagree at offset {a}")
+                    tokens.append(part["late"].clone())
+                directions = edit_directions(torch.cat(tokens), args.factors, device)
+                save_tensor(center_path, directions.cpu())
+                del tokens
+            synchronize()
+            centers = load_tensor(center_path).to(device)
         batches = shards(len(rows), args.cache_batch_size, rank, world)
         for a, b in tqdm(batches, desc=f"Cache train {kind}", disable=rank != 0):
             path = shard_file(directory / kind, a, b, "pt")
@@ -131,8 +152,14 @@ def _extract(args, directory, bench, names, rank, world, device):
                     raise ValueError("This aligned-token head requires the 28-block Qwen Base backbone")
             batch = rows[a:b]
             if kind == "images":
-                vectors = model.encode_gallery([bench.image_paths[name] for name in batch])
+                paths = [bench.image_paths[name] for name in batch]
+                if centers is None:
+                    vectors = model.encode_gallery(paths)
+                else:
+                    vectors, visual, mask = model.read_gallery_tokens(paths)
                 data = dict(ids=batch, images=vectors.cpu())
+                if centers is not None:
+                    data["responses"] = visual_responses(visual, mask, centers).cpu()
             else:
                 paths = [bench.image_paths[row.reference] for row in batch]
                 q, late, early, mask = model.read_edit_layers(paths, [row.caption for row in batch])
@@ -144,10 +171,13 @@ def _extract(args, directory, bench, names, rank, world, device):
     synchronize()
 
 
-def _collect(directory, bench, names, batch_size):
+def _collect(directory, bench, names, batch_size, factors):
     arrays = {key: [] for key in ("query", "images", "late", "early", "lengths")}
+    image_keys = ("images", "responses") if factors else ("images",)
+    if factors:
+        arrays["responses"] = []
     for kind, ids, keys in (("queries", [row.key for row in bench.queries], ("query", "late", "early", "lengths")),
-                            ("images", names, ("images",))):
+                            ("images", names, image_keys)):
         for a, b in shards(len(ids), batch_size):
             file = shard_file(directory / kind, a, b, "pt")
             # Clone off each memory map promptly; full training contains thousands of shards.
@@ -163,6 +193,14 @@ def _collect(directory, bench, names, batch_size):
     lengths = torch.cat(arrays.pop("lengths"))
     offsets = torch.cat((lengths.new_zeros(1), lengths.cumsum(0)))
     tensors = {key: torch.cat(arrays.pop(key)) for key in list(arrays)}
+    if factors:
+        centers = load_tensor(directory / "directions.pt")
+        responses = tensors["responses"]
+        if (centers.shape != (factors, tensors["images"].size(1)) or responses.shape != (len(names), factors)
+                or centers.dtype != torch.float32 or responses.dtype != torch.float32
+                or not centers.isfinite().all() or not responses.isfinite().all()):
+            raise ValueError("Invalid frozen training directions or image responses")
+        tensors["directions"] = centers
     return _verify(Features(**tensors, offsets=offsets), bench.queries, names)
 
 
@@ -183,9 +221,13 @@ def training_features(args, bench, inputs, signature, rank, world, device):
                   base_model=signature, layers=[14, 28], batch_size=args.cache_batch_size,
                   source={name: digest_file(root / name) for name in ("model.py", "sr_lka/encoder.py")},
                   format=1)
+    factors = getattr(args, "factors", None)
+    if factors:
+        config.update(factors=factors, visual_source=digest_file(root / "sr_lka/visual_cache.py"),
+                      feature_source=digest_file(Path(__file__)))
     cache_key = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:16]
     directory = dataset_dir / "cache/sr_lka/aligned_tokens/train" / scope / cache_key
     with stage_directory(directory, config, False, rank):
         _extract(args, directory, bench, names, rank, world, device)
-        features = _collect(directory, bench, names, args.cache_batch_size)
+        features = _collect(directory, bench, names, args.cache_batch_size, factors)
     return names, features.on(device)
