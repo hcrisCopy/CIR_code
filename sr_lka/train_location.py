@@ -18,7 +18,7 @@ from model import CIRModel
 from runtime import (arguments, digest_file, distributed, experiment_dir, inputs_signature, model_signature,
                      read_json, save_tensor, stage_directory, synchronize, write_json)
 from sr_lka.dual_view import TextViewHead
-from sr_lka.experiments.complementary_views import fit_coordinates
+from sr_lka.experiments.complementary_views import coordinates, fit_coordinates
 from sr_lka.experiments.conditional_density import image_coordinates
 from sr_lka.experiments.vision_view import pool_views
 from sr_lka.features import load_tensor, training_features
@@ -90,8 +90,8 @@ def fitted_basis(images, visual, width, variant):
         raise ValueError(f'Cannot estimate {width} gallery directions from {tuple(images.shape)}')
     if visual is None:
         center, axes = image_coordinates(images, width)
-        return dict(native=axes, offset=-center @ axes)
-    return affine_basis(fit_coordinates(SimpleNamespace(images=images), visual, width), variant)
+        return {'mean' if variant == 'location' else 'center': center, 'axes': axes}
+    return fit_coordinates(SimpleNamespace(images=images), visual, width)
 
 
 def publish(args, dest, signature, global_weights, view_weights, head, basis, history):
@@ -168,9 +168,10 @@ def train(args, dest, cfg, bench, complete, rank, world, device):
         save_tensor(basis_file, {k: v.cpu() for k, v in basis.items()})
     synchronize()
     basis = {k: v.to(device) for k, v in load_tensor(basis_file).items()}
-    z = gallery.gallery @ basis['native'] + basis['offset']
-    if visual is not None:
-        z += visual @ basis['visual']
+    # Fit with the same centered operation as the original experiment, then fold the
+    # finished basis into query weights for constant-norm cosine retrieval.
+    z = ((gallery.gallery - basis['mean']) @ basis['axes'] if args.variant == 'location'
+         else coordinates(gallery.gallery, visual, basis, args.variant))
     global_head = WeightedPlane(2048, 256, 32).to(device)
     global_head.load_state_dict(global_weights)
     text = train_text(args, bench, signature, rank, world, device)
@@ -201,7 +202,7 @@ def train(args, dest, cfg, bench, complete, rank, world, device):
     # fit_phase's "view" schedule is the constant-rate AdamW used in the location experiments.
     history = fit_phase(head, scores, gallery, args, dest, 'view', rank, world)
     if rank == 0:
-        publish(args, dest, signature, global_weights, view_weights, head, basis, history)
+        publish(args, dest, signature, global_weights, view_weights, head, affine_basis(basis, args.variant), history)
 
 
 def main():
