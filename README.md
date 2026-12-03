@@ -201,12 +201,20 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
 | 补入 Base 仍排错的候选有帮助吗？文字必须已缩小正确目标的落后分差，每条查询最多补两张 | `--mode sr_lka --run lk_recovery --cache-run main --mining-policy edit-recovery` |
 | 改善来自候选选择还是监督数量？逐查询保持原版的候选数 | `--mode sr_lka --run lk_matched --cache-run main --mining-policy edit-recovery-matched` |
 | 两条修改指令能否区分各自的标注目标？同参考图配对，额外读取至多四分之一批次的查询 | `--mode sr_lka --run lk_paired --cache-run main --pair-weight 0.2 --pair-fraction 0.25` |
+| 基底方向与图库坐标的对应有多重要？保持参数量和训练目标，随机打乱基底坐标 | `--mode sr_lka_random --run lk_random --cache-run main` |
+| 保留参考图双空间，把训练头从 524 万参数缩到 111 万会损失多少召回？ | `--mode sr_lka --run lk_compact --cache-run main --dim 64` |
 
 训练缓存还能回答两个机制问题。第一条比较真实参考图基底和打乱基底对目标排名分差的贡献。第二条在训练集内按参考图留出，检验给定 Base 查询向量和纯参考图向量后，第 28 层修改文字 token 是否还能改善检索。两者的 JSON 均写入 `../CIR_data/runs/<dataset>/main/analysis/sr_lka/`。
 
 ```bash
 python -m sr_lka.probe_geometry --dataset cirr --sample 512 --candidates 8
 python -m sr_lka.probe_readout --dataset cirr --fit 4096 --heldout 1024 --rank 32 --ridge 1
+```
+
+在同参考图的两条验证指令上，直接比较各自目标与交换目标的得分。先完成原版单卡对照 `lk_control` 和双指令训练 `lk_paired`，用已有验证图库运行。逐对得分和汇总保存在 `lk_paired/analysis/sr_lka/val-edit-pairs-n512/`。
+
+```bash
+python -m sr_lka.probe_edit_pairs --dataset cirr --control-run lk_control --paired-run lk_paired --sample 512 --batch-size 8
 ```
 
 ### 4. 用 Base 图库评测
