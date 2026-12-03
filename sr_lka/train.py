@@ -18,8 +18,9 @@ from runtime import (arguments, atomic_file, distributed, experiment_dir, run_co
 from sr_lka.cache import prepare_features
 from sr_lka.mining import known_targets_by_reference, mine_negatives, positive_index_signature
 from sr_lka.model import SRLKA, VARIANTS, dsc_loss, fit_calibration, variant_for
-from sr_lka.provenance import package_sources
-from sr_lka.recovery import mine_recovery, original_manifest
+from sr_lka.paired import annotated_edit_targets, build_partner_table, plan_batch_pairs, swap_loss_sum
+from sr_lka.provenance import compatible_unpaired_manifest, package_sources
+from sr_lka.recovery import mine_recovery
 
 
 def plot_history(history, path):
@@ -27,7 +28,10 @@ def plot_history(history, path):
     matplotlib.use("Agg")
     from matplotlib import pyplot as plt
     fig, ax = plt.subplots(figsize=(7, 4))
-    for key in ("loss", "InfoNCE", "ranking"):
+    keys = ["loss", "InfoNCE", "ranking"]
+    if history and "swap" in history[0]:
+        keys.append("swap")
+    for key in keys:
         ax.plot([r["step"] for r in history], [r[key] for r in history], label=key)
     ax.set(xlabel="Optimizer step", ylabel="Loss")
     ax.legend()
@@ -94,11 +98,31 @@ def epoch_order(n, batch, epoch):
     return order
 
 
-def optimize(args, bench, store, path, config, rank, world, device, known_targets):
+def load_partners(args, bench, target_ids, gallery, path, rank, edit_targets):
+    file = path / "partners.pt"
+    if rank == 0 and not file.exists():
+        partners = build_partner_table(bench.queries, target_ids, gallery, known_targets=edit_targets,
+                                       duplicate_cos=args.duplicate_cos)
+        eligible = partners.ge(0).nonzero().flatten().tolist()
+        summary = dict(training_queries=len(partners), eligible_queries=len(eligible),
+                       eligible_references=len({bench.queries[i].reference for i in eligible}),
+                       eligible_fraction=len(eligible) / len(partners))
+        write_json(path / "pair_summary.json", summary)
+        save_tensor(file, partners)
+    synchronize()
+    partners = torch.load(file, weights_only=True, map_location="cpu")
+    covered = int(partners.ge(0).sum())
+    if rank == 0:
+        print(f"Same-reference edits | {covered}/{len(partners)} eligible training queries", flush=True)
+    return partners
+
+
+def optimize(args, bench, store, path, config, rank, world, device, known_targets, edit_targets):
     before = time.perf_counter()
     gallery, calibration, labels = load_supervision(args, store, bench, path, rank, world, device, known_targets)
     lookup = {name: i for i, name in enumerate(store.image_names)}
     target_ids = torch.tensor([lookup[q.target] for q in bench.queries], dtype=torch.long)
+    partners = load_partners(args, bench, target_ids, gallery, path, rank, edit_targets) if args.pair_weight else None
     # Keep the native frozen embeddings in one compact table; only selected rows enter each batch.
     gallery = F.normalize(gallery.to(device), dim=-1)
     torch.manual_seed(42)
@@ -142,10 +166,24 @@ def optimize(args, bench, store, path, config, rank, world, device, known_target
         for i in progress:
             step = epoch * per_epoch + i + 1
             batch = order[i * args.global_batch:(i + 1) * args.global_batch]
-            local = batch[rank * local_size:(rank + 1) * local_size]
-            data = store.batch(local, device)
+            offset = rank * local_size
+            local = batch[offset:offset + local_size]
+            anchor_rows, partner_ids = [], []
+            pair_count = 0
+            if partners is not None:
+                positions, others = plan_batch_pairs(batch, partners, fraction=args.pair_fraction)
+                pair_count = len(positions)
+                for pos, other in zip(positions, others):
+                    if offset <= pos < offset + local_size:
+                        anchor_rows.append(pos - offset)
+                        partner_ids.append(other)
+            data = store.batch(local + partner_ids, device)
             output = network(data["visual"], data["visual_mask"], data["text"], data["text_mask"],
                              data["q0"], data.get("basis"))
+            if partner_ids:
+                partner_query = output["query"][local_size:]
+                # Only original primary rows enter InfoNCE and the mined-candidate loss.
+                output = {key: value[:local_size] if value is not None else None for key, value in output.items()}
             ids = target_ids[batch].to(device)
             target = gallery[ids.chunk(world)[rank]]
             nce = contrastive_loss(output["query"], target, ids, rank, world, args.temperature)
@@ -161,10 +199,21 @@ def optimize(args, bench, store, path, config, rank, world, device, known_target
                     auxiliary = ranking_sum(output, target, gallery[neg_ids.clamp_min(0)], valid, args)
                     auxiliary = auxiliary * (world / valid_count)
             loss = nce + args.dsc_weight * auxiliary
+            if partners is not None:
+                swap = nce.new_zeros(())
+                if partner_ids:
+                    other_targets = gallery[target_ids[partner_ids].to(device)]
+                    swap = swap_loss_sum(output["query"][anchor_rows], partner_query, target[anchor_rows],
+                                         other_targets, margin=args.margin, temperature=args.temperature)
+                    swap = swap * (world / pair_count)
+                loss = loss + args.pair_weight * swap
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-            metrics = torch.stack((loss.detach(), nce.detach(), auxiliary.detach()))
+            values = [loss.detach(), nce.detach(), auxiliary.detach()]
+            if partners is not None:
+                values.append(swap.detach())
+            metrics = torch.stack(values)
             if world > 1:
                 dist.all_reduce(metrics)
                 metrics /= world
@@ -174,10 +223,13 @@ def optimize(args, bench, store, path, config, rank, world, device, known_target
             optimizer.step()
             scheduler.step()
             if rank == 0:
-                total, retrieval, ranking = metrics.tolist()
+                total, retrieval, ranking, *extra = metrics.tolist()
                 history.append(dict(step=step, epoch=epoch + 1, loss=total, InfoNCE=retrieval, ranking=ranking,
                                     negative_pairs=valid_count, grad_norm=norm.item(), lr=lr))
-                progress.set_postfix(loss=f"{total:.3f}", pairs=valid_count)
+                if partners is not None:
+                    history[-1].update(swap=extra[0], same_reference_pairs=pair_count)
+                progress.set_postfix(loss=f"{total:.3f}", pairs=valid_count,
+                                     **({"edit_pairs": pair_count} if partners is not None else {}))
                 if step % args.save_every == 0 or i + 1 == per_epoch:
                     save_tensor(checkpoint, dict(step=step, adapter=model.state_dict(), optimizer=optimizer.state_dict(),
                                                  scheduler=scheduler.state_dict(), history=history))
@@ -199,6 +251,10 @@ def optimize(args, bench, store, path, config, rank, world, device, known_target
 
 
 def train(args, rank, world, device):
+    if not math.isfinite(args.pair_weight) or args.pair_weight < 0 or not 0 <= args.pair_fraction <= 1:
+        raise ValueError("Pair weight must be finite and nonnegative and pair fraction must be in [0, 1].")
+    if args.pair_weight and not args.pair_fraction:
+        raise ValueError("Positive pair weight requires a positive fraction for partner rows.")
     if args.mining_policy != "original" and (args.mode not in ("sr_lka", "sr_lka_random") or args.dsc_weight <= 0):
         raise ValueError("Edit-recovery mining needs a model with an active ranking loss.")
     bench = load_split(args.data_root, args.dataset, "train", args.limit, rank == 0)
@@ -215,6 +271,11 @@ def train(args, rank, world, device):
         config["source"].update(package_sources("train.py", "cache.py", "model.py", "encoder.py", "mining.py"))
         if args.mining_policy != "original":
             config["source"].update(package_sources("recovery.py"))
+        if args.pair_weight:
+            config["source"].update(package_sources("paired.py"))
+    if not args.pair_weight:
+        config.pop("pair_weight")
+        config.pop("pair_fraction")
     if args.mining_policy == "original":
         config.pop("mining_policy")
     # An imported archive and its already-verified local copy describe the same training data.
@@ -237,19 +298,24 @@ def train(args, rank, world, device):
             if rank == 0:
                 print(f"Frozen train features ready: {store.directory}", flush=True)
             return
-        known_targets = None
-        if rank == 0 and args.mode in ("sr_lka", "sr_lka_random") and args.dsc_weight > 0:
+        known_targets, edit_targets = None, None
+        needs_mining = args.mode in ("sr_lka", "sr_lka_random") and args.dsc_weight > 0
+        if rank == 0 and (needs_mining or args.pair_weight):
             train_rows = bench.queries
             if len(train_rows) < bench.total_queries:
                 train_rows = load_split(args.data_root, args.dataset, "train", limit=0).queries
-            known_targets = known_targets_by_reference(train_rows, bench.queries, store.image_names)
-            # A positive annotated outside a debug subset can change its mined negatives.
-            config["train_positive_index_sha256"] = positive_index_signature(known_targets)
+            if needs_mining:
+                known_targets = known_targets_by_reference(train_rows, bench.queries, store.image_names)
+                config["train_positive_index_sha256"] = positive_index_signature(known_targets)
+            if args.pair_weight:
+                edit_targets = annotated_edit_targets(train_rows, bench.queries)
+                # Even a target outside the limited gallery can be annotated for both edits.
+                config["train_edit_targets_sha256"] = positive_index_signature(edit_targets)
         path = experiment_dir(args) / "train" / args.mode
-        if rank == 0 and not args.clean and args.mining_policy == "original":
-            config = original_manifest(config, path / "config.json")
+        if rank == 0 and not args.clean and not args.pair_weight:
+            config = compatible_unpaired_manifest(config, path / "config.json")
         with stage_directory(path, config, args.clean, rank):
-            optimize(args, bench, store, path, config, rank, world, device, known_targets)
+            optimize(args, bench, store, path, config, rank, world, device, known_targets, edit_targets)
     finally:
         store.close()
 
@@ -282,6 +348,8 @@ def main():
     parser.add_argument("--margin", type=float, default=0.1)
     parser.add_argument("--negative-loss", choices=("split", "global"), default="split")
     parser.add_argument("--dsc-weight", type=float, default=0.2)
+    parser.add_argument("--pair-weight", type=float, default=0.0, help="Weight of same-reference edit assignment loss.")
+    parser.add_argument("--pair-fraction", type=float, default=0.25, help="Maximum partner fraction per global batch.")
     args = parser.parse_args()
     with distributed() as runtime:
         train(args, *runtime)

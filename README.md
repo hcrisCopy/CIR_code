@@ -194,6 +194,21 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
 
 要单独检验分支监督，用 `--mode sr_lka --negative-loss global --run global_margin`，其余设置与完整方法相同。实验权重、断点、损失曲线、有效候选数和运行计时保存在 `../CIR_data/runs/<dataset>/<run>/train/<mode>/`。重跑原命令续训；`--clean` 重训这一模式，`--clean-cache` 重建当前样本范围的 HS 与基底。
 
+**冻结 Base 的训练对照**　两套数据集用同一套参数，各自训练。新实验用独立的 `--run` 保存权重，`--cache-run main` 复用对应数据集的训练 HS。以下用 CIRR 举例，FashionIQ 将 `--dataset` 改为 `fashioniq`。验证时沿用第 4 节的入口，使用相同的 `--mode` 和 `--run`，选择 `--split val`。
+
+| 想检验的问题 | 加在第 3 节训练命令上的选项（替换原 run） |
+|---|---|
+| 补入 Base 仍排错的候选有帮助吗？文字必须已缩小正确目标的落后分差，每条查询最多补两张 | `--mode sr_lka --run lk_recovery --cache-run main --mining-policy edit-recovery` |
+| 改善来自候选选择还是监督数量？逐查询保持原版的候选数 | `--mode sr_lka --run lk_matched --cache-run main --mining-policy edit-recovery-matched` |
+| 两条修改指令能否区分各自的标注目标？同参考图配对，额外读取至多四分之一批次的查询 | `--mode sr_lka --run lk_paired --cache-run main --pair-weight 0.2 --pair-fraction 0.25` |
+
+训练缓存还能回答两个机制问题。第一条比较真实参考图基底和打乱基底对目标排名分差的贡献。第二条在训练集内按参考图留出，检验给定 Base 查询向量和纯参考图向量后，第 28 层修改文字 token 是否还能改善检索。两者的 JSON 均写入 `../CIR_data/runs/<dataset>/main/analysis/sr_lka/`。
+
+```bash
+python -m sr_lka.probe_geometry --dataset cirr --sample 512 --candidates 8
+python -m sr_lka.probe_readout --dataset cirr --fit 4096 --heldout 1024 --rank 32 --ridge 1
+```
+
 ### 4. 用 Base 图库评测
 
 ```bash
