@@ -8,6 +8,7 @@ import torch
 from tqdm import tqdm
 
 from data import load_split
+from gallery_cache import shard_file, shards
 from metrics import PROTOCOL, scope_signature, summarize
 from runtime import atomic_file, read_json, write_json
 from sr_lka.math_val_cache import load_val_features, rank_vectors
@@ -18,13 +19,14 @@ EXPECTED = {"lk_control": "sr_lka", "token_attention_gallery": "math_token", "to
 
 CONTROLS = {"math_patch_real": "math_patch_permute",
             "math_relational_real": "math_relational_permute",
+            "math_pair_bottleneck": "math_pair_assignment",
             "math_competition_visual": "math_competition_random",
             "math_adaptive_real": "math_adaptive_permute",
             "token_attention_gallery": "token_uniform_gallery"}
 PLANE_COMPARISONS = set(CONTROLS) | set(CONTROLS.values())
 
 
-def routing_ceiling(bench, hits, avg):
+def routing_ceiling(bench, hits, avg, dataset_root):
     """Exact upper bound on selecting one of three fixed rankings for each query using its answer."""
     candidates = ("math_free_gallery", "math_plane_gallery", "math_adaptive_real")
     if any(run not in hits for run in candidates):
@@ -35,9 +37,27 @@ def routing_ceiling(bench, hits, avg):
     cats = np.asarray([row.category for row in bench.queries])
     aggregate = 100 * np.mean([selected[cats == cat].mean() for cat in np.unique(cats)])
     base = 100 * np.mean([hits["base"][cats == cat].mean() for cat in np.unique(cats)])
+    missed = np.flatnonzero(arms.sum(axis=(1, 2)) == 0)
+    cases = {i: dict(key=bench.queries[i].key, reference=bench.queries[i].reference,
+                     target=bench.queries[i].target, edit=bench.queries[i].caption, rankings={})
+             for i in missed}
+    for run in candidates:
+        path = dataset_root / run / "eval/math_head/val/all"
+        for a, b in shards(len(chosen), read_json(path / "config.json")["batch_size"]):
+            batch = [i for i in range(a, b) if i in cases]
+            if not batch:
+                continue
+            records = read_json(shard_file(path / "rankings", a, b, "json"))
+            for i in batch:
+                row = records[i-a]
+                if cases[i]["key"] != row["key"]:
+                    raise ValueError("Wrong query in shared-error ranking shard")
+                cases[i]["rankings"][run] = dict(top1_image=row["global_top50"][0], target_rank=row["global_rank"],
+                                                subset_rank=row.get("subset_rank"))
+    write_json(dataset_root.parent / "math_exploration_1203/shared_errors" / f"{bench.dataset}.json", list(cases.values()))
     return dict(methods=list(candidates), metric=avg, score=float(aggregate), gain_over_base=float(aggregate-base),
                 one_ranker_per_query=True, uses_val_labels=True,
-                neither_endpoint_hit_by_any=int(np.sum(arms.sum(axis=(1,2)) == 0)))
+                neither_endpoint_hit_by_any=len(cases))
 
 
 def training_cost(path, stage):
@@ -112,7 +132,7 @@ def result_table(root, bench, methods, draws):
                 comparisons[other] = effect
         item["comparisons"] = comparisons
     return {**expected, "aggregate": avg, "cutoffs": names[:2], "target_base_plus_30": target,
-            "routing_ceiling": routing_ceiling(bench, hits, avg),
+            "routing_ceiling": routing_ceiling(bench, hits, avg, path),
             "reference_count": len({q.reference for q in bench.queries}), "methods": results, "pending": missing}
 
 

@@ -255,6 +255,10 @@ done
 for weights in real permute; do
   python -m sr_lka.train_adaptive_competition "${common[@]}" --weights "$weights" --panel-size 32 --local-weight 0.5 --epochs 12
 done
+for loss in bottleneck assignment; do
+  python -m sr_lka.train_pair_margin "${common[@]}" --pair-loss "$loss" --pair-weight 0.2 --epochs 12
+done
+python -m sr_lka.probe_pooled_pairs --dataset "$ds"
 ```
 
 第一条训练平面头 `math_plane_gallery`。用 `--structure free` 比较自由残差，用 `--objective batch` 比较批内候选。
@@ -266,6 +270,7 @@ done
 | 目标图的邻居 | 学习目标图与 32 张训练近邻的相似程度，或将同一组概率分给随机图片 |
 | 固定候选 | 按参考图相似度选近邻，或为每条查询抽等数量的随机图 |
 | 自适应权重 | 在同一近邻面板上按“文字缩小了目标差距但仍落后”的程度分配训练权重，或在同类别、同面板大小的样本间打乱权重 |
+| 同图双指令 | 分别约束两条修改选对各自的目标，或只约束两条指令的合计分差。在相同的 512 对验证指令上比较修对和改错数量。 |
 
 权重和损失曲线在对应 run 的 `train/`，验证排名在 `eval/`。运行 `python -m sr_lka.compare_heads --draws 2000`，在 `../CIR_data/runs/math_exploration_1203/heads.md` 查看两库各项 Recall、均分、相对匹配对照和平面头的差值及按参考图重采样的 95% 区间。
 
