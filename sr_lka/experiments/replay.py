@@ -25,6 +25,7 @@ class Replay:
     edit: torch.Tensor
     refs: torch.Tensor
     objective: GalleryObjective | None
+    features: Features | None = None
 
 
 def _validation(main, bench, base_model):
@@ -73,7 +74,7 @@ def _validation(main, bench, base_model):
 
 
 @torch.no_grad()
-def load_replay(dataset, split, runs: Path, data_root: Path, device):
+def load_replay(dataset, split, runs: Path, data_root: Path, device, *, keep_features=False):
     if split not in ("train", "val"):
         raise ValueError("Development replay is limited to train and val")
     root = Path(runs) / dataset
@@ -107,7 +108,8 @@ def load_replay(dataset, split, runs: Path, data_root: Path, device):
         queries.append(F.normalize(head.plane(native, ref, edit), dim=1))
         edits.append(edit)
     objective = GalleryObjective(bench, bench.queries, names, images) if split == "train" else None
-    return Replay(bench, names, images, torch.cat(queries), torch.cat(edits), refs, objective)
+    return Replay(bench, names, images, torch.cat(queries), torch.cat(edits), refs, objective,
+                  features if keep_features else None)
 
 
 @torch.no_grad()
