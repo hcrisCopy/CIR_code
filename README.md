@@ -274,6 +274,8 @@ python -m sr_lka.probe_pooled_pairs --dataset "$ds"
 
 权重和损失曲线在对应 run 的 `train/`，验证排名在 `eval/`。运行 `python -m sr_lka.compare_heads --draws 2000`，在 `../CIR_data/runs/math_exploration_1203/heads.md` 查看两库各项 Recall、均分、相对匹配对照和平面头的差值及按参考图重采样的 95% 区间。
 
+汇总后，运行 `python -m sr_lka.review_shared_errors`，打开 `../CIR_data/runs/math_exploration_1203/shared_errors/index.html` 查看三个头共同漏掉的验证样本。
+
 ### 4. 用 Base 图库评测
 
 ```bash
