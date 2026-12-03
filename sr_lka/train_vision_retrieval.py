@@ -44,6 +44,8 @@ def merger_features(args, bench, names, signature, inputs, rank, world, device):
             path = shard_file(cache / "images", a, b, "pt")
             if path.exists():
                 continue
+            if cache == archive:
+                raise ValueError(f"The experiment visual archive is incomplete: {path}")
             if model is None:
                 model = CIRModel(args.model_path).to(device).eval()
             means = []
@@ -51,10 +53,7 @@ def merger_features(args, bench, names, signature, inputs, rank, world, device):
                 paths = [bench.image_paths[name] for name in names[a+start:a+end]]
                 mean, _ = pool_views(model, paths)
                 means.append(mean)
-            data = dict(ids=names[a:b], mean=torch.cat(means))
-            if cache == archive:
-                raise ValueError("The experiment visual archive is incomplete; finish it before reuse")
-            save_tensor(path, data)
+            save_tensor(path, dict(ids=names[a:b], mean=torch.cat(means)))
         del model
         synchronize()
         pieces = []
@@ -135,7 +134,8 @@ def measured(args, old_sha, signature, train_scope, inputs):
                     replay=digest_file(ROOT / "experiments/replay.py"))
     if (any(cfg.get(k) != v for k, v in expected.items()) or train["base_model"] != signature
             or train["scope"] != train_scope or train["inputs"] != inputs or train["split"] != "train"
-            or train["dataset"] != args.dataset or cfg["cache"]["train"] != digest_file(root / "features/train/config.json")):
+            or train["dataset"] != args.dataset or train["batch_size"] != args.merger_batch_size
+            or cfg["cache"]["train"] != digest_file(root / "features/train/config.json")):
         raise ValueError("The experiment checkpoint settings or training scope do not match")
     fitted = load_tensor(root / "evaluation" / args.view / "checkpoint.pt")
     if [row["epoch"] for row in fitted["history"]] != list(range(1, args.epochs + 1)):
