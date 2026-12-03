@@ -113,7 +113,7 @@ def train(args, path, bench, cache, identity, rank, world, device):
     if len(data.target) < args.batch_size:
         raise ValueError('Training requires at least one global batch of selected queries')
     hidden = identity['hidden_size']
-    torch.manual_seed(42)
+    torch.manual_seed(args.seed)
     head = RetrievalHead(hidden, args.width, args.structure).to(device)
     model = DistributedDataParallel(head, device_ids=[device.index]) if world > 1 else head
     opt = torch.optim.AdamW(head.parameters(), lr=args.lr, weight_decay=.01)
@@ -138,7 +138,7 @@ def train(args, path, bench, cache, identity, rank, world, device):
         torch.cuda.synchronize(device)
         begin = time.perf_counter()
         sums = torch.zeros((), device=device)
-        order = torch.randperm(len(data.target), generator=torch.Generator().manual_seed(42 + epoch)).to(device)
+        order = torch.randperm(len(data.target), generator=torch.Generator().manual_seed(args.seed + epoch)).to(device)
         for a, b in tqdm(shards(len(order), args.batch_size), total=steps, desc=f'Train {epoch+1}/{args.epochs}',
                          disable=rank != 0):
             batch = order[a:b]
@@ -234,12 +234,15 @@ def main():
     parser.add_argument('--width', type=int, default=256)
     parser.add_argument('--batch-size', type=int, default=256, help='Global batch size across workers')
     parser.add_argument('--epochs', type=int, default=12)
+    parser.add_argument('--seed', type=int, default=42, help='Model initialization and training batch order.')
     parser.add_argument('--lr', type=float, default=3e-4)
     parser.add_argument('--temperature', type=float, default=.05)
     parser.add_argument('--limit', type=int, default=0, help='Training queries only. Validation always uses all queries.')
     parser.add_argument('--clean', action='store_true')
     args = parser.parse_args()
-    args.run = args.run or f'math_{args.structure}_{args.objective}'
+    if args.run is None:
+        suffix = '' if args.seed == 42 else f'_seed{args.seed}'
+        args.run = f'math_{args.structure}_{args.objective}{suffix}'
     if (args.run in {'.','..'} or Path(args.run).name != args.run or min(args.width, args.epochs) < 1
             or args.batch_size < 2 or args.limit < 0 or not all(math.isfinite(x) and x>0 for x in (args.lr,args.temperature))):
         parser.error('Invalid run, training count, batch size or optimizer settings.')
@@ -253,7 +256,7 @@ def main():
         if identity['layer'] != 28 or identity['kind'] != 'sr_lka_raw':
             raise ValueError('Expected the raw training cache of layer 28')
         bench = load_split(args.data_root, args.dataset, 'train')
-        config = dict(dataset=args.dataset, run=args.run, split='train', seed=42, structure=args.structure,
+        config = dict(dataset=args.dataset, run=args.run, split='train', seed=args.seed, structure=args.structure,
                       objective=args.objective, width=args.width, lr=args.lr, temperature=args.temperature,
                       global_batch=args.batch_size, epochs=args.epochs, limit=args.limit, world=world,
                       raw_train_cache=digest_file(cache / 'config.json'), train_scope=scope_signature(bench),
