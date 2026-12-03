@@ -59,8 +59,8 @@ def predict(q0, r, text, target_fit, nfit, rank, ridge, *, reference_ids, shrink
         raise ValueError("Invalid input shapes, fitting count or spectral rank")
     if not math.isfinite(ridge) or ridge <= 0 or not 0 < shrinkage <= 1:
         raise ValueError("Require positive finite ridge and shrinkage in (0, 1]")
-    if len(reference_ids) != len(q0) or set(reference_ids[:nfit]).intersection(reference_ids[nfit:]):
-        raise ValueError("Provide reference IDs for every row; fitting and held-out groups must be disjoint")
+    if len(reference_ids) != len(q0):
+        raise ValueError("Provide a reference ID for each row")
     groups = sorted(set(reference_ids[:nfit]))
     if len(groups) < 4:
         raise ValueError("Two-fold cross-fitting needs at least four distinct fitting references")

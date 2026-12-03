@@ -32,8 +32,6 @@ def direction_predictions(bench, fit, evaluation, q, ref, text, target_fit, imag
 
     n = len(fit)
     ref_ids = [row.reference for row in [*fit, *evaluation]]
-    if set(ref_ids[:n]) & set(ref_ids[n:]):
-        raise ValueError('Fit and evaluation reference groups overlap')
     context = torch.cat((q, ref), dim=1)
     design = RidgeDesign(context[:n], ridge)
     response = target_fit - q[:n]
@@ -134,12 +132,16 @@ def compare(args):
         evaluation = eval_bench.queries
     else:
         evaluation = [train.queries[i] for i in selected[nfit:]]
+    shared_refs = {row.reference for row in fit} & {row.reference for row in evaluation}
+    if args.scope == 'train-holdout' and shared_refs:
+        raise ValueError('The grouped training holdout contains a fitting reference')
     if not 1 <= args.rank <= min(nfit-2, identity['hidden_size']):
         raise ValueError('Requested rank exceeds the fit sample size or hidden dimension')
     config = dict(dataset=args.dataset, scope=args.scope, seed=SEED, fit_all=args.fit_all, rank=args.rank,
                   ridge=args.ridge, fit_queries=[q.key for q in fit], evaluation_queries=[q.key for q in evaluation],
                   fit_references=len({q.reference for q in fit}), evaluation_references=len({q.reference for q in evaluation}),
-                  official_train_queries=train.total_queries, train_cache=digest_file(cache / 'config.json'),
+                  shared_reference_ids=len(shared_refs), official_train_queries=train.total_queries,
+                  train_cache=digest_file(cache / 'config.json'),
                   device=args.device, source=package_sources('compare_math.py', 'probe_readout.py', 'probe_geometry.py',
                       'spectral_predictable.py', 'contrastive_subspace.py', 'local_readout.py', 'sphere_transfer.py',
                       'summarize_experiments.py'))
