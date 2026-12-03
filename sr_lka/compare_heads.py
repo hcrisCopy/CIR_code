@@ -14,9 +14,13 @@ from sr_lka.math_val_cache import load_val_features, rank_vectors
 from sr_lka.summarize_experiments import ENDPOINTS, load_run, paired_effect
 
 
-EXPECTED = {"lk_control": "sr_lka", "lk_gallery": "sr_lka", "lk_paired": "sr_lka",
-            **{f"math_{s}_{obj}": "math_head" for s in ("plane", "free") for obj in ("batch", "gallery")},
-            "token_attention_gallery": "math_token", "token_uniform_gallery": "math_token"}
+EXPECTED = {"lk_control": "sr_lka", "token_attention_gallery": "math_token", "token_uniform_gallery": "math_token"}
+
+CONTROLS = {"math_patch_real": "math_patch_permute",
+            "math_competition_visual": "math_competition_random",
+            "math_adaptive_real": "math_adaptive_permute",
+            "token_attention_gallery": "token_uniform_gallery"}
+PLANE_COMPARISONS = set(CONTROLS) | set(CONTROLS.values())
 
 
 def training_cost(path, stage):
@@ -29,7 +33,7 @@ def training_cost(path, stage):
             weights = weights["adapter"]  # Full SR-LKA stores the fixed calibration separately.
         params = sum(t.numel() for t in weights.values())
     return dict(trainable_parameters=params, train_seconds=timing.get("train_seconds", timing.get("training_seconds")),
-                gpu_count=cfg.get("world_size"), timing=timing or None)
+                gpu_count=cfg.get("world_size", cfg.get("world")), timing=timing or None)
 
 
 def result_table(root, bench, methods, draws):
@@ -75,9 +79,13 @@ def result_table(root, bench, methods, draws):
         item["remaining_to_base_plus_30_pp"] = target - item["metrics"][avg]
         comparisons = {}
         contrasts = ["base", "lk_control"]
-        # Size-matched geometry and token-pooling controls use the same supervision.
+        # Evaluate a specified contrast only when both full validation results exist.
         if label.startswith("math_plane_") or label.startswith("token_attention_"):
             contrasts.append(label.replace("math_plane_", "math_free_").replace("token_attention_", "token_uniform_"))
+        if label in CONTROLS:
+            contrasts.append(CONTROLS[label])
+        if label in PLANE_COMPARISONS:
+            contrasts.append("math_plane_gallery")
         for other in dict.fromkeys(contrasts):
             if other in hits and label != other:
                 effect = paired_effect(bench.queries, hits[label] - hits[other], draws, names)
@@ -120,6 +128,19 @@ def render(report):
                          f"{info['remaining_to_base_plus_30_pp']:.2f} | {switches} | {seconds} | {params} |")
         if table["pending"]:
             parts += ["", "尚无完整结果的运行包括 " + "、".join(table["pending"]) + "。"]
+        pairs = [(left, right, effect) for left, item in table["methods"].items()
+                 for right, effect in item["comparisons"].items() if right not in {"base", "lk_control"}]
+        if pairs:
+            parts += ["", "下表给出前一方法减去后一方法的差值。括号内为 95% 区间，改对和改错按查询计数。", "",
+                      f"| 方法对照 | ∆ {a} | ∆ {b} | ∆ 均分 | {a} 改对/改错 | {b} 改对/改错 |",
+                      "|---|---:|---:|---:|---:|---:|"]
+        for left, right, effect in pairs:
+            cells = []
+            for metric in (a, b, avg):
+                lo, hi = effect[metric]["ci95_pp"]
+                cells.append(f"{effect[metric]['delta_pp']:+.2f} [{lo:+.2f}, {hi:+.2f}]")
+            cells.extend(f"{effect[k]['corrected']}/{effect[k]['lost']}" for k in (a, b))
+            parts.append(f"| `{left}` − `{right}` | " + " | ".join(cells) + " |")
     parts += ["", "原版指单卡同预算的 lk_control。训练秒数取自训练阶段计时，特征抽取与验证耗时另计。"
               "空白成本表示缺少记录。各项翻转数和同预算结构对照保存在 heads.json。"]
     return "\n".join(parts) + "\n"
@@ -143,13 +164,20 @@ def main():
         if Path(run).name != run or prefix not in stages or "_" not in run:
             parser.error(f"Unrecognized experiment name {run!r}")
         methods[run] = stages[prefix]
+    tables = {}
     for ds in ENDPOINTS:
+        # A run started on only one benchmark is not automatically required on the other.
+        planned = dict(methods)
+        for run in ("lk_gallery", "lk_paired"):
+            config = args.output_root / ds / run / "train/sr_lka/config.json"
+            if config.is_file() and read_json(config)["limit"] == 0:
+                planned[run] = "sr_lka"
         for pattern, stage in (("math_*", "math_head"), ("token_*", "math_token")):
             for run in sorted((args.output_root / ds).glob(pattern)):
                 config = run / "train" / stage / "config.json"
                 if config.is_file() and read_json(config)["limit"] == 0:
-                    methods[run.name] = stage
-    tables = {ds: result_table(args.output_root, load_split(args.data_root, ds, "val"), methods, args.draws) for ds in ENDPOINTS}
+                    planned[run.name] = stage
+        tables[ds] = result_table(args.output_root, load_split(args.data_root, ds, "val"), planned, args.draws)
     report = dict(datasets=tables, seed=42, bootstrap_draws=args.draws)
     dest = args.output_root / "math_exploration_1203"
     write_json(dest / "heads.json", report)

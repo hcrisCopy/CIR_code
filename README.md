@@ -198,6 +198,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- train.py \
 
 | 想检验的问题 | 加在第 3 节训练命令上的选项（替换原 run） |
 |---|---|
+| 保持原版训练头，用完整训练图库代替批内候选 | `--mode sr_lka --run lk_gallery --cache-run main --retrieval-loss gallery` |
 | 补入 Base 仍排错的候选有帮助吗？文字必须已缩小正确目标的落后分差，每条查询最多补两张 | `--mode sr_lka --run lk_recovery --cache-run main --mining-policy edit-recovery` |
 | 改善来自候选选择还是监督数量？逐查询保持原版的候选数 | `--mode sr_lka --run lk_matched --cache-run main --mining-policy edit-recovery-matched` |
 | 两条修改指令能否区分各自的标注目标？同参考图配对，额外读取至多四分之一批次的查询 | `--mode sr_lka --run lk_paired --cache-run main --pair-weight 0.2 --pair-fraction 0.25` |
@@ -214,6 +215,8 @@ python -m sr_lka.probe_readout --dataset cirr --fit 4096 --heldout 1024 --rank 3
 在同参考图的两条验证指令上，直接比较各自目标与交换目标的得分。先完成原版单卡对照 `lk_control` 和双指令训练 `lk_paired`，用已有验证图库运行。逐对得分和汇总保存在 `lk_paired/analysis/sr_lka/val-edit-pairs-n512/`。
 
 ```bash
+python -m sr_lka.train --dataset cirr --run lk_control --cache-run main --mode sr_lka --limit 0 --epochs 3 --global-batch 32
+python evaluate.py --dataset cirr --run lk_control --mode sr_lka --split val --limit 0 --batch-size 8
 python -m sr_lka.probe_edit_pairs --dataset cirr --control-run lk_control --paired-run lk_paired --sample 512 --batch-size 8
 ```
 
@@ -228,16 +231,41 @@ python -m sr_lka.probe_transport --dataset cirr --sample 128 --max-tokens 32 --e
 
 完整验证缓存只抽取一次，复用 `lk_control` 已核验的冻结图库。各方法的排名、指标与配对区间在 `main/analysis/sr_lka/math-directions/`。最后一条用第 28 层视觉 token 做局部最优传输诊断，结果在 `main/analysis/sr_lka/transport-*.json`。
 
-**把数学读出训练成检索头**　以下三条训练路线都冻结 Base，复用上一步的验证特征。将数据集名替换为 `fashioniq` 即可在第二库复现。
+**训练冻结 Base 的检索头**　两库使用相同公式和超参数，各自在训练集拟合，验证复用上一步的完整图库。以下命令在 Bash 中运行，把 `ds` 换成 `fashioniq` 即可复现另一库。
 
 ```bash
-python -m sr_lka.train_math_head --dataset cirr --structure plane --objective gallery --width 256 --epochs 12 --batch-size 256 --lr 0.0003 --temperature 0.05
-python -m sr_lka.train_competition --dataset cirr --panel visual
-python -m sr_lka.math_token_cache --dataset cirr --split both
-python -m sr_lka.train_token_head --dataset cirr --pool attention --objective gallery --width 256 --epochs 24 --batch-size 256 --lr 0.0003 --temperature 0.05
+ds=cirr
+common=(--dataset "$ds" --limit 0 --width 256 --batch-size 256 --lr 0.0003 --temperature 0.05)
+python -m sr_lka.train_math_head "${common[@]}" --structure plane --objective gallery --epochs 12
+
+python -m sr_lka.math_token_cache --dataset "$ds" --split both
+for pool in attention uniform; do
+  python -m sr_lka.train_token_head "${common[@]}" --pool "$pool" --objective gallery --epochs 24
+done
+
+python -m sr_lka.patch_mean_cache --dataset "$ds" --device cuda
+for teacher in real permute; do
+  python -m sr_lka.train_patch_teacher "${common[@]}" --teacher "$teacher" --teacher-weight 0.5 --epochs 12
+done
+
+for panel in visual random; do
+  python -m sr_lka.train_competition "${common[@]}" --panel "$panel" --panel-size 32 --local-weight 0.5 --epochs 12
+done
+for weights in real permute; do
+  python -m sr_lka.train_adaptive_competition "${common[@]}" --weights "$weights" --panel-size 32 --local-weight 0.5 --epochs 12
+done
 ```
 
-第一条学习查询沿修改方向移动多少，以及平面之外还要补什么；用 `--structure free` 比较同参数自由残差，用 `--objective batch` 比较批内候选。第二条对视觉近邻额外计算排序损失，`--panel random` 用相同数量的随机候选。最后两条保留逐个修改词，用 `--pool uniform` 比较均匀池化。每次运行的权重与损失曲线在对应 run 的 `train/`，验证指标和排名在 `eval/`。运行 `python -m sr_lka.compare_heads` 生成两库汇总 `../CIR_data/runs/math_exploration_1203/heads.md`。
+第一条训练平面头 `math_plane_gallery`。用 `--structure free` 比较自由残差，用 `--objective batch` 比较批内候选。其余四组实验的对照如下。
+
+| 实验 | 两次训练只替换的部分 |
+|---|---|
+| 修改词汇聚 | 同一批文字 token 按注意力或均匀加权 |
+| 局部视觉监督 | 训练时预测参考图到目标图的 patch 分布差，或在训练类别内打乱该监督 |
+| 固定候选 | 按参考图相似度选近邻，或为每条查询抽等数量的随机图 |
+| 自适应权重 | 在同一近邻面板上按“文字缩小了目标差距但仍落后”的程度分配训练权重，或在同类别、同面板大小的样本间打乱权重 |
+
+权重和损失曲线在对应 run 的 `train/`，验证排名在 `eval/`。运行 `python -m sr_lka.compare_heads --draws 2000`，在 `../CIR_data/runs/math_exploration_1203/heads.md` 查看两库各项 Recall、均分、相对匹配对照和平面头的差值及按参考图重采样的 95% 区间。
 
 ### 4. 用 Base 图库评测
 
