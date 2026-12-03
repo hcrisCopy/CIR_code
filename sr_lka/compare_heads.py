@@ -24,6 +24,22 @@ CONTROLS = {"math_patch_real": "math_patch_permute",
 PLANE_COMPARISONS = set(CONTROLS) | set(CONTROLS.values())
 
 
+def routing_ceiling(bench, hits, avg):
+    """Exact upper bound on selecting one of three fixed rankings for each query using its answer."""
+    candidates = ("math_free_gallery", "math_plane_gallery", "math_adaptive_real")
+    if any(run not in hits for run in candidates):
+        return None
+    arms = np.stack([hits[run] for run in candidates], axis=1)
+    chosen = arms.sum(axis=2).argmax(axis=1)
+    selected = arms[np.arange(len(chosen)), chosen]
+    cats = np.asarray([row.category for row in bench.queries])
+    aggregate = 100 * np.mean([selected[cats == cat].mean() for cat in np.unique(cats)])
+    base = 100 * np.mean([hits["base"][cats == cat].mean() for cat in np.unique(cats)])
+    return dict(methods=list(candidates), metric=avg, score=float(aggregate), gain_over_base=float(aggregate-base),
+                one_ranker_per_query=True, uses_val_labels=True,
+                neither_endpoint_hit_by_any=int(np.sum(arms.sum(axis=(1,2)) == 0)))
+
+
 def training_cost(path, stage):
     timing = read_json(path / "timing.json") if (path / "timing.json").is_file() else {}
     cfg = read_json(path / "config.json")
@@ -96,6 +112,7 @@ def result_table(root, bench, methods, draws):
                 comparisons[other] = effect
         item["comparisons"] = comparisons
     return {**expected, "aggregate": avg, "cutoffs": names[:2], "target_base_plus_30": target,
+            "routing_ceiling": routing_ceiling(bench, hits, avg),
             "reference_count": len({q.reference for q in bench.queries}), "methods": results, "pending": missing}
 
 
@@ -129,6 +146,12 @@ def render(report):
                          f"{info['remaining_to_base_plus_30_pp']:.2f} | {switches} | {seconds} | {params} |")
         if table["pending"]:
             parts += ["", "尚无完整结果的运行包括 " + "、".join(table["pending"]) + "。"]
+        bound = table["routing_ceiling"]
+        if bound is not None:
+            parts += ["", f"用验证标签为每条查询在自由头、平面头、自适应近邻头三份固定排名中选一份，"
+                      f"两项均分最高可达 {bound['score']:.2f}（相对 Base {bound['gain_over_base']:+.2f}）。"
+                      f"有 {bound['neither_endpoint_hit_by_any']} 条查询在三份排名的两个指标上均未命中。"
+                      "该值只衡量这三个检索头之间的互补空间。"]
         pairs = [(left, right, effect) for left, item in table["methods"].items()
                  for right, effect in item["comparisons"].items() if right not in {"base", "lk_control"}]
         if pairs:
