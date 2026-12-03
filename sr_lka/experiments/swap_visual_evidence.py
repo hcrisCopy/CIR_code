@@ -2,6 +2,7 @@
 
 import argparse
 import math
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -55,7 +56,7 @@ def run(args):
     dest = root / 'upgrade_visual_swap' / dataset
     cfg = dict(seed=42, dataset=dataset, source=digest_file(Path(__file__)), head=digest_file(weights),
                axes=digest_file(stage / 'axes.pt'), dual=digest_file(text_weights), neighbors=64)
-    with stage_directory(dest, cfg, False, 0):
+    with stage_directory(dest, cfg, args.clean, 0):
         replay = load_replay(dataset, 'val', args.runs, args.data_root, torch.device('cuda:0'))
         signature = read_json(args.runs / dataset / 'sr_lka_tokens/train/sr_lka/config.json')['base_model']
         vc = read_json(visual / 'config.json')
@@ -78,10 +79,17 @@ def run(args):
                          text * math.sqrt(2048), z[replay.refs]), 1)
         mu = model.mean(F.gelu(model.edit(inp))) * (.1 / math.sqrt(width))
         indices = {name: i for i, name in enumerate(replay.names)}
-        pools = [[indices[n] for n in names] for names in replay.bench.galleries.values()]
-        unique = [i for group in pools for i in group]
-        if len(set(unique)) != len(unique):
-            raise ValueError('The candidate pools must be disjoint for the swap diagnosis')
+        # A FashionIQ ID can occur in more than one category. Pair only images with
+        # identical official memberships, so each replacement belongs to every required pool.
+        memberships = defaultdict(list)
+        for category, names in replay.bench.galleries.items():
+            for name in names:
+                memberships[indices[name]].append(category)
+        groups = defaultdict(list)
+        for idx, cats in memberships.items():
+            groups[tuple(cats)].append(idx)
+        pools = list(groups.values())
+        unique = list(memberships)
         perm = nearby_swaps(replay, pools)
         swapped = perm[unique] != torch.tensor(unique, device=dev)
         summary = dict(candidates=len(unique), swapped=int(swapped.sum()),
@@ -108,4 +116,5 @@ if __name__ == '__main__':
     parser.add_argument('--runs', type=Path, default=Path('../CIR_data/runs'))
     parser.add_argument('--data-root', type=Path, default=Path('../CIR_data/datasets'))
     parser.add_argument('--model-path', type=Path, default=Path('../Qwen/Qwen3-VL-Embedding-2B'))
+    parser.add_argument('--clean', action='store_true')
     run(parser.parse_args())
