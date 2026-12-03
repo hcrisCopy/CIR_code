@@ -1,16 +1,16 @@
 """Contrast annotated targets against unique cached training images in their retrieval pool."""
 
+from collections import defaultdict
+
 import torch
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
-from sr_lka.mining import known_targets_by_reference
-
 
 class GalleryObjective:
-    """Build train-only category/positive masks once; share them between both negative-pool sizes."""
+    """Contrast each query against its training gallery, excluding other known positives."""
 
-    def __init__(self, complete_train_bench, selected_rows, image_names, normalized_gallery, *, known_targets=None):
+    def __init__(self, complete_train_bench, selected_rows, image_names, normalized_gallery):
         if complete_train_bench.split != "train":
             raise ValueError("Gallery supervision requires the labeled training split")
         self.gallery = normalized_gallery
@@ -27,8 +27,13 @@ class GalleryObjective:
         if not self.allowed[self.category, self.target].all():
             raise ValueError("A training target lies outside its category gallery")
         self.gallery_counts = {c: n for c, n in zip(categories, self.allowed.sum(1).tolist())}
-        if known_targets is None:
-            known_targets = known_targets_by_reference(complete_train_bench.queries, selected_rows, image_names)
+        references = {q.reference for q in selected_rows}
+        known_targets = defaultdict(set)
+        for q in complete_train_bench.queries:
+            if q.target is None:
+                raise ValueError("Known positives must come from labeled training triplets")
+            if q.reference in references and q.target in ids:
+                known_targets[q.reference].add(q.target)
         exclusions = []
         for q in selected_rows:
             if q.target not in known_targets[q.reference]:
@@ -37,26 +42,13 @@ class GalleryObjective:
             exclusions.append(torch.tensor(sorted(ids[x] for x in forbidden), dtype=torch.long))
         self.blocked = pad_sequence(exclusions, batch_first=True, padding_value=-1).to(device)
 
-    def loss_sum(self, encoded, local, global_rows, objective, temperature):
+    def loss_sum(self, encoded, local, temperature):
         """Local query CE sum. DDP callers normalize by the number of primary queries globally."""
         target = self.target[local]
         blocked = self.blocked[local]
-        if objective == "gallery":
-            scores = encoded @ self.gallery.T
-            allowed = self.allowed[self.category[local]]
-            cols, mask = blocked, blocked >= 0
-            labels = target
-        elif objective == "batch":
-            # Unique target IDs remove duplicate mass before computing the same masked softmax.
-            pool = self.target[global_rows].unique(sorted=True)
-            scores = encoded @ self.gallery[pool].T
-            allowed = self.allowed[self.category[local]][:, pool]
-            labels = torch.searchsorted(pool, target)
-            cols = torch.searchsorted(pool, blocked.clamp_min(0)).clamp_max(len(pool) - 1)
-            mask = (blocked >= 0) & (pool[cols] == blocked)
-        else:
-            raise ValueError(f"Unknown training candidate pool {objective!r}")
-        row, slot = mask.nonzero(as_tuple=True)
-        allowed[row, cols[row, slot]] = False
+        scores = encoded @ self.gallery.T
+        allowed = self.allowed[self.category[local]]
+        row, slot = (blocked >= 0).nonzero(as_tuple=True)
+        allowed[row, blocked[row, slot]] = False
         logits = (scores / temperature).masked_fill(~allowed, -torch.inf)
-        return F.cross_entropy(logits, labels, reduction="sum")
+        return F.cross_entropy(logits, target, reduction="sum")

@@ -1,4 +1,4 @@
-"""Context-conditioned retrieval in reference-specific visual subspaces."""
+"""Dual-layer edit-token pooling and query heads for frozen Qwen retrieval."""
 
 import math
 
@@ -20,30 +20,56 @@ def variant_for(mode: str) -> str:
     return VARIANTS[mode]
 
 
-@torch.no_grad()
-def fit_calibration(image_means: Tensor, image_embeddings: Tensor, ridge: float = 0.01) -> Tensor:
-    """Fit the bias-free ridge map from pooled visual states to native image embeddings.
+class EditPlane(nn.Module):
+    """Rotate the native query in its reference plane and add an orthogonal correction."""
 
-    Use each independent training image once. The penalty is relative to the mean
-    diagonal of A.T @ A. The dual solve gives exactly the same ridge estimator
-    when a debug split has fewer images than hidden dimensions.
-    """
-    if image_means.ndim != 2 or image_means.shape != image_embeddings.shape or not image_means.numel():
-        raise ValueError("Calibration requires equally shaped, nonempty [images, hidden] matrices.")
-    if not math.isfinite(ridge) or ridge <= 0:
-        raise ValueError("The relative ridge penalty must be finite and positive.")
-    a = image_means.detach().to(device="cpu", dtype=torch.float64)
-    y = image_embeddings.detach().to(device="cpu", dtype=torch.float64)
-    count, hidden = a.shape
-    dual = count < hidden
-    gram = a @ a.T if dual else a.T @ a
-    penalty = ridge * gram.diagonal().sum() / hidden
-    if not torch.isfinite(penalty) or penalty <= 0 or not torch.isfinite(y).all():
-        raise ValueError("Calibration needs finite training states with nonzero visual energy.")
-    gram.diagonal().add_(penalty)
-    factor = torch.linalg.cholesky(gram)
-    solution = torch.cholesky_solve(y if dual else a.T @ y, factor)
-    return (a.T @ solution if dual else solution).float().contiguous()
+    def __init__(self, hidden, width):
+        super().__init__()
+        self.scale = math.sqrt(hidden)
+        self.project = nn.Linear(3 * hidden, width)
+        self.readout = nn.Linear(width, hidden + 1)
+        nn.init.zeros_(self.readout.weight)
+        nn.init.zeros_(self.readout.bias)
+
+    def forward(self, query, reference, text):
+        q = F.normalize(query, dim=-1)
+        r = F.normalize(reference, dim=-1)
+        features = torch.cat((q, r, F.normalize(text, dim=-1)), dim=1)
+        raw = self.readout(F.gelu(self.project(features * self.scale)))
+        residual, gain = raw[:, :-1] / self.scale, raw[:, -1:].tanh()
+        tangent = (q * r).sum(1, keepdim=True) * q - r
+        tangent = tangent - (tangent * q).sum(1, keepdim=True) * q
+        length = tangent.norm(dim=1, keepdim=True)
+        v = torch.where(length > 1e-6, tangent / length.clamp_min(1e-6), 0.)
+        angle = (math.pi / 2) * gain * (length > 1e-6)
+        outside = residual - (residual * q).sum(1, keepdim=True) * q - (residual * v).sum(1, keepdim=True) * v
+        moved = angle.cos() * q + angle.sin() * v + outside
+        return F.normalize(torch.where(text.ne(0).any(1, keepdim=True), moved, q), dim=1)
+
+
+class WeightedPlane(nn.Module):
+    """Combine aligned hidden states to score each edit token, then produce one retrieval vector."""
+
+    def __init__(self, hidden, width, score_width):
+        super().__init__()
+        self.plane = EditPlane(hidden, width)
+        self.context = nn.Linear(2 * hidden, score_width)
+        self.late = nn.Linear(hidden, score_width, bias=False)
+        self.aux = nn.Linear(hidden, score_width, bias=False)
+        self.score = nn.Linear(score_width, 1, bias=False)
+        nn.init.zeros_(self.score.weight)
+        self.scale = math.sqrt(hidden)
+
+    def forward(self, q, r, late, early, mask):
+        context = torch.cat((F.normalize(q, dim=1), F.normalize(r, dim=1)), dim=1)
+        late = late.float()
+        # Both projections see the same edit position in the original prompt.
+        keys = F.gelu(self.late(F.normalize(late, dim=-1) * self.scale))
+        keys = keys + F.gelu(self.aux(F.normalize(early.float(), dim=-1) * self.scale))
+        logits = self.score(torch.tanh(keys + self.context(context * self.scale)[:, None])).squeeze(-1)
+        weights = logits.masked_fill(~mask, torch.finfo(logits.dtype).min).softmax(1) * mask
+        pooled = (late * weights[:, :, None]).sum(1)
+        return self.plane(q, r, pooled)
 
 
 def _orient_tied_block(block: Tensor, count: int) -> Tensor:
@@ -219,32 +245,3 @@ class SRLKA(nn.Module):
         parallel = (inherited + has_edit * delta_parallel) / norm
         complement = (q0 - inherited + has_edit * delta_complement) / norm
         return {"query": total / norm, "parallel": parallel, "complement": complement, "basis": basis}
-
-
-def dsc_loss(output: dict, target: Tensor, negatives: Tensor, valid: Tensor,
-             margin: float = 0.1, reduction: str = "mean") -> Tensor:
-    """Weight two cosine-margin hinges by the positive/negative difference energy.
-
-    The branches share the normalization of the final query. Each valid candidate
-    counts once. A sum reduction lets DDP normalize by the global candidate count.
-    """
-    if (not math.isfinite(margin) or margin < 0 or reduction not in {"sum", "mean"}
-            or negatives.ndim != 3 or valid.shape != negatives.shape[:2] or valid.dtype != torch.bool
-            or target.shape != (negatives.size(0), negatives.size(2))):
-        raise ValueError("DSC expects [B,D], [B,J,D], a [B,J] bool mask and a nonnegative margin.")
-    basis = output["basis"]
-    if basis is None:
-        raise ValueError("DSC requires a dual-space adapter.")
-    difference = target.detach().float()[:, None, :] - negatives.detach().float()
-    coord = difference @ basis
-    aligned = coord @ basis.transpose(1, 2)
-    outside = difference - aligned
-    e_parallel = aligned.square().sum(-1)
-    e_complement = outside.square().sum(-1)
-    energy = difference.square().sum(-1) + 1e-12
-    win_parallel = (aligned * output["parallel"][:, None, :]).sum(-1)
-    win_complement = (outside * output["complement"][:, None, :]).sum(-1)
-    losses = (e_parallel * F.relu(margin * e_parallel.sqrt() - win_parallel)
-              + e_complement * F.relu(margin * e_complement.sqrt() - win_complement)) / energy
-    total = losses.masked_fill(~valid, 0).sum()
-    return total if reduction == "sum" else total / valid.sum().clamp_min(1)
