@@ -1,5 +1,7 @@
 """Fit the target-location head on training images, or package the measured training weights."""
 
+import hashlib
+import inspect
 import math
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +20,7 @@ from runtime import (arguments, digest_file, distributed, experiment_dir, inputs
 from sr_lka.dual_view import TextViewHead
 from sr_lka.experiments.complementary_views import fit_coordinates
 from sr_lka.experiments.conditional_density import image_coordinates
+from sr_lka.experiments.vision_view import pool_views
 from sr_lka.features import load_tensor, training_features
 from sr_lka.gallery_objective import GalleryObjective
 from sr_lka.location import TargetLocation, affine_basis
@@ -26,7 +29,22 @@ from sr_lka.train import plot_loss
 from sr_lka.train_dual_view import fit_phase, train as train_query_heads, train_text
 
 
-def training_visual(args, bench, names, identity, rank, world, device):
+def training_visual(args, bench, names, identity, rank, world, device, dest):
+    archive = args.output_root / '_checks/upgrade_vision' / args.dataset / 'features/train'
+    if not args.limit and (archive / 'config.json').exists():
+        cfg = read_json(archive / 'config.json')
+        expected = dict(dataset=args.dataset, split='train', scope=scope_signature(bench),
+                        inputs=identity[1], base_model=identity[0],
+                        readout=hashlib.sha256(inspect.getsource(pool_views).encode()).hexdigest(),
+                        model_source=digest_file(Path(__file__).resolve().parents[1] / 'model.py'))
+        if (any(cfg.get(k) != v for k, v in expected.items()) or
+                not isinstance(cfg.get('file_rows'), int) or cfg['file_rows'] <= 0):
+            raise ValueError('Stored visual means refer to different inputs, a different model or readout')
+        if rank == 0:
+            print(f'Reusing verified visual means from {archive} (extraction batch {cfg["batch_size"]})', flush=True)
+            write_json(dest / 'visual_source.json', dict(cache=str(archive.relative_to(args.output_root)),
+                       config_sha256=digest_file(archive / 'config.json'), extraction_batch=cfg['batch_size']))
+        return read_means(archive, names, cfg['file_rows'], device)
     root = args.output_root / args.dataset / 'cache/sr_lka/merger_mean/train'
     root = root / ('all' if not args.limit else f'first-{args.limit}')
     config = dict(scope=scope_signature(bench), base_model=identity[0], inputs=identity[1],
@@ -49,14 +67,21 @@ def training_visual(args, bench, names, identity, rank, world, device):
             save_tensor(path, dict(ids=names[a:b], mean=torch.stack(means)))
         del model
         synchronize()
-        vectors = []
-        for a, b in shards(len(names), 64):
-            part = load_tensor(shard_file(root / 'images', a, b, 'pt'))
-            mean = part['mean']
-            if (part['ids'] != names[a:b] or mean.shape != (b-a, 2048) or mean.dtype != torch.float32
-                    or not mean.isfinite().all() or mean.norm(dim=1).eq(0).any()):
-                raise ValueError(f'Training visual rows differ at {a}')
-            vectors.append(mean)
+        if rank == 0:
+            write_json(dest / 'visual_source.json', dict(cache=str(root.relative_to(args.output_root)),
+                       config_sha256=digest_file(root / 'config.json'), extraction_batch=args.cache_batch_size))
+        return read_means(root, names, 64, device)
+
+
+def read_means(root, names, shard_width, device):
+    vectors = []
+    for a, b in shards(len(names), shard_width):
+        part = load_tensor(shard_file(root / 'images', a, b, 'pt'))
+        mean = part['mean']
+        if (part['ids'] != names[a:b] or mean.shape != (b-a, 2048) or mean.dtype != torch.float32
+                or not mean.isfinite().all() or mean.norm(dim=1).eq(0).any()):
+            raise ValueError(f'Training visual rows differ at {a}')
+        vectors.append(mean)
     return F.normalize(torch.cat(vectors).to(device), dim=1)
 
 
@@ -136,7 +161,7 @@ def train(args, dest, cfg, bench, complete, rank, world, device):
     gallery = GalleryObjective(complete, bench.queries, names, F.normalize(features.images, dim=1))
     visual = None
     if args.variant in {'raw', 'residual'}:
-        visual = training_visual(args, bench, names, (signature, inputs), rank, world, device)
+        visual = training_visual(args, bench, names, (signature, inputs), rank, world, device, dest)
     basis_file = dest / 'basis.pt'
     if rank == 0 and not basis_file.exists():
         basis = fitted_basis(gallery.gallery, visual, args.width, args.variant)
@@ -209,15 +234,32 @@ def main():
                                              'temperature', 'epochs', 'global_batch', 'cache_batch_size', 'limit')}
         tracked = ('train_location.py', 'location.py', 'train_dual_view.py', 'dual_view.py', 'encoder.py',
                    'model.py', 'features.py', 'gallery_objective.py',
-                   'experiments/complementary_views.py', 'experiments/conditional_density.py')
+                   'experiments/complementary_views.py', 'experiments/conditional_density.py',
+                   'experiments/vision_view.py')
         cfg.update(seed=42, architecture='target_location', base_model=identity[0], inputs=identity[1],
                    train_scope=scope_signature(complete), selected_scope=scope_signature(bench),
                    source={s: digest_file(Path(__file__).parent / s) for s in tracked})
-        with stage_directory(dest, cfg, args.clean, rank):
+        stage_config = cfg
+        previous = dest / 'config.json'
+        if previous.is_file() and not args.clean:
+            old = read_json(previous)
+            # This earlier revision was identical up to target-basis fitting. Its completed
+            # packages and upstream-only fits can be reused without rewriting any checkpoint.
+            before_archive = dict(cfg['source'])
+            del before_archive['experiments/vision_view.py']
+            before_archive['train_location.py'] = 'dd25f68cadfb9c5df85a94afe22861707bb34390ef8ffe72cfd86a91958137d9'
+            upstream_only = not (dest / 'basis.pt').exists() and not (dest / 'view_checkpoint.pt').exists()
+            if old == dict(cfg, source=before_archive) and ((dest / 'adapter.pt').exists() or upstream_only):
+                stage_config = old
+        with stage_directory(dest, stage_config, args.clean, rank):
             if (dest / 'adapter.pt').exists():
                 if rank == 0:
                     print(f'Already trained: {dest / "adapter.pt"}', flush=True)
                 return
+            if stage_config != cfg:
+                if rank == 0:
+                    write_json(dest / 'config.json', cfg)
+                synchronize()
             if args.from_experiment:
                 if rank == 0:
                     package(args, dest, cfg)
