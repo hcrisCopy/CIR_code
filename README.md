@@ -276,6 +276,25 @@ python -m sr_lka.probe_pooled_pairs --dataset "$ds"
 
 汇总后，运行 `python -m sr_lka.review_shared_errors`，打开 `../CIR_data/runs/math_exploration_1203/shared_errors/index.html` 查看三个头共同漏掉的验证样本。
 
+**比较第 14 层与第 28 层**　输入仍是参考图和修改文字。额外缓存 LLM 第 14 层每个修改文字 token 的向量和模板末位向量。训练和验证沿用各自已有的第 28 层单图图库。以下以 CIRR 为例，FashionIQ 换 `ds=fashioniq`。
+
+```bash
+ds=cirr
+for split in train val; do
+  python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.cache_layer_edits --dataset "$ds" --split "$split" --layer 14 --limit 0 --reserve-gib 8
+done
+python -m sr_lka.probe_two_layer_geometry --dataset "$ds" --fit 4096 --heldout 1024 --rank 32 --ridge 1 --device cuda
+for arm in plain28 only14 repeat28 concat14 innovation shuffled; do
+  python -m sr_lka.train_two_layers --dataset "$ds" --arm "$arm" --epochs 12 --width 256 --batch-size 256 --lr 0.0003 --temperature 0.05 --ridge 0.01 --limit 0
+done
+python -m sr_lka.train_two_layers --dataset "$ds" --compare --draws 2000
+python -m sr_lka.analyze_two_layer_errors --dataset "$ds" --draws 2000
+python -m sr_lka.cache_pair_visual_layers --dataset "$ds"
+python -m sr_lka.probe_pair_local_layers --dataset "$ds" --tau 0.10 --draws 2000 --device cuda
+```
+
+六组检索头依次比较末层文字、中层文字、两个末层投影、中层与末层拼接、末层预测不了的中层成分，以及打乱该成分的对照。分数在 `../CIR_data/runs/math_exploration_1203/two_layers/all/`。最后两步在每库固定的 512 对同参考图指令中比较文字与目标图局部的匹配。诊断在 `../CIR_data/runs/two_layers_14_28/`。两库完成后用 `python -m sr_lka.plot_two_layers` 生成完整验证集对照图。
+
 ### 4. 用 Base 图库评测
 
 ```bash
