@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import hashlib
+import json
 from pathlib import Path
 
 import torch
@@ -72,12 +73,13 @@ def _legacy(base, bench, names, inputs, signature, rank):
     if not all(p.is_file() for p in (raw, pooled, last / "verified.json", middle / "verified.json")):
         return None
     native = read_json(raw)
+    if native["inputs"] != inputs or native["base_model"] != signature:
+        return None
     late_cfg, early_cfg = (read_json(folder / "config.json") for folder in (last, middle))
     late_ok, early_ok = (read_json(folder / "verified.json") for folder in (last, middle))
     scope = scope_signature(bench)
     raw_sha = digest_file(raw)
-    if (native["kind"] != "sr_lka_raw" or native["layer"] != 28 or native["inputs"] != inputs
-            or native["base_model"] != signature or late_cfg["scope_sha256"] != scope
+    if (native["kind"] != "sr_lka_raw" or native["layer"] != 28 or late_cfg["scope_sha256"] != scope
             or late_cfg["source_manifest"] != raw_sha or early_cfg["native_source_sha256"] != raw_sha
             or early_cfg["full_scope_sha256"] != scope or early_cfg["base_model"] != signature
             or (early_cfg["dataset"], early_cfg["split"], early_cfg["layer"], early_cfg["limit"])
@@ -125,6 +127,8 @@ def _extract(args, directory, bench, names, rank, world, device):
                 continue
             if model is None:
                 model = FrozenReadout(args.model_path, layer=14).to(device).eval()
+                if model.depth != 28:
+                    raise ValueError("This aligned-token head requires the 28-block Qwen Base backbone")
             batch = rows[a:b]
             if kind == "images":
                 vectors = model.encode_gallery([bench.image_paths[name] for name in batch])
@@ -174,10 +178,13 @@ def training_features(args, bench, inputs, signature, rank, world, device):
                 print("Reusing verified aligned tokens and Base vectors from training.", flush=True)
             return names, archived.on(device)
     scope = f"first-{args.limit}" if args.limit else "all"
-    directory = dataset_dir / "cache/sr_lka/aligned_tokens/train" / scope
+    root = Path(__file__).resolve().parents[1]
     config = dict(dataset=args.dataset, split="train", scope=scope_signature(bench), inputs=inputs,
                   base_model=signature, layers=[14, 28], batch_size=args.cache_batch_size,
-                  encoder_sha256=digest_file(Path(__file__).with_name("encoder.py")), format=1)
+                  source={name: digest_file(root / name) for name in ("model.py", "sr_lka/encoder.py")},
+                  format=1)
+    cache_key = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:16]
+    directory = dataset_dir / "cache/sr_lka/aligned_tokens/train" / scope / cache_key
     with stage_directory(directory, config, False, rank):
         _extract(args, directory, bench, names, rank, world, device)
         features = _collect(directory, bench, names, args.cache_batch_size)

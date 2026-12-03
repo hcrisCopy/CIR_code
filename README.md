@@ -156,11 +156,11 @@ CIRR 将 `--dataset` 改为 `cirr`。进程数按可用 GPU 数设置。首次�
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset fashioniq --split val --mode sr_lka --run main --limit 0 --batch-size 8 \
+  --dataset fashioniq --split val --mode sr_lka --run sr_lka_tokens --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset cirr --split test1 --mode sr_lka --run main --limit 0 --batch-size 8 \
+  --dataset cirr --split test1 --mode sr_lka --run sr_lka_tokens --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 ```
 
@@ -170,14 +170,14 @@ FashionIQ 的 `eval/sr_lka/val/all/` 保存 `metrics.json`、`comparison.md` 和
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
-  --dataset cirr --split val --mode sr_lka --run main --limit 0 --batch-size 8 \
+  --dataset cirr --split val --mode sr_lka --run sr_lka_tokens --limit 0 --batch-size 8 \
   --model-path ../Qwen/Qwen3-VL-Embedding-2B --data-root ../CIR_data/datasets --output-root ../CIR_data/runs
 
-python -m sr_lka.review_val --run-dir ../CIR_data/runs/cirr/main/eval/sr_lka/val/all \
+python -m sr_lka.review_val --run-dir ../CIR_data/runs/cirr/sr_lka_tokens/eval/sr_lka/val/all \
   --data-root ../CIR_data/datasets
 ```
 
-分数在 `../CIR_data/runs/cirr/main/eval/sr_lka/val/all/metrics.json`。下载同目录的 `error_review/index.html`，可离线按排名、指令或查询 ID 筛选，并排查看参考图、模型第一名和标注目标。
+分数在 `../CIR_data/runs/cirr/sr_lka_tokens/eval/sr_lka/val/all/metrics.json`。下载同目录的 `error_review/index.html`，可离线按排名、指令或查询 ID 筛选，并排查看参考图、模型第一名和标注目标。
 
 ### 5. 登记 CIRR 官网分数
 
@@ -190,7 +190,7 @@ python report.py --run-dir ../CIR_data/runs/cirr/main/eval/base/test1/all \
 python report.py --run-dir ../CIR_data/runs/cirr/main/eval/plain_lora_all_linear/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 
-python report.py --run-dir ../CIR_data/runs/cirr/main/eval/sr_lka/test1/all \
+python report.py --run-dir ../CIR_data/runs/cirr/sr_lka_tokens/eval/sr_lka/test1/all \
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 ```
 
