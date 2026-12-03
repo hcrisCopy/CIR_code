@@ -10,7 +10,7 @@ from matplotlib.ticker import MaxNLocator
 import numpy as np
 
 from metrics import PROTOCOL
-from runtime import atomic_file, read_json
+from runtime import atomic_file, digest_file, read_json, write_json
 
 
 DATASETS = {
@@ -162,13 +162,136 @@ def draw(results, directory):
     plt.close(fig)
 
 
+def querybank_effect(root, dataset):
+    from gallery_cache import shard_file, shards
+    from sr_lka.probe_pooled_pairs import interval, measures
+
+    source = root / "two_layers_14_28"
+    bank = source / "querybank" / dataset
+    local = source / "local_pairs" / dataset
+    summary_path, biases_path = bank / "summary.json", bank / "candidate_biases.json"
+    native_path = local / "summary.json"
+    result, records, native = (read_json(p) for p in (summary_path, biases_path, native_path))
+    n, draws, seed = 512, 2000, 42
+    if (result["dataset"] != dataset or native["dataset"] != dataset or native["split"] != "val"
+            or native["limit"] != 0 or native["references"] != n or result["references"] != n
+            or result["draws"] != draws or result["seed"] != seed or native["seed"] != seed
+            or result["sample_sha256"] != native["sample_sha256"] or result["tau"] != native["tau"]
+            or result["tau"] != .1 or result["coefficient"] != 1.
+            or result["local_sha256"] != digest_file(native_path)):
+        raise ValueError(f"{dataset}: query bank and local scores must use the same 512 validation references")
+    instructions = result["bank"]["sample"]
+    if len(instructions) != 64 or len({x["reference"] for x in instructions}) != 64:
+        raise ValueError(f"{dataset}: expected a bank of 64 distinct training references")
+    paths = [shard_file(local / "scores", a, b, "json") for a, b in shards(n, 16)]
+    if {p.name: digest_file(p) for p in paths} != result["local_shards_sha256"]:
+        raise ValueError(f"{dataset}: native score shards differ from those used for calibration")
+    rows = [r for p in paths for r in read_json(p)]
+    targets = {t for r in rows for t in r["targets"]}
+    biases = {r["image_id"]: r for r in records}
+    if (len(rows) != n or len({r["reference"] for r in rows}) != n
+            or len({i for r in rows for i in r["ids"]}) != 2*n
+            or any(len(r["targets"]) != 2 or r["targets"][0] == r["targets"][1] for r in rows)
+            or result["candidates"] != len(records) or len(biases) != len(records) or set(biases) != targets
+            or {r["permuted_donor"] for r in records} != targets):
+        raise ValueError(f"{dataset}: validation pairs, candidate biases, or shuffled donor IDs do not align")
+    weights = np.random.default_rng(seed).multinomial(n, np.full(n, 1/n), size=draws) / n
+    wins, counts = {}, {}
+    for layer in ("l14", "l28"):
+        raw = np.asarray([r["scores"][layer + "_local"] for r in rows], dtype=np.float64)
+        if raw.shape != (n, 2, 2) or not np.isfinite(raw).all():
+            raise ValueError(f"{dataset} {layer}: invalid 2-by-2 score matrices")
+        for mode in ("raw", "calibrated", "permuted"):
+            scores = raw
+            if mode != "raw":
+                offsets = [[biases[t if mode == "calibrated" else biases[t]["permuted_donor"]][layer]
+                            for t in r["targets"]] for r in rows]
+                scores = raw - np.asarray(offsets, dtype=np.float64)[:, None, :]
+            if not np.isfinite(scores).all():
+                raise ValueError(f"{dataset} {layer}: nonfinite {mode} scores")
+            key = f"{layer}_{mode}"
+            wins[key] = measures(scores)[0]["both_correct"]
+            count = int(wins[key].sum())
+            saved = result["methods"][key]
+            if (count != saved["both_wins"] or count/n != saved["metrics"]["both_correct"]["mean"]
+                    or (mode == "raw" and count != native["methods"][layer + "_local"]["both_wins"])):
+                raise ValueError(f"{dataset}: reconstructed wins disagree for {key}")
+            counts[key] = dict(both_correct=count, percent=100*count/n)
+        for after, before in (("calibrated", "raw"), ("permuted", "raw"), ("calibrated", "permuted")):
+            a, b = wins[f"{layer}_{after}"], wins[f"{layer}_{before}"]
+            saved = result["comparisons"][f"{layer}_{after}_minus_{before}"]
+            if int((a & ~b).sum()) != saved["both_fixed"] or int((~a & b).sum()) != saved["both_broken"]:
+                raise ValueError(f"{dataset} {layer}: paired counts disagree for {after} versus {before}")
+    a, b = wins["l14_calibrated"], wins["l28_calibrated"]
+    delta = a.astype(float) - b.astype(float)
+    effect = interval(100*delta, weights)
+    fixed = [r["reference"] for r, value in zip(rows, delta, strict=True) if value > 0]
+    broken = [r["reference"] for r, value in zip(rows, delta, strict=True) if value < 0]
+    if len(fixed) - len(broken) != counts["l14_calibrated"]["both_correct"] - counts["l28_calibrated"]["both_correct"]:
+        raise ValueError(f"{dataset}: isolated gains and losses do not reproduce the cross-layer change")
+    return dict(references=n, bank_size=len(instructions), seed=seed, draws=draws, methods=counts,
+                l14_calibrated_minus_l28_calibrated=dict(delta_pp=effect["mean"], ci95_pp=effect["ci95"],
+                    fixed=len(fixed), broken=len(broken), fixed_references=fixed, broken_references=broken),
+                sample_sha256=result["sample_sha256"], summary_sha256=digest_file(summary_path),
+                candidate_biases_sha256=digest_file(biases_path), local_summary_sha256=result["local_sha256"])
+
+
+def draw_querybank(results, directory):
+    fig, axes = plt.subplots(1, 2, figsize=(9.3, 4.7), sharey=True)
+    fig.subplots_adjust(left=.095, right=.99, bottom=.24, top=.69, wspace=.17)
+    fig.text(.04, .955, "Two-target diagnostic on paired edit instructions", fontsize=16, weight="bold", color=INK)
+    fig.text(.04, .902, "Each dataset contributes 512 validation references. Both edits must select their own target.",
+             fontsize=10, color=MUTED)
+    styles = (("raw", "Raw", "#D8DFE4", ""), ("calibrated", "Calibrated", BLUE, ""),
+              ("permuted", "Shuffled candidate biases", "#FFF4DE", "///"))
+    for ax, (ds, result) in zip(axes, results.items(), strict=True):
+        for j, (mode, label, fill, hatch) in enumerate(styles):
+            values = [result["methods"][f"l{layer}_{mode}"]["percent"] for layer in (14, 28)]
+            bars = ax.bar(np.arange(2) + (j-1)*.245, values, .218, label=label,
+                          color=fill, edgecolor=INK, linewidth=.7, hatch=hatch)
+            ax.bar_label(bars, fmt="%.1f", padding=2, fontsize=9, color=INK)
+        ax.set_title(DATASETS[ds][0], loc="left", weight="bold", fontsize=12, pad=5, color=INK)
+        ax.set(ylim=(0, 100), xlim=(-.48, 1.48), xticks=[0, 1], xticklabels=["Layer 14", "Layer 28"],
+               yticks=[0, 25, 50, 75, 100])
+        ax.grid(axis="y", color="#E4E8EB", linewidth=.8)
+        ax.set_axisbelow(True)
+        e = result["l14_calibrated_minus_l28_calibrated"]
+        lo, hi = e["ci95_pp"]
+        ax.text(0, -.26, f"Calibrated L14 − L28: {e['delta_pp']:+.1f} pp  [95% CI {lo:+.1f}, {hi:+.1f}]",
+                transform=ax.transAxes, fontsize=9.1, color=INK)
+        ax.text(0, -.36, f"{e['fixed']} pairs gained  ·  {e['broken']} pairs lost", transform=ax.transAxes,
+                fontsize=9.1, color=MUTED)
+    axes[0].set_ylabel("Both edits correct (%)")
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(.032, .878), ncol=3, frameon=False, fontsize=10)
+    fig.text(.04, .02, "Calibration uses 64 training instructions. The interval resamples validation references "
+             "with the training bank held fixed.", fontsize=9, color=MUTED)
+    for ext in ("png", "pdf"):
+        path = directory / f"querybank_pair_accuracy.{ext}"
+        with atomic_file(path, "wb") as stream:
+            fig.savefig(stream, format=ext, dpi=300, facecolor="white", bbox_inches="tight", pad_inches=.12)
+        print(f"Wrote {path}", flush=True)
+    plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/runs"))
+    parser.add_argument("--querybank", action="store_true", help="Plot the separate two-target calibration diagnostic")
     args = parser.parse_args()
     plt.rcParams.update({"font.family": "sans-serif", "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
                          "font.size": 11, "axes.spines.top": False, "axes.spines.right": False,
                          "axes.linewidth": 1.2, "axes.labelcolor": INK, "xtick.color": INK, "pdf.fonttype": 42})
+    if args.querybank:
+        directory = args.output_root / "two_layers_14_28/figures"
+        results = {ds: querybank_effect(args.output_root, ds) for ds in DATASETS}
+        draw_querybank(results, directory)
+        path = directory / "querybank_cross_layer.json"
+        write_json(path, dict(metric="Both edits must strictly prefer their own annotated target among two candidates.",
+                              contrast="Calibrated layer 14 minus calibrated layer 28, per validation reference.",
+                              datasets=results))
+        print(f"Wrote {path}", flush=True)
+        return
     results = {dataset: read_effects(args.output_root, dataset) for dataset in DATASETS}
     draw(results, args.output_root / "two_layers_14_28/figures")
 

@@ -303,7 +303,7 @@ python -m sr_lka.probe_train_query_center --dataset "$ds" --draws 2000 --threads
 
 前六组比较两层的文字均值、投影拼接和末层预测不了的中层成分，分数在 `../CIR_data/runs/math_exploration_1203/two_layers/all/`。逐词实验比较用末层词、同位置中层词、错开位置的中层词来决定词权重，三组最终都对第 28 层词向量加权。
 
-局部匹配和错例分析使用每库固定的 512 对同参考图指令。最后两条用 64 条独立训练指令估计候选图的平均得分，分别检验局部匹配和全图库余弦检索。结果在 `../CIR_data/runs/two_layers_14_28/`。两库完成后用 `python -m sr_lka.plot_two_layers` 生成完整验证集对照图。
+局部匹配和错例分析使用每库固定的 512 对同参考图指令。最后两条用 64 条独立训练指令估计候选图的平均得分，分别检验局部匹配和全图库余弦检索。结果在 `../CIR_data/runs/two_layers_14_28/`。两库完成后用 `python -m sr_lka.plot_two_layers` 画完整验证分差，加 `--querybank` 画两图诊断的校准效果。
 
 ### 4. 用 Base 图库评测
 
