@@ -52,7 +52,7 @@ def routing_ceiling(bench, hits, avg, dataset_root):
                 row = records[i-a]
                 if cases[i]["key"] != row["key"]:
                     raise ValueError("Wrong query in shared-error ranking shard")
-                cases[i]["rankings"][run] = dict(top1_image=row["global_top50"][0], target_rank=row["global_rank"],
+                cases[i]["rankings"][run] = dict(top1_image=row["global_top1"], target_rank=row["global_rank"],
                                                 subset_rank=row.get("subset_rank"))
     write_json(dataset_root.parent / "math_exploration_1203/shared_errors" / f"{bench.dataset}.json", list(cases.values()))
     return dict(methods=list(candidates), metric=avg, score=float(aggregate), gain_over_base=float(aggregate-base),
