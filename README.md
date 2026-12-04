@@ -206,6 +206,8 @@ python -m sr_lka.experiments.explicit_verifier --dataset "$ds" --samples 24
 
 后三条读取盲读记录，分别测跨图部位对应误差、交换候选局部颜色或纹理后的偏好变化，以及调换左右顺序后的语义判断。结果保存在同一个 `held-24/` 目录。
 
+如需复核 DINO 分辨率，运行 `python -m sr_lka.experiments.native_part_resolution --dataset "$ds" --samples 24`。同一组盲标框下的 7×7、14×14 和 28×28 对应误差在 `held-24/native_resolution/`。
+
 用同一参考图的两个真实编辑目标互换对应部位，训练轻量读出预测换图前后的向量差。权重和独立图像上的审计结果在 `../CIR_data/runs/<数据集>/sr_lka_part_exchange/`。
 
 ```bash
