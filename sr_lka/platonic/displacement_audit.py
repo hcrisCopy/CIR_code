@@ -27,6 +27,34 @@ from sr_lka.platonic.transfer import native_stage
 
 
 LAMBDAS = (0.2, 0.4, 0.6, 0.8, 1.0, 1.5)
+# Ranks for the intrinsic-dimension probe. A displacement that survives a rank-k
+# reconstruction says the variation lives in k directions, which is the assumption
+# behind treating it with a small prototype dictionary.
+RANKS = (8, 16, 32, 64, 128, 256)
+
+
+def principal_basis(x, rank):
+    mean = x.mean(0, keepdims=True)
+    _, _, vt = np.linalg.svd(x - mean, full_matrices=False)
+    return mean, np.ascontiguousarray(vt[:rank])
+
+
+def project(x, mean, basis):
+    return (x - mean) @ basis.T @ basis + mean
+
+
+def collect_deltas(bench, qt, raw, batch):
+    """Gather the instruction displacement for every query in benchmark order."""
+    out = []
+    for a, b in tqdm(list(shards(len(bench.queries), batch)), desc="collect displacements", leave=False):
+        queries = bench.queries[a:b]
+        source = load_tensor(shard_file(raw, a, b, "pt"))
+        if source["ids"] != [q.key for q in queries]:
+            raise ValueError(f"Native query identity differs at {a}:{b}")
+        qn = normalized_features(source["features"])
+        qw = normalized_features(qt[a:b])
+        out.append(unit(unit(qw[:, :2048]) - unit(qn[:, :2048])).astype(np.float32))
+    return np.concatenate(out)
 
 
 def zscore(scores):
@@ -77,8 +105,18 @@ def run(args, device):
     visual = normalized_features(gn[:, :2048])
     visuals = {c: visual[ix] for c, ix in cols.items()}
     w = old["task_weight"]
+    # The intrinsic-dimension probe: rebuild every displacement from its top-k principal
+    # subspace and rerun the anchored view. No target is consulted, so this measures how
+    # many directions the instruction actually uses, not how well it can be predicted.
+    deltas = collect_deltas(bench, qt, raw, cfg["batch_size"])
+    bases = {k: principal_basis(deltas, k) for k in RANKS}
+    reconstructed = {k: project(deltas, *bases[k]).astype(np.float32) for k in RANKS}
+    for k in RANKS:
+        residual = deltas - reconstructed[k]
+        print(args.dataset, f"rank{k} residual={np.linalg.norm(residual, axis=1).mean():.4f}", flush=True)
     arms = ("fused", "shift", "direction", "anchor", "calib", "calib50", "calib60", "calib70", "calib80") + tuple(
-        f"{kind}{l:g}" for kind in ("gate", "gatedir", "gateanchor") for l in LAMBDAS)
+        f"{kind}{l:g}" for kind in ("gate", "gatedir", "gateanchor") for l in LAMBDAS) + tuple(
+        f"apca{k}" for k in RANKS)
     rows = {a: [None] * len(bench.queries) for a in arms}
     routing = {a: [] for a in ("fused_hit_shift_hit", "fused_hit_shift_miss",
                                "fused_miss_shift_hit", "fused_miss_shift_miss")}
@@ -125,6 +163,13 @@ def run(args, device):
                 views[f"gate{l:g}"] = fused + np.float32(l) * shift * gate
                 views[f"gatedir{l:g}"] = fused + np.float32(l) * direction * gate
                 views[f"gateanchor{l:g}"] = fused + np.float32(l) * anchor * gate
+            # Same anchored view, but the displacement is rebuilt from k principal
+            # directions. If a small k matches the full-rank arm, the variation is
+            # low-dimensional and a prototype dictionary is a faithful quantisation.
+            for k in RANKS:
+                qwk = unit(qn_vis[ix] + reconstructed[k][a:b][ix])
+                num_k = (nv @ qwk.T).T - np.einsum("ij,ij->i", gr, qwk)[:, None]
+                views[f"apca{k}"] = fused + (num_k / chord + chord / 2) * gate
             for name, scores in views.items():
                 for j, i in enumerate(ix):
                     rows[name][a + i] = rank_query(queries[i], bench.galleries[c], scores[j], index[c])
