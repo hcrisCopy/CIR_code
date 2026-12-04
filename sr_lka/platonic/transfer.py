@@ -12,7 +12,7 @@ from torch.nn import functional as F
 
 from gallery_cache import shard_file, shards
 from metrics import PROTOCOL, scope_signature, summarize
-from runtime import digest_file, read_json, save_tensor, stage_directory, write_json
+from runtime import digest_file, inputs_signature, read_json, save_tensor, stage_directory, write_json
 from sr_lka.dual_view import TextViewHead
 from sr_lka.experiments.complementary_views import base_view
 from sr_lka.experiments.conditional_density import image_coordinates
@@ -99,7 +99,17 @@ def load_native(args, split):
 def load_dino(args, split, replay):
     """Read normalized CLS vectors by image ID; the archive's row order is immaterial."""
     path = dino_cache(args, split)
-    data = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    config = read_json(path.parent / "config.json")
+    complete = read_json(path.parent / "complete.json")
+    if (config["dataset"] != args.dataset or config["split"] != split or config["limit_images"]
+            or config["inputs"] != inputs_signature(args, replay.bench)
+            or complete != {"rows": len(replay.names), "sha256": digest_file(path)}):
+        raise ValueError(f"DINO cache identity differs from the published split: {path}")
+    if split == "val":
+        train = read_json(dino_cache(args, "train").parent / "config.json")
+        if any(config[k] != train[k] for k in ("model", "source", "precision", "packages")):
+            raise ValueError("The DINO extractor or checkpoint differs across train and val")
+    data = load_tensor(path)
     names, cls = data["ids"], data["cls"]
     by_name = {name: i for i, name in enumerate(names)}
     if (len(by_name) != len(names) or set(names) != set(replay.names)
