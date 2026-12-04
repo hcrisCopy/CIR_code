@@ -97,7 +97,7 @@ def participation(x, sample=TOKEN_SAMPLE):
     if x.size(0) > sample:
         step = x.size(0) / sample
         x = x[(torch.arange(sample) * step).long()]
-    centred = x - x.mean(0, keepdim=True)
+    centred = x.float() - x.float().mean(0, keepdim=True)
     values = torch.linalg.svdvals(centred) ** 2
     values = values[values > 0]
     return float(values.sum() ** 2 / (values ** 2).sum()), int((values.cumsum(0) < .9 * values.sum()).sum()) + 1
