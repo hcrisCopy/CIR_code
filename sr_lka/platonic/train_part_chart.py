@@ -12,6 +12,7 @@ from runtime import digest_file, distributed, read_json, save_tensor, stage_dire
 from sr_lka.experiments.plot_location_evidence import effects
 from sr_lka.gallery_objective import GalleryObjective
 from sr_lka.platonic import part_chart, shared_parts
+from sr_lka.platonic.edit_assignment import alternatives
 from sr_lka.platonic.paired_patch_grid import directory
 from sr_lka.platonic.prompt_agreement import legal_rows
 from sr_lka.platonic.task_edit_head import holdout
@@ -33,6 +34,24 @@ def target_basis(image,ref,target):
     chords = F.normalize(image[target]-image[ref],dim=1)
     chords = chords-chords.mean(0)
     return torch.linalg.eigh((chords.T@chords).double())[1][:,-96:].float()
+
+
+def conditional_decoy(net,data,task,bank,arm,gt,pair,base):
+    valid = pair>=0
+    if not valid.any():
+        return torch.full_like(base,-torch.inf)
+    partner = pair[valid]
+    own_target = gt[valid]
+    image = data.gallery[0]
+    true,false = views(bank,arm)
+    center,edit = net.query(task[partner],image[data.refs[partner]])
+    def score(field):
+        chart = net.gallery(image[own_target],field[own_target])
+        return net.score(center,edit,image[own_target],chart).diagonal()
+    # Positive minus this logit is a difference in differences with image identity held constant.
+    out = torch.full_like(base,-torch.inf)
+    out[valid] = base[valid]+score(true)-score(false)
+    return out
 
 
 def minibatch(net,data,task,obj,negative,ix,bank,arm):
@@ -66,6 +85,13 @@ def fit(args,out,data,task,bank,device):
     active = torch.cat((rows,held)).unique() if args.stage=="pilot" else rows
     neg = mine(task,image,obj,active)
     basis = target_basis(image,data.refs[rows],obj.target[rows])
+    if args.paired:
+        partners = alternatives(data)[2]
+        allowed = torch.zeros(len(task),dtype=torch.bool,device=device)
+        allowed[rows] = True
+        partners = partners.masked_fill(~allowed[partners.clamp_min(0)],-1)
+        # Keep a reproducible eligible partner even when earlier partners were held out.
+        pair = partners.max(1).values
     for arm in args.arms:
         dst = out/arm
         if (dst/"complete.json").is_file():
@@ -87,6 +113,8 @@ def fit(args,out,data,task,bank,device):
             for ix in tqdm(rows[order].split(96),desc=f"{arm} {ep+1}"):
                 logits,gt,decoy,_,_ = minibatch(net,data,task,obj,neg,ix,bank,arm)
                 if arm in ("aligned","qwen","dino"):
+                    if args.paired:
+                        decoy = conditional_decoy(net,data,task,bank,arm,obj.target[ix],pair[ix],decoy)
                     logits = torch.cat((logits,decoy[:,None]),dim=1)
                 loss = F.cross_entropy(logits/.035,gt)
                 if not loss.isfinite():
@@ -103,6 +131,8 @@ def fit(args,out,data,task,bank,device):
         result = dict(parameters=sum(p.numel() for p in net.parameters()),rows=len(rows),
                       cosine_error=verify_score(net,task,image,views(bank,arm)[0]),
                       weights=digest_file(dst/"weights.pt"),history=history)
+        if args.paired:
+            result["paired_rows"] = int((pair[rows]>=0).sum())
         if args.stage=="pilot":
             diagnostic = []
             with torch.inference_mode():
@@ -241,6 +271,7 @@ if __name__=="__main__":
     p.add_argument("--epochs",type=int,default=6)
     p.add_argument("--limit",type=int,default=0)
     p.add_argument("--geometry",choices=("dino","shared"),default="dino")
+    p.add_argument("--paired",action="store_true",help="Cancel instruction-independent local authenticity in the loss")
     p.add_argument("--arms",nargs="+",choices=(*ARMS,"dino"))
     p.add_argument("--data-root",type=Path,default=Path("../CIR_data/datasets"))
     p.add_argument("--model-path",type=Path,default=Path("../Qwen/Qwen3-VL-Embedding-2B"))
@@ -255,6 +286,8 @@ if __name__=="__main__":
         p.error("Invalid training scope")
     args.split = "val" if args.stage=="val" else "train"
     run = "sr_lka_shared_parts" if args.geometry=="shared" else "sr_lka_part_chart"
+    if args.paired:
+        run += "_paired"
     root = args.runs/(args.source or args.dataset)/run/(f"first-{args.limit}" if args.limit else "all")
     out = root/"eval"/args.dataset if args.stage=="val" else root/args.stage
     with distributed() as (_,world,device):
