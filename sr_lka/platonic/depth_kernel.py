@@ -163,13 +163,18 @@ def held_out_canonical(x, y, rows_fit, rows_test):
     return real, torch.stack(null).mean(0)
 
 
-def transfer_r2(source, target, rows_fit, rows_test):
-    """Held-out energy of the target a linear map from the source explains."""
+def transfer_r2(source, target, rows_fit, rows_test, ridge=1e-3):
+    """Held-out energy of the target a linear map from the source explains.
+
+    The ridge is relative to the mean in-sample variance of one direction, so it damps
+    the small-variance directions of a deep block without shrinking the dominant ones;
+    anything larger turns the statistic into a report about the ridge constant.
+    """
     centre = source[rows_fit].mean(0, keepdim=True)
     x = source[rows_fit] - centre
     y = target[rows_fit] - target[rows_fit].mean(0, keepdim=True)
     gram = x.T @ x
-    gram += torch.eye(gram.size(0)) * gram.diagonal().mean()
+    gram += torch.eye(gram.size(0)) * (ridge * gram.diagonal().mean())
     weight = torch.linalg.solve(gram, x.T @ y)
     residual = target[rows_test] - (source[rows_test] - centre) @ weight
     return float(1 - residual.pow(2).sum() / target[rows_test].pow(2).sum())
@@ -274,9 +279,12 @@ def run(args):
     names, lengths = read_cache(directory)
     bench = load_split(args.data_root, args.dataset, args.split)
     index = {name: i for i, name in enumerate(names)}
-    missing = [name for name in bench.image_paths if name not in index]
+    # The patch cache holds the gallery, which for FashionIQ is a subset of the images the
+    # split knows about; only the gallery has to be covered.
+    gallery_names = {name for values in bench.galleries.values() for name in values}
+    missing = [name for name in gallery_names if name not in index]
     if missing:
-        raise KeyError(f"{len(missing)} benchmark images are outside the patch cache, "
+        raise KeyError(f"{len(missing)} gallery images are outside the patch cache, "
                        f"first: {missing[0]}")
 
     layers = [str(layer) for layer in args.layers]

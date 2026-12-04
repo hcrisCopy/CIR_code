@@ -35,7 +35,7 @@ from sr_lka.platonic.local_retrieval import (TEMPERATURES, _reduce, load_words, 
                                              segment_soft_max)
 
 
-GALLERY_BLOCK = 1024
+GALLERY_BLOCK = 512
 
 
 def arms(layers):
@@ -116,7 +116,10 @@ def run(args, device):
                 if counts is not None and not torch.equal(boundaries, counts):
                     raise ValueError(f"Layer {layer} has a different patch count per image")
                 counts = boundaries
-                fields[layer] = F.normalize(flat.float(), dim=-1).to(device)
+                # CIRR stores about 500 tokens per image, so the block is copied to the
+                # device in half precision and widened there instead of on the host.
+                fields[layer] = F.normalize(flat.to(device, non_blocking=True).float(), dim=-1)
+                del flat
             boundaries = counts.to(device)
             pooled = token_mean(fields[layers[-1]], boundaries.to(fields[layers[-1]].device))
             with torch.no_grad():
