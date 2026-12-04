@@ -26,6 +26,13 @@ python -m pip install -r requirements.txt
 hf download Qwen/Qwen3-VL-Embedding-2B --local-dir ../Qwen/Qwen3-VL-Embedding-2B
 ```
 
+复现第 3 节的候选核验和目标描述实验时，额外下载两个冻结模型。
+
+```bash
+hf download Qwen/Qwen3-VL-Reranker-2B --local-dir ../Qwen/Qwen3-VL-Reranker-2B
+hf download Qwen/Qwen3-VL-4B-Instruct --local-dir ../Qwen/Qwen3-VL-4B-Instruct
+```
+
 ### 原版 COMBINER 的 CLIP 权重
 
 复现 COMBINER 时，在**作者仓库根目录**（原版 `train.py` 所在目录）执行。FashionIQ 和 CIRR 共用这份 OpenCLIP ViT-H/14 初始权重。[原版加载代码](https://github.com/iLearn-Lab/TIP26-COMBINER/blob/4feab4c9af99c4db6f0c24bcba4a32990806fc95/train.py#L96)
@@ -181,6 +188,34 @@ python -m sr_lka.experiments.paired_source_swap --dataset "$ds" --samples 192
 ```
 
 干预结果在同库的 `sr_lka_visual_graph/held-192/`。训练曲线、消融和完整排名在 `sr_lka_reference_preservation/all/`。最后一条命令交叉互换两张参考图和两条相似指令，配对与自然负例对照在 `sr_lka_paired_source_swap/held-192/`。
+
+</details>
+
+<details>
+<summary>检验定位到的部位是否改变检索结果</summary>
+
+沿用上面的 GPU 和 `ds`。先从训练集留出查询生成匿名图册，每条展示参考图、编辑指令和两个自然召回的候选。原始盲读记录在 `../CIR_data/runs/<数据集>/sr_lka_candidate_witness/held-24/blind_review.json`。
+
+```bash
+python -m sr_lka.experiments.candidate_witness --dataset "$ds" --samples 24 --mode sheets
+python -m sr_lka.experiments.candidate_witness --dataset "$ds" --samples 24 --mode verify
+python -m sr_lka.experiments.witness_transport --dataset "$ds" --samples 24
+python -m sr_lka.experiments.explicit_verifier --dataset "$ds" --samples 24
+```
+
+最后两条读取上述盲读记录，分别比较跨图部位对应误差、交换候选前后的语义判断。结果保存在同一个 `held-24/` 目录。
+
+图库侧检验遮住哪个部位会改变候选向量。查询侧检验把原指令和参考图写成目标描述后，淡化被替换的部位能否提高目标排名。
+
+```bash
+python -m sr_lka.experiments.transported_views --dataset "$ds" --samples 64 --depth 64 --batch 16
+python -m sr_lka.experiments.candidate_response --dataset "$ds" --samples 64 --batch 5
+python -m sr_lka.experiments.corresponding_change --dataset "$ds" --stage prepare --batch 5
+python -m sr_lka.experiments.corresponding_change --dataset "$ds" --stage eval --batch 5
+python -m sr_lka.experiments.target_description --dataset "$ds" --split train --samples 64
+```
+
+候选遮挡响应在同库的 `sr_lka_candidate_response/`，参考图与候选图对应部位的变化及错位对照在 `sr_lka_corresponding_change/`，目标描述与逐查询排名在 `sr_lka_target_description/`。64 条均为训练留出查询。
 
 </details>
 
