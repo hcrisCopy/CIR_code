@@ -140,7 +140,38 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 单卡把进程数改为 1，保持全局 batch 为 32。FashionIQ 显存紧张时也可加 `--checkpoint-decoder`。开启重算后若仍超显存，把 `--encoder-microbatch` 从 4 调到 2。
 
-### 3. 训练与评测 SR-LKA（短指令版）
+### 3. 训练与评测 SR-LKA
+
+#### DINOv3 局部旋转实验
+
+把 Qwen 和 DINOv3 冻结图块放到同一张 7×7 网格。用训练图对齐同位置的特征，学习指令对哪些图块施加多大的旋转。训练时让旋转后的参考图预测真实目标图的局部二阶矩。检索时，查询和候选图各生成一个 2,048 维向量，只算一次余弦。下方保留当前最好成绩的复现入口。
+
+在服务器已有的 SR-LKA 特征缓存下，从 `CIR_code/` 运行。每库占一张卡。另一个终端将 `ds` 改为 `cirr`、GPU 改为 1。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+ds=fashioniq
+for split in train val; do
+  python -m sr_lka.platonic.paired_patch_grid --dataset "$ds" --split "$split"
+  python -m sr_lka.platonic.paired_patch_grid --dataset "$ds" --split "$split" --complement
+done
+python -m sr_lka.platonic.train_moment_rotation --dataset "$ds" --split train --epochs 8 --limit 0
+python -m sr_lka.platonic.train_moment_rotation --dataset "$ds" --split val --limit 0
+python -m sr_lka.platonic.eval_moment_readout --dataset "$ds" --mode rotation
+```
+
+训练命令默认同时跑完整模型、打乱同图位置、整图统一转角、只用 Qwen 和取消旋转五种设置。两库均已训练后，给验证命令加 `--source cirr` 或 `--source fashioniq` 可冻结源库权重做迁移。图块缓存位于 `../CIR_data/runs/_checks/paired_patch_grid/`。权重和损失曲线在 `../CIR_data/runs/<源库>/sr_lka_moment_rotation/all/train/`，单向量和原检索头的验证结果分别在同级的 `eval/` 和 `eval_readout/`。
+
+如需复核位置信息的作用，下列实验用横向、纵向及对角分布预测目标图在单位球面上的编辑位移。复用上一步训练集的对齐矩阵。权重及逐查询结果在 `../CIR_data/runs/<源库>/sr_lka_spatial_innovation/all/`。
+
+```bash
+python -m sr_lka.platonic.spatial_innovation --dataset "$ds" --split train --limit 0
+python -m sr_lka.platonic.spatial_innovation --dataset "$ds" --split val --limit 0
+```
+
+两库完整 val 上，二阶矩旋转的单向量结果为 **58.61 / 68.20**（FashionIQ / CIRR）。将空间位移用于第三节原检索头为 **69.00 / 79.35**，原检索头为 **69.15 / 79.42**。
+
+#### 当前最强基线（短指令版）
 
 同一张参考图与同一句修改文字交给冻结的 Qwen。默认指令和详细的检索指令各产生一路分数，两路都读取语言主干第 14、28 层的修改词，详细指令这一路还使用 Qwen 和 DINOv3 的单图向量。短指令版再让 Qwen 用一句简短的检索指令读一遍，只取最后一个有效 token 的向量，修正详细指令对候选图整体外观的打分。两处融合权重均由训练集留出的参考图确定，两库共用同一套训练流程。
 
