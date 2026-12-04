@@ -16,7 +16,7 @@ from runtime import distributed, read_json
 from sr_lka.experiments.text_view import frozen_text
 
 
-def run(args, rank, device):
+def run(args, rank, world, device):
     if rank != 0:
         return
     bench = load_split(args.data_root, args.dataset, args.split, show_progress=False)
