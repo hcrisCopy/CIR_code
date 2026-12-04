@@ -77,8 +77,8 @@ def run(args, device):
     visual = normalized_features(gn[:, :2048])
     visuals = {c: visual[ix] for c, ix in cols.items()}
     w = old["task_weight"]
-    arms = ("fused", "shift", "direction") + tuple(
-        f"{kind}{l:g}" for kind in ("gate", "gatedir") for l in LAMBDAS)
+    arms = ("fused", "shift", "direction", "anchor", "calib", "calib50", "calib60", "calib70", "calib80") + tuple(
+        f"{kind}{l:g}" for kind in ("gate", "gatedir", "gateanchor") for l in LAMBDAS)
     rows = {a: [None] * len(bench.queries) for a in arms}
     routing = {a: [] for a in ("fused_hit_shift_hit", "fused_hit_shift_miss",
                                "fused_miss_shift_hit", "fused_miss_shift_miss")}
@@ -105,14 +105,26 @@ def run(args, device):
             qwi = qw_vis[ix]
             numerator = (nv @ qwi.T).T - np.einsum("ij,ij->i", gr, qwi)[:, None]
             sim = np.clip((nv @ gr.T).T, -1.0, 1.0)
-            direction = numerator / np.sqrt(np.maximum(2 - 2 * sim, 1e-6))
-            views = {"fused": fused, "shift": shift, "direction": direction}
+            chord = np.sqrt(np.maximum(2 - 2 * sim, 1e-6))
+            direction = numerator / chord
+            # (g_c - g_r).(q_t - g_r) / |g_c - g_r| equals the angular term plus half the
+            # chord, so the anchored view rewards a correct direction *and* a real move.
+            anchor = direction + chord / 2
+            views = {"fused": fused, "shift": shift, "direction": direction, "anchor": anchor}
+            # Per-query calibration removes the candidate-distribution scale that one global
+            # weight cannot adapt to; it isolates how much of the fusion loss is rescaling.
+            zl = (left - left.mean(1, keepdims=True)) / (left.std(1, keepdims=True) + 1e-6)
+            zr = (right - right.mean(1, keepdims=True)) / (right.std(1, keepdims=True) + 1e-6)
+            views["calib"] = np.float32(1 - w) * zl + np.float32(w) * zr
+            for ww in (0.5, 0.6, 0.7, 0.8):
+                views[f"calib{int(ww * 100)}"] = np.float32(1 - ww) * zl + np.float32(ww) * zr
             # A displacement only carries meaning inside the neighbourhood of the reference
             # image, so the gate suppresses it for far candidates and keeps the global order.
             gate = (sim + 1) / 2
             for l in LAMBDAS:
                 views[f"gate{l:g}"] = fused + np.float32(l) * shift * gate
                 views[f"gatedir{l:g}"] = fused + np.float32(l) * direction * gate
+                views[f"gateanchor{l:g}"] = fused + np.float32(l) * anchor * gate
             for name, scores in views.items():
                 for j, i in enumerate(ix):
                     rows[name][a + i] = rank_query(queries[i], bench.galleries[c], scores[j], index[c])
