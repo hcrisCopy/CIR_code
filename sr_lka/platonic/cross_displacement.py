@@ -44,7 +44,11 @@ RIDGE = 1e-2
 # Below this squared chord a displacement is numerically absent; scores there are the
 # neutral 0 rather than the ratio of two vanishing quantities.
 DEGENERATE = 1e-6
-ARMS = ("csd", "csd_perm", "move", "qwen_shift", "dino_shift")
+ARMS = ("csd", "csd_perm", "move", "qwen_dir_target", "dino_dir_target")
+# Strata for the move-matched control: a consistency score that merely restates "this
+# candidate barely moved" shows no profile inside a stratum, because the magnitude is
+# held constant there.
+STRATA = 5
 
 
 def ridge(x, y, lam):
@@ -94,6 +98,22 @@ def move_scores(base, ref):
     return -torch.sqrt((2 - 2 * (base @ ref.T)).clamp_min(0))
 
 
+def stratified_percentile(move, scores, truth):
+    """Percentile of the target within strata of equal move magnitude.
+
+    Within a stratum the chord from the reference is roughly constant, so a score that
+    only traces that chord produces 0.5 here. Values above 0.5 mean the score carries
+    information the magnitude does not.
+    """
+    parts = torch.tensor_split(torch.argsort(move), STRATA)
+    anchor = scores[truth]
+    out = []
+    for part in parts:
+        rank = int((scores[part] > anchor).sum())
+        out.append(1.0 - rank / max(len(part) - 1, 1))
+    return out
+
+
 def load_views(args, device):
     bench = load_split(args.data_root, args.dataset, args.split)
     official, cfg, ctx = prepare_native(args, bench, native_stage(args), 0, 1, device)
@@ -132,6 +152,7 @@ def run(args, device):
     cols = {c: torch.tensor([pos[n] for n in names], device=device) for c, names in bench.galleries.items()}
     index = {c: {n: i for i, n in enumerate(names)} for c, names in bench.galleries.items()}
     rows = {arm: [None] * len(bench.queries) for arm in ARMS}
+    strata = {"csd": [], "csd_perm": []}
     fold_cos, fold_shuffle = [], []
     for k in range(FOLDS):
         tr, te = folds != k, folds == k
@@ -157,15 +178,19 @@ def run(args, device):
                 refs = torch.tensor([pos[queries[j].reference] for j in local], device=device)
                 tgts = torch.tensor([pos[queries[j].target] for j in local], device=device)
                 base_v, base_d = v[cand], d[cand]
+                mv = move_scores(base_v, v[refs])
                 views = {
                     "csd": cross_scores(dw[cand], dw[refs], base_v, v[refs]),
-                    "move": move_scores(base_v, v[refs]),
-                    "qwen_shift": direction_scores(base_v, v[refs], v[tgts]),
-                    "dino_shift": direction_scores(base_d, d[refs], d[tgts]),
+                    "move": mv,
+                    "qwen_dir_target": direction_scores(base_v, v[refs], v[tgts]),
+                    "dino_dir_target": direction_scores(base_d, d[refs], d[tgts]),
                 }
                 for arm, scores in views.items():
-                    for j, i in enumerate(local):
-                        rows[arm][batch[i]] = rank_query(queries[j], bench.galleries[c], scores[:, j], index[c])
+                    for col, qi in enumerate(local):
+                        rows[arm][batch[qi]] = rank_query(queries[qi], bench.galleries[c], scores[:, col], index[c])
+                for col, qi in enumerate(local):
+                    truth = index[c][queries[qi].target]
+                    strata["csd"].append(stratified_percentile(mv[:, col], views["csd"][:, col], truth))
     # The permuted fit needs the same evaluation rounds, so it is scored in a second pass
     # over the same folds to keep the two fits from sharing any per-batch state.
     for k in range(FOLDS):
@@ -181,9 +206,13 @@ def run(args, device):
                 local = [j for j, q in enumerate(queries) if q.category == c]
                 cand = cols[c]
                 refs = torch.tensor([pos[queries[j].reference] for j in local], device=device)
+                mv = move_scores(v[cand], v[refs])
                 scores = cross_scores(dw_perm[cand], dw_perm[refs], v[cand], v[refs])
-                for j, i in enumerate(local):
-                    rows["csd_perm"][batch[i]] = rank_query(queries[j], bench.galleries[c], scores[:, j], index[c])
+                for col, qi in enumerate(local):
+                    rows["csd_perm"][batch[qi]] = rank_query(queries[qi], bench.galleries[c], scores[:, col], index[c])
+                for col, qi in enumerate(local):
+                    truth = index[c][queries[qi].target]
+                    strata["csd_perm"].append(stratified_percentile(mv[:, col], scores[:, col], truth))
     # A consistency score must beat the move magnitude it is built on, otherwise the
     # "cross-system" part is decoration on top of "this candidate moved a lot".
     summary, auc = {}, {}
@@ -198,6 +227,15 @@ def run(args, device):
         print(args.dataset, arm, summary[arm], f"auc={auc[arm]:.4f}", flush=True)
     print(args.dataset, f"ridge {RIDGE:g} displacement cross-cos={np.mean(fold_cos):.4f} "
                         f"shuffled={np.mean(fold_shuffle):.4f}", flush=True)
+    # The move-matched profile is the decisive control: 0.5 means the consistency score
+    # is fully explained by how far the candidate sits from the reference.
+    profile = {}
+    for arm, values in strata.items():
+        flat = np.array([v for row in values for v in row], dtype=np.float64)
+        per_stratum = np.array(values, dtype=np.float64).mean(0)
+        profile[arm] = dict(mean=float(flat.mean()), per_stratum=per_stratum.tolist())
+        print(args.dataset, f"{arm} move-matched percentile mean={flat.mean():.4f} "
+                            f"per_stratum={np.round(per_stratum, 4).tolist()}", flush=True)
     group_top1 = {}
     if bench.dataset == "cirr":
         for arm in ARMS:
@@ -205,12 +243,13 @@ def run(args, device):
             if any(r is None for r in inside):
                 raise ValueError(f"Arm {arm} lacks subset ranks")
             group_top1[arm] = float(np.mean([r == 1 for r in inside]))
-            print(args.dataset, arm, f"group top1={group_top1[arm]:.4f}", flush=True)
+            note = "  [oracle: query direction is the target displacement]" if arm.endswith("_target") else ""
+            print(args.dataset, arm, f"group top1={group_top1[arm]:.4f}{note}", flush=True)
     dest = args.runs / "_checks" / "platonic_cross_displacement" / args.dataset
     dest.mkdir(parents=True, exist_ok=True)
     write_json(dest / "summary.json", dict(dataset=args.dataset, split=args.split, folds=FOLDS,
                                            ridge=RIDGE, metrics=summary, accuracy=auc,
-                                           group_top1=group_top1,
+                                           group_top1=group_top1, move_matched=profile,
                                            displacement_cross_cos=float(np.mean(fold_cos)),
                                            displacement_shuffled=float(np.mean(fold_shuffle)),
                                            queries=len(bench.queries), static=len(static),
