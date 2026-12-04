@@ -11,7 +11,7 @@ from metrics import rank_query, scope_signature, summarize
 from runtime import digest_file, distributed, read_json, save_tensor, stage_directory, write_json
 from sr_lka.experiments.plot_location_evidence import effects
 from sr_lka.gallery_objective import GalleryObjective
-from sr_lka.platonic import part_chart
+from sr_lka.platonic import part_chart, shared_parts
 from sr_lka.platonic.paired_patch_grid import directory
 from sr_lka.platonic.prompt_agreement import legal_rows
 from sr_lka.platonic.task_edit_head import holdout
@@ -24,7 +24,9 @@ ARMS = ("aligned","retrieval","qwen","point")
 
 
 def views(bank,arm):
-    return (bank["qwen"],bank["qwen_shuffled"]) if arm=="qwen" else (bank["aligned"],bank["shuffled"])
+    if arm in ("qwen","dino"):
+        return bank[arm],bank[arm+"_shuffled"]
+    return bank["aligned"],bank["shuffled"]
 
 
 def target_basis(image,ref,target):
@@ -84,7 +86,7 @@ def fit(args,out,data,task,bank,device):
             order = torch.randperm(len(rows),generator=torch.Generator().manual_seed(42+ep)).to(device)
             for ix in tqdm(rows[order].split(96),desc=f"{arm} {ep+1}"):
                 logits,gt,decoy,_,_ = minibatch(net,data,task,obj,neg,ix,bank,arm)
-                if arm in ("aligned","qwen"):
+                if arm in ("aligned","qwen","dino"):
                     logits = torch.cat((logits,decoy[:,None]),dim=1)
                 loss = F.cross_entropy(logits/.035,gt)
                 if not loss.isfinite():
@@ -197,8 +199,38 @@ def evaluate(args,out,training,data,task,bank,device):
                 value = torch.tensor(binding)
                 result.update(binding_margin=float(value.mean()),binding_win=float((value>1e-6).float().mean()),
                               aligned_minus_shuffled=effects(data.bench,records["aligned"],records["shuffled"]))
+                result["swapped_instruction"] = check_instruction(data,center,edit,image,net,charts,ids)
             write_json(dst/"complete.json",result)
             print(arm,result,flush=True)
+
+
+def check_instruction(data,center,edit,image,net,charts,ids):
+    # Compare the same labeled target and its scrambled version before and after replacing its edit.
+    groups = {}
+    for i,q in enumerate(data.bench.queries):
+        groups.setdefault(q.reference,[]).append(i)
+    lhs,rhs = [],[]
+    for rows in groups.values():
+        for i in rows:
+            partner = next((j for j in rows if data.bench.queries[j].target!=data.bench.queries[i].target
+                            and data.bench.queries[j].caption!=data.bench.queries[i].caption),None)
+            if partner is not None:
+                lhs.append(i)
+                rhs.append(partner)
+    if not lhs:
+        return dict(n=0)
+    change = []
+    for start in range(0,len(lhs),64):
+        own,other = lhs[start:start+64],rhs[start:start+64]
+        gt = [ids[data.bench.queries[i].target] for i in own]
+        margin = {}
+        for k,indices in (("own",own),("other",other)):
+            scores = [net.score(center[indices],edit[indices],image[gt],tuple(x[gt] for x in charts[t])).diagonal()
+                      for t in ("aligned","shuffled")]
+            margin[k] = scores[0]-scores[1]
+        change.append(margin["own"]-margin["other"])
+    x = torch.cat(change)
+    return dict(n=len(x),mean_difference=float(x.mean()),own_wins=float((x>1e-6).float().mean()))
 
 
 if __name__=="__main__":
@@ -208,16 +240,22 @@ if __name__=="__main__":
     p.add_argument("--stage",required=True,choices=("pilot","train","val"))
     p.add_argument("--epochs",type=int,default=6)
     p.add_argument("--limit",type=int,default=0)
-    p.add_argument("--arms",nargs="+",choices=ARMS,default=list(ARMS))
+    p.add_argument("--geometry",choices=("dino","shared"),default="dino")
+    p.add_argument("--arms",nargs="+",choices=(*ARMS,"dino"))
     p.add_argument("--data-root",type=Path,default=Path("../CIR_data/datasets"))
     p.add_argument("--model-path",type=Path,default=Path("../Qwen/Qwen3-VL-Embedding-2B"))
     p.add_argument("--runs",type=Path,default=Path("../CIR_data/runs"))
     p.add_argument("--clean",action="store_true")
     args = p.parse_args()
+    if args.arms is None:
+        args.arms = list(ARMS)+(["dino"] if args.geometry=="shared" else [])
+    if args.geometry=="dino" and "dino" in args.arms:
+        p.error("The dino control is already the aligned arm for --geometry dino")
     if args.epochs<1 or args.limit<0 or (args.source and args.stage!="val"):
         p.error("Invalid training scope")
     args.split = "val" if args.stage=="val" else "train"
-    root = args.runs/(args.source or args.dataset)/"sr_lka_part_chart"/(f"first-{args.limit}" if args.limit else "all")
+    run = "sr_lka_shared_parts" if args.geometry=="shared" else "sr_lka_part_chart"
+    root = args.runs/(args.source or args.dataset)/run/(f"first-{args.limit}" if args.limit else "all")
     out = root/"eval"/args.dataset if args.stage=="val" else root/args.stage
     with distributed() as (_,world,device):
         if world!=1:
@@ -226,8 +264,14 @@ if __name__=="__main__":
         cfg = dict(scope=scope_signature(data.bench),model=digest_file(Path(part_chart.__file__)),
                    trainer=digest_file(Path(__file__)),epochs=args.epochs,seed=42,
                    inputs=[digest_file(directory(args,s)/"complete.json") for s in (args.split,args.split+"-gallery")])
+        if args.geometry=="shared":
+            cfg["geometry"] = digest_file(Path(shared_parts.__file__))
         with stage_directory(out,cfg,args.clean,0):
-            bank = part_chart.build(q,d)
+            if args.geometry=="shared":
+                bank,relations = shared_parts.build(q,d)
+                write_json(out/"spatial_alignment.json",relations)
+            else:
+                bank = part_chart.build(q,d)
             if args.stage=="val":
                 evaluate(args,out,root/"train",data,task,bank,device)
             else:
