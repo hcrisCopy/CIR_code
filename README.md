@@ -210,7 +210,11 @@ python -m sr_lka.experiments.explicit_verifier --dataset "$ds" --samples 24
 
 ```bash
 python -m sr_lka.platonic.part_exchange --dataset "$ds" --fit 256 --held 64 --rank 32
+python -m sr_lka.platonic.exchange_readout --dataset "$ds" --split train --epochs 4 --limit 0
+python -m sr_lka.platonic.exchange_readout --dataset "$ds" --split val --epochs 4 --limit 0
 ```
+
+后两条只沿实测交换产生的方向更新原检索头的查询向量。整库指标、训练曲线及对照在同库的 `sr_lka_exchange_readout/all/`。
 
 图库侧检验遮住哪个部位会改变候选向量。查询侧检验把原指令和参考图写成目标描述后，淡化被替换的部位能否提高目标排名。
 

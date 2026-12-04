@@ -80,22 +80,24 @@ def observe(data,task,q,d,ids,rows,wrapper):
     desc,align = match(q,d,cols,labels)
     ims = [load_image(data.bench.image_paths[n]) for n in targets]
     slots = [masks(l,im.size) for l,im in zip(labels,ims,strict=True)]
-    vec = []
-    area = []
+    views,area = [],[]
     aligned_masks = [slots[0], [slots[1][j] for j in align]]
     for i in (0,1):
         parts = [transplant(ims[i],ims[1-i],left,right) for left,right in
                  zip(aligned_masks[i],aligned_masks[1-i],strict=True)]
-        images = [ims[i],*(im for im,_ in parts)]
-        v = F.normalize(wrapper.process([dict(image=im) for im in images]).float(),dim=1)
-        if float(v[0] @ data.gallery[0][cols[i]]) < .995:
-            raise ValueError("Native target parity failed")
-        vec.append(v)
+        views.append([ims[i],*(im for im,_ in parts)])
         area.append([f for _,f in parts])
-    delta = ((vec[0][:1]-vec[0][1:])-(vec[1][:1]-vec[1][1:]))/2
+    # Each pair of original and exchanged views uses exactly the same two image layouts.
+    # Batching one target with its four copies can change BF16 attention output measurably.
+    vec = torch.stack([F.normalize(wrapper.process([dict(image=im) for im in pair]).float(),dim=1)
+                       for pair in zip(*views,strict=True)])
+    parity = (vec[0]*data.gallery[0][cols]).sum(1)
+    if parity.min() < .995:
+        raise ValueError(f"Native target parity failed for {targets}: {parity.tolist()}")
+    delta = ((vec[:1,0]-vec[1:,0])-(vec[:1,1]-vec[1:,1]))/2
     area_scale = torch.tensor(area).mean(0)[:,None]
     return dict(rows=rows, targets=targets, x=desc.cpu()*area_scale, y=delta.cpu(), area=area,
-                query_difference=(task[rows[0]]-task[rows[1]]).cpu(), permutation=align)
+                query_difference=(task[rows[0]]-task[rows[1]]).cpu(), permutation=align,parity=parity.cpu())
 
 
 def coords(records,arm):
@@ -143,7 +145,7 @@ def fit_model(train,test,budget):
 def run(args,device):
     data,task,q,d,_ = prepare(args,device)
     rows = select(data,args.fit,args.held)
-    dest = args.runs/args.dataset/"sr_lka_part_exchange"/f"fit-{args.fit}-held-{args.held}"
+    dest = args.runs/args.dataset/"sr_lka_part_exchange"/f"paired-fit-{args.fit}-held-{args.held}"
     script = args.model_path/"scripts/qwen3_vl_embedding.py"
     config = dict(rows=rows,rank=args.rank,code=digest_file(Path(__file__)),model=model_signature(args.model_path),
                   wrapper=digest_file(script),grids=[digest_file(directory(args,s)/"complete.json")
