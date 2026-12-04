@@ -243,6 +243,8 @@ if __name__ == "__main__":
     parser.add_argument("--runs", type=Path, default=Path("../CIR_data/runs"))
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     parser.add_argument("--model-path", type=Path, default=Path("../Qwen/Qwen3-VL-Embedding-2B"))
+    # The published pilot size; only the short-prompt archive naming needs it on val.
+    parser.add_argument("--references", type=int, default=2048)
     parser.add_argument("--batch-size", type=int, default=64)
     args = parser.parse_args()
     with torch.inference_mode():
