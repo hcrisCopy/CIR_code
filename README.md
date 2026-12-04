@@ -153,6 +153,8 @@ python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.
 
 CIRR 把 `--dataset` 改为 `cirr`。默认依次训练双层逐词头、纯文字与图文共同打分的头、目标位置预测头，每阶段 12 轮，都用训练图库对比损失。再次执行会复用已完成的阶段和缓存。权重与最后阶段的损失曲线在 `../CIR_data/runs/<dataset>/sr_lka_native_location/train/sr_lka/`。
 
+用第 4 节从原图复评，FashionIQ val 的 (R@10 + R@50)/2 为 **67.14**，CIRR val 的 (R@5 + Rs@1)/2 为 **74.84**。与双层逐词版相比，分别提高 **1.91** 和 **3.29** 个百分点。
+
 ### 4. 评测 SR-LKA
 
 ```bash
