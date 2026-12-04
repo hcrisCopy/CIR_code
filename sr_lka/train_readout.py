@@ -70,7 +70,7 @@ def fit_heads(args):
         args.dual_inputs = DualInputs(args, rank, world)
         task_edit_head.run(args, rank, world, device)
         dual_readout.run(args, rank, world, device)
-        if args.method == "short":
+        if args.method in ("short", "reference"):
             # Only the matched short-prompt cache is needed from the earlier pilot.
             args.references = prompt_agreement.PILOT
             train = load_split(args.data_root, args.dataset, "train", show_progress=rank == 0)
@@ -100,17 +100,21 @@ def rebuild(args):
         ("sr_lka.train_readout", shared + ["--fit-heads", "--method", args.method]),
         ("sr_lka.platonic.dual_inference", shared + dino + ["--pack-only"]),
     ]
-    if args.method == "short":
+    if args.method in ("short", "reference"):
         stages.append(("sr_lka.platonic.short_inference", shared + dino + ["--split", "val"]))
     for module, options in stages:
         print(f"Running {module}", flush=True)
         subprocess.run(launcher + [module] + options, check=True)
+    if args.method == "reference":
+        module = "sr_lka.platonic.reference_inference"
+        subprocess.run([sys.executable, "-m", module, *shared, *dino, "--calibrate"], check=True)
+        subprocess.run(launcher + [module, *shared, *dino, "--split", "val"], check=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", required=True, choices=("fashioniq", "cirr"))
-    parser.add_argument("--method", choices=("short", "dual"), default="short")
+    parser.add_argument("--method", choices=("short", "dual", "reference"), default="short")
     parser.add_argument("--gpus", type=int, default=2, help="Local GPU count used by each distributed stage.")
     parser.add_argument("--model-path", type=Path, default=Path("../Qwen/Qwen3-VL-Embedding-2B"))
     parser.add_argument("--dino-model", type=Path, default=Path("../DINO/dinov3-vitl16-pretrain-lvd1689m"))
