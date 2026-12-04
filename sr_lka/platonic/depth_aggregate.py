@@ -40,14 +40,18 @@ DEPTH_TEMPERATURE = 0.08
 # Every combination is scanned on a sharper grid than the single-depth runs, because the
 # depth average narrows the similarity spread and the best single-depth temperature was
 # already at the sharp end of the old grid.
-TEMPERATURES = (0.02, 0.03, 0.05, 0.08, 0.2)
+TEMPERATURES = (0.01, 0.0125, 0.015, 0.02, 0.03, 0.05, 0.08, 0.2)
+# The cross-query control is run at the temperature the mean arms win at, so the
+# comparison is against the arm it is meant to falsify rather than a weaker one.
+SWAP_TEMPERATURE = 0.02
 
 
 def arms(layers):
     """Arm names, grouped by the reduction they apply across depth."""
     return ([f"depth{layer}" for layer in layers]
-            + [f"mean{int(t * 100):02d}" for t in TEMPERATURES]
-            + [f"max{int(t * 100):02d}" for t in TEMPERATURES])
+            + [f"mean{int(round(t * 1000))}" for t in TEMPERATURES]
+            + [f"max{int(round(t * 1000))}" for t in TEMPERATURES]
+            + ["meanswap"])
 
 
 def open_fields(runs, dataset, split, names, layer):
@@ -119,8 +123,9 @@ def run(args, device):
                 for start in tqdm(range(0, len(local), args.batch_size),
                                   desc=f"{args.dataset} {category} [{block}:{stop}]", leave=False):
                     chunk = sequence[start:start + args.batch_size]
+                    batch = words[chunk]
                     live = mask[chunk]
-                    evidence = {layer: words[chunk][live] @ fields[layer].T for layer in layers}
+                    evidence = {layer: batch[live] @ fields[layer].T for layer in layers}
                     mean_field = torch.stack(list(evidence.values())).mean(0)
                     max_field = torch.stack(list(evidence.values())).amax(0)
                     owner = torch.arange(len(chunk), device=device).repeat_interleave(live.sum(1))
@@ -131,10 +136,19 @@ def run(args, device):
                             owner, len(chunk))
                     del evidence
                     for t in TEMPERATURES:
-                        views[f"mean{int(t * 100):02d}"] = _reduce(
+                        views[f"mean{int(round(t * 1000))}"] = _reduce(
                             segment_soft_max(mean_field, boundaries, t), owner, len(chunk))
-                        views[f"max{int(t * 100):02d}"] = _reduce(
+                        views[f"max{int(round(t * 1000))}"] = _reduce(
                             segment_soft_max(max_field, boundaries, t), owner, len(chunk))
+                    # The control breaks the pairing between a query and its own words: the next
+                    # query in the batch supplies them. If the depth average were only paying for
+                    # more evidence, this arm would keep the gain.
+                    swapped = torch.roll(batch, shifts=1, dims=0)
+                    swap_field = torch.stack(
+                        [swapped[live] @ fields[layer].T for layer in layers]).mean(0)
+                    views["meanswap"] = _reduce(
+                        segment_soft_max(swap_field, boundaries, SWAP_TEMPERATURE),
+                        owner, len(chunk))
                     for arm, values in views.items():
                         if tuple(values.shape) != (len(chunk), stop - block):
                             raise ValueError(f"Arm {arm} produced {tuple(values.shape)}")
