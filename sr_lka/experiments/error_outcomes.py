@@ -28,6 +28,7 @@ def report(args,ds):
     for experiment, folder, files in (
         ("clause_dominance",root/"clause_dominance"/ds/"val",("local_clauses","all_clauses","local_mean","local_full")),
         ("part_color",root/"part_color"/ds/"val",("binding","shuffled","independent")),
+        ("full_gallery_conditions",root/"full_gallery_conditions"/ds/"val",("clauses","binding","shuffled")),
         *((p.parent.name,p,("rankings",)) for p in sorted((root/"evidence_order"/ds).glob("*/val")))):
         if not (folder/"summary.json").exists():
             continue
