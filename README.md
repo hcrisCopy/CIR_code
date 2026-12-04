@@ -155,6 +155,21 @@ python -m sr_lka.platonic.train_part_chart --dataset "$ds" --geometry shared --s
 
 另一终端将数据集改为 `cirr`、GPU 改为 1。验证指标、图内子空间重叠度和换指令对照在 `../CIR_data/runs/<训练库>/sr_lka_shared_parts/all/eval/<验证库>/`。验证命令加 `--source <训练库> --arms aligned` 可测冻结迁移。两库完整 val 主指标为 **61.95 / 74.75**，低于本节原检索头 **69.15 / 79.42**。
 
+<details>
+<summary>用同一参考图的两个真实目标训练词定位器</summary>
+
+沿用上方的 `ds` 和显卡设置。训练定位器时分别在两个冻结模型中测图块的参考图→目标图→参考图往返对应，真实目标只用于产生监督。检索时输入参考图和原指令，图库每张图保留一个向量。
+
+```bash
+python -m sr_lka.platonic.edit_correspondence --dataset "$ds" --limit 0 --epochs 8
+python -m sr_lka.platonic.grounded_readout --dataset "$ds" --split train --limit 0 --epochs 6
+python -m sr_lka.platonic.grounded_readout --dataset "$ds" --split val --limit 0 --epochs 6
+```
+
+定位结果在 `../CIR_data/runs/<数据集>/sr_lka_edit_correspondence/all/selector/`，检索结果在同库的 `sr_lka_grounded_readout/all/eval/`。完整 val 主指标为 **65.64 / 74.04**，相同预算只读全局与词为 **65.79 / 74.71**。
+
+</details>
+
 #### DINOv3 局部旋转实验
 
 把 Qwen 和 DINOv3 冻结图块放到同一张 7×7 网格。用训练图对齐同位置的特征，学习指令对哪些图块施加多大的旋转。训练时让旋转后的参考图预测真实目标图的局部二阶矩。检索时，查询和候选图各生成一个 2,048 维向量，只算一次余弦。下方保留当前最好成绩的复现入口。
