@@ -206,6 +206,12 @@ python -m sr_lka.experiments.explicit_verifier --dataset "$ds" --samples 24
 
 后三条读取盲读记录，分别测跨图部位对应误差、交换候选局部颜色或纹理后的偏好变化，以及调换左右顺序后的语义判断。结果保存在同一个 `held-24/` 目录。
 
+用同一参考图的两个真实编辑目标互换对应部位，训练轻量读出预测换图前后的向量差。权重和独立图像上的审计结果在 `../CIR_data/runs/<数据集>/sr_lka_part_exchange/`。
+
+```bash
+python -m sr_lka.platonic.part_exchange --dataset "$ds" --fit 256 --held 64 --rank 32
+```
+
 图库侧检验遮住哪个部位会改变候选向量。查询侧检验把原指令和参考图写成目标描述后，淡化被替换的部位能否提高目标排名。
 
 ```bash
