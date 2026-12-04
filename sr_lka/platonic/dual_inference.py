@@ -99,6 +99,8 @@ def terminal_evidence(args, bench, native, manifest, rank, world, device):
     root = cache_dir(args,bench.split)
     independent = SimpleNamespace(**(vars(args) | dict(split=[args.split],batch_size=manifest["task_microbatch"],
                                                         train_references=2048,clean=False)))
+    if bench.split == "val" and not (root/"complete.json").is_file():
+        target_intent.cache(independent,rank,world,device)
     if not (directory/"complete.json").is_file():
         if not (root/"config.json").is_file():
             target_intent.cache(independent,rank,world,device)
@@ -143,6 +145,9 @@ def terminal_evidence(args, bench, native, manifest, rank, world, device):
 
 def native_queries(args, bench, formal, cfg, weights, rank, world, device):
     cached = args.runs/"_checks/platonic_raw"/args.dataset/"queries"
+    if bench.split == "val" and (cached/"config.json").is_file() and (
+            read_json(cached/"config.json")["adapter"] != cfg["adapter_sha256"]):
+        cached = run_root(args,args.dataset)/"cache/val/native_queries"
     if bench.split == "test1":
         directory = args.runs/args.dataset/"sr_lka_edit_assignment/eval/sr_lka/test1/all"
         shared = directory/"query_features"
@@ -178,7 +183,7 @@ def score(bench, dest, native_dir, native_gallery, task, task_gallery, weight, b
             raise ValueError(f"Native query feature identity changed at {a}:{b}")
         nq,tq = normalized_features(part["features"]),normalized_features(task[a:b])
         published = read_json(shard_file(formal/"rankings",a,b,"json"))
-        reference = read_json(shard_file(released/"rankings",a,b,"json")) if bench.split=="val" else None
+        reference = read_json(shard_file(released/"rankings",a,b,"json")) if bench.split=="val" and released is not None else None
         results = [None]*len(rows)
         for c in dict.fromkeys(q.category for q in rows):
             ixs = [i for i,q in enumerate(rows) if q.category==c]
@@ -197,7 +202,7 @@ def score(bench, dest, native_dir, native_gallery, task, task_gallery, weight, b
 
 def native_inputs(args, bench, weights, manifest, rank, world, device):
     native = native_stage(args)
-    if (native/"adapter.pt").is_file():
+    if (native/"adapter.pt").is_file() and digest_file(native/"adapter.pt") == manifest["files"]["adapter.pt"]:
         result = prepare_native(args,bench,native,rank,world,device)
     else:
         # A deployment with only the portable checkpoint uses the same official evaluator and microbatch size.
@@ -236,11 +241,13 @@ def dino_images(args, bench, images, settings, rank, world, device):
     if any(cfg[k]!=v for k,v in settings.items()):
         raise ValueError("DINO model, preprocessing, precision or microbatch differs from training")
     stub = SimpleNamespace(bench=bench,names=list(bench.image_paths),images=images)
-    return load_dino(args,bench.split,stub)
+    return load_dino(args,bench.split,stub,trained_config=settings)
 
 
 @torch.inference_mode()
 def run(args, rank, world, device):
+    if args.weights_only and not (run_root(args,args.dataset)/"train/sr_lka/complete.json").is_file():
+        raise FileNotFoundError("Install the complete dataset-specific dual-readout weight package first")
     weights, manifest = package(args,rank)
     if args.pack_only:
         if rank==0:
@@ -259,13 +266,20 @@ def run(args, rank, world, device):
                                                      torch.arange(manifest["train_rows"]),"full_fit")
     if all(v==0 for v in manifest["task_scales"].values()):
         task_gallery = x
-    dest = run_root(args,args.dataset)/"eval/dual_readout"/args.split/"all"
+    original = run_root(args,args.dataset)/"eval/dual_readout"/args.split/"all"
+    dest = original
     released = args.runs/"_checks/platonic_dual_readout"/args.dataset
     setup = dict(dataset=bench.dataset,split=bench.split,mode="dual_readout",protocol=PROTOCOL,
                  scope=scope_signature(bench),native=digest_file(formal/"config.json"),native_queries=query_source,
                  weights=digest_file(weights/"manifest.json"),task=certificate,
                  dino=digest_file(dino_cache(args,bench.split).parent/"complete.json"),code=digest_file(Path(__file__)))
-    if bench.split=="val":
+    if args.weights_only:
+        dest = original.with_name("from_weights")
+        released = None
+    elif (original/"config.json").is_file() and read_json(original/"config.json")["code"] != setup["code"]:
+        # Keep previously certified rankings and their real source signature untouched.
+        dest = original.with_name("replay")
+    if bench.split=="val" and released is not None:
         setup["published"]=digest_file(released/"summary.json")
         baseline = read_json(released/"summary.json")
         if (baseline["queries"] != VAL_ROWS[bench.dataset] or len(refs)!=baseline["queries"]
@@ -283,20 +297,31 @@ def run(args, rank, world, device):
               batch,formal,released,rank,world)
         if rank!=0:
             return
+        prior = None
+        if original != dest and (original/"complete.json").is_file():
+            history = read_json(original/"config.json")
+            if all(history[k] == setup[k] for k in ("dataset","split","protocol","scope","weights")):
+                prior = original
         records = []
         for a,b in shards(len(refs),batch):
             part = read_json(shard_file(dest/"rankings",a,b,"json"))
             if [r["key"] for r in part] != [q.key for q in bench.queries[a:b]]:
                 raise ValueError(f"Incomplete fused ranking shard at row {a}")
-            if bench.split=="val" and part != read_json(shard_file(released/"rankings",a,b,"json"))["fused"]:
+            if bench.split=="val" and released is not None and part != read_json(shard_file(released/"rankings",a,b,"json"))["fused"]:
                 raise ValueError(f"Published fused validation records differ at {a}:{b}")
+            if prior is not None and part != read_json(shard_file(prior/"rankings",a,b,"json")):
+                raise ValueError(f"Original same-weight records differ at {a}:{b}")
             records.extend(part)
         summary = dict(scope=setup["scope"],queries=len(records),task_weight=manifest["task_weight"],terminal=certificate)
+        if prior is not None:
+            summary.update(original_exact_rows=len(records),original_config=digest_file(prior/"config.json"))
         if bench.split=="val":
             metrics = summarize(bench.dataset,records)["metrics"]
-            if metrics!=baseline["metrics"]["fused"]:
-                raise ValueError("The validation metrics differ from the published fused readout")
-            summary.update(exact_rows=len(records),metrics=metrics)
+            if released is not None:
+                if metrics!=baseline["metrics"]["fused"]:
+                    raise ValueError("The validation metrics differ from the published fused readout")
+                summary["exact_rows"] = len(records)
+            summary["metrics"] = metrics
         else:
             report = {k:context[k] for k in ("dataset","split","partial","protocol","scope_sha256","queries")}
             report["method_label"] = "SR-LKA dual readout"
@@ -316,10 +341,13 @@ if __name__ == "__main__":
     cli.add_argument("--dino-model",type=Path,default=Path("../DINO/dinov3-vitl16-pretrain-lvd1689m"))
     cli.add_argument("--workers",type=int,default=4)
     cli.add_argument("--pack-only",action="store_true")
+    cli.add_argument("--weights-only",action="store_true",help="Evaluate val with an installed package and original images.")
     cli.add_argument("--clean",action="store_true",help="Rebuild this split's fused rankings and exports.")
     cli.set_defaults(native_batch=8,clean_queries=False)
     args = cli.parse_args()
     if args.workers<0 or (args.dataset=="fashioniq" and args.split=="test1"):
         cli.error("Blind test1 is available for CIRR; workers must be nonnegative")
+    if args.weights_only and (args.split != "val" or args.pack_only):
+        cli.error("--weights-only accepts a labeled val split and an installed weight package")
     with distributed() as setup:
         run(args,*setup)

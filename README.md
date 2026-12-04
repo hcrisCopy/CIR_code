@@ -140,20 +140,38 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 单卡把进程数改为 1，保持全局 batch 为 32。FashionIQ 显存紧张时也可加 `--checkpoint-decoder`。开启重算后若仍超显存，把 `--encoder-microbatch` 从 4 调到 2。
 
-### 3. 训练 SR-LKA
+### 3. 训练与评测 SR-LKA（短指令版）
 
-参考图与修改文字一起输入冻结的 Qwen，从语言主干第 14、28 层读取修改词；修改文字再单独编码一次。每张训练图单独输入 Qwen，取语言主干最后一个有效 token 的归一化向量，作为整图向量。在这些向量上拟合 128 个主方向并白化。检索头利用参考图和修改文字预测目标图在这 128 个方向上的坐标，用它给符合修改要求的候选图加分。验证和测试都使用训练时拟合的坐标系。
+同一张参考图与同一句修改文字交给冻结的 Qwen。默认指令和详细的检索指令各产生一路分数，两路都读取语言主干第 14、28 层的修改词，详细指令这一路还使用 Qwen 和 DINOv3 的单图向量。短指令版再让 Qwen 用一句简短的检索指令读一遍，只取最后一个有效 token 的向量，修正详细指令对候选图整体外观的打分。两处融合权重均由训练集留出的参考图确定，两库共用同一套训练流程。
+
+**已有权重，直接评测。** 在 `CIR_code/` 下运行。准备原始数据、`../Qwen/Qwen3-VL-Embedding-2B/`、`../DINO/dinov3-vitl16-pretrain-lvd1689m/`，以及对应数据集的完整权重目录 `../CIR_data/runs/<dataset>/sr_lka_short_readout/train/sr_lka/`。迁移到另一台机器时复制整个权重目录，里面也包含逐条验证排名的核对记录。
 
 ```bash
-python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.train_location \
-  --dataset fashioniq --variant native --run sr_lka_native_location --limit 0 \
-  --epochs 12 --global-batch 256 --cache-batch-size 4 --rank 64 --width 128 \
-  --beta 0.1 --weight 0.1 --lr 0.0003 --temperature 0.05
+python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.short_inference \
+  --dataset fashioniq --split val --runs ../CIR_data/runs
+
+python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.short_inference \
+  --dataset cirr --split val --runs ../CIR_data/runs
+
+python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.short_inference \
+  --dataset cirr --split test1 --runs ../CIR_data/runs
 ```
 
-CIRR 把 `--dataset` 改为 `cirr`。默认依次训练双层逐词头、纯文字与图文共同打分的头、目标位置预测头，每阶段 12 轮，都用训练图库对比损失。再次执行会复用已完成的阶段和缓存。权重与最后阶段的损失曲线在 `../CIR_data/runs/<dataset>/sr_lka_native_location/train/sr_lka/`。
+结果在 `../CIR_data/runs/<dataset>/sr_lka_short_readout/eval/short_readout/`。验证指标在 `val/all/complete.json`。CIRR 盲测的 `test1/all/recall.json` 和 `test1/all/recall_subset.json` 分别提交到官网的全库和组内检索入口。
 
-用第 4 节从原图复评，FashionIQ val 的 (R@10 + R@50)/2 为 **67.14**，CIRR val 的 (R@5 + Rs@1)/2 为 **74.84**。与双层逐词版相比，分别提高 **1.91** 和 **3.29** 个百分点。
+| 已归档权重的原图验证结果 | 查询数 | 指标 |
+| --- | ---: | --- |
+| FashionIQ val | 6,016 | R@10 **59.00**，R@50 **79.30**，两者均值 **69.15** |
+| CIRR val | 4,181 | R@1 **51.38**，R@5 **82.13**，Rs@1 **76.70**，后两项均值 **79.42** |
+
+**从头训练。** 准备上述两个冻结模型和原始数据，以下命令会抽取缓存、训练检索头、校准两处融合权重、打包并复核原图验证排名。重新运行会复用缓存和断点。单卡把 `--gpus 2` 改为 `--gpus 1`。
+
+```bash
+python -m sr_lka.train_readout --dataset fashioniq --method short --gpus 2 --runs ../CIR_data/runs
+python -m sr_lka.train_readout --dataset cirr --method short --gpus 2 --runs ../CIR_data/runs
+```
+
+短指令的训练校准曲线在 `<runs>/_checks/platonic_short_readout/<dataset>/calibration.png`。需要对照上一版双读模型时，训练参数改为 `--method dual`，验证模块改为 `sr_lka.platonic.dual_inference` 并加 `--weights-only`。第 4 节单独评测默认指令头。
 
 ### 4. 评测 SR-LKA
 

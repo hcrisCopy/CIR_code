@@ -51,6 +51,8 @@ class TargetObjective(GalleryObjective):
 
 
 def token_inputs(args, data, split):
+    if getattr(args, "dual_inputs", None) is not None:
+        return args.dual_inputs.training_tokens(data, split)
     stub = SimpleNamespace(replay=SimpleNamespace(bench=data.bench, names=data.names), coords=data.refs)
     return inputs(args, stub, split)
 

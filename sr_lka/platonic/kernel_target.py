@@ -35,6 +35,8 @@ class Frozen:
 
 
 def load_frozen(args, split, device):
+    if getattr(args, "dual_inputs", None) is not None:
+        return args.dual_inputs.load(split, device)
     bench = load_split(args.data_root, args.dataset, split, show_progress=False)
     main = args.runs / args.dataset / "main"
     stamp = read_json(args.runs / args.dataset / "sr_lka_tokens/train/sr_lka/config.json")

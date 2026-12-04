@@ -96,7 +96,7 @@ def load_native(args, split):
     return NativeInputs(replay, text, coords, query, gallery, location)
 
 
-def load_dino(args, split, replay):
+def load_dino(args, split, replay, *, trained_config=None):
     """Read normalized CLS vectors by image ID; the archive's row order is immaterial."""
     path = dino_cache(args, split)
     config = read_json(path.parent / "config.json")
@@ -106,7 +106,7 @@ def load_dino(args, split, replay):
             or complete != {"rows": len(replay.names), "sha256": digest_file(path)}):
         raise ValueError(f"DINO cache identity differs from the published split: {path}")
     if split == "val":
-        train = read_json(dino_cache(args, "train").parent / "config.json")
+        train = trained_config if trained_config is not None else read_json(dino_cache(args, "train").parent / "config.json")
         if any(config[k] != train[k] for k in ("model", "source", "precision", "packages")):
             raise ValueError("The DINO extractor or checkpoint differs across train and val")
     data = load_tensor(path)
