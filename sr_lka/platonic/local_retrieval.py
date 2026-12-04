@@ -40,7 +40,9 @@ from sr_lka.features import load_tensor
 
 
 TEMPERATURES = (0.05, 0.08, 0.2, 0.5, 1.0)
-ARMS = tuple(f"local{int(t * 100):02d}" for t in TEMPERATURES) + ("local_swap", "pooled")
+MIXES = (0.2, 0.5, 1.0, 2.0)
+ARMS = (tuple(f"local{int(t * 100):02d}" for t in TEMPERATURES)
+        + ("local_swap", "pooled") + tuple(f"mix{int(m * 10)}" for m in MIXES))
 # A soft maximum needs a finite temperature; 1.0 is deliberately too flat to be a
 # maximum and therefore reports how much of the score is just "average similarity".
 DECADES = 4
@@ -220,8 +222,17 @@ def run(args, device, rank):
                 # query by its word count and make the pooled arm incomparable.
                 center = ((batch * live.unsqueeze(-1)).sum(1)
                           / live.sum(1, keepdim=True).clamp_min(1))
-                views["pooled"] = (pooled @ torch.nn.functional.normalize(
-                    center, dim=-1).T).T
+                content = (pooled @ torch.nn.functional.normalize(center, dim=-1).T).T
+                views["pooled"] = content
+                # The local score answers "is every requested attribute present somewhere",
+                # the content score answers "is this the same item". They live on different
+                # scales across queries, so each is centred against its own candidate set
+                # before the mix; a single global weight cannot serve 6,000 queries.
+                local = views[f"local{int(TEMPERATURES[1] * 100):02d}"]
+                zc = (content - content.mean(1, keepdim=True)) / content.std(1, keepdim=True).clamp_min(1e-6)
+                zl = (local - local.mean(1, keepdim=True)) / local.std(1, keepdim=True).clamp_min(1e-6)
+                for lam in MIXES:
+                    views[f"mix{int(lam * 10)}"] = zc + lam * zl
                 for arm, scores in views.items():
                     if tuple(scores.shape) != (len(chunk), len(names)):
                         raise ValueError(f"Arm {arm} produced {tuple(scores.shape)}, "
@@ -266,9 +277,12 @@ def run(args, device, rank):
 
     destination = args.runs / "_checks" / "platonic_local_retrieval" / args.dataset
     destination.mkdir(parents=True, exist_ok=True)
+    # Per-query records are kept so a rank-level fusion can be scanned offline; the
+    # metrics alone cannot tell whether the two evidence types complement or overlap.
+    write_json(destination / "rankings.json", {arm: rows[arm] for arm in ARMS})
     write_json(destination / "summary.json", dict(
         dataset=args.dataset, split=args.split, queries=len(bench.queries),
-        temperatures=list(TEMPERATURES), metrics=report))
+        layer=args.layer, temperatures=list(TEMPERATURES), metrics=report))
     print("written", destination / "summary.json", flush=True)
 
 
