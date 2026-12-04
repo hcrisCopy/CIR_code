@@ -48,6 +48,7 @@ CCA_RANK = 512
 CCA_RIDGE = 2e-2
 TOP = 8
 SUBSPACE = 32
+TRANSFER_RANK = 256
 PEERS = 8
 TOKEN_SAMPLE = 120000
 PERMUTATIONS = 3
@@ -163,21 +164,28 @@ def held_out_canonical(x, y, rows_fit, rows_test):
     return real, torch.stack(null).mean(0)
 
 
-def transfer_r2(source, target, rows_fit, rows_test, ridge=1e-3):
-    """Held-out energy of the target a linear map from the source explains.
+def transfer_r2(source, target, rows_fit, rows_test, rank=TRANSFER_RANK, ridge=1e-3):
+    """Held-out share of the target's leading directions a linear map from the source explains.
 
-    The ridge is relative to the mean in-sample variance of one direction, so it damps
-    the small-variance directions of a deep block without shrinking the dominant ones;
-    anything larger turns the statistic into a report about the ridge constant.
+    The target is reduced to its own top directions before the fit, and the fit itself is
+    ridge regularised with a penalty relative to the mean direction variance. Without the
+    reduction the statistic would report the ratio of fit rows to feature count, because a
+    CIRR half holds fewer images than the block has dimensions.
     """
-    centre = source[rows_fit].mean(0, keepdim=True)
-    x = source[rows_fit] - centre
-    y = target[rows_fit] - target[rows_fit].mean(0, keepdim=True)
+    centre = target[rows_fit].mean(0, keepdim=True)
+    _, _, vt = torch.linalg.svd(target[rows_fit] - centre, full_matrices=False)
+    basis = vt[:min(rank, vt.size(0))].T
+    reduced = (target - centre) @ basis
+    source_centre = source[rows_fit].mean(0, keepdim=True)
+    x = source[rows_fit] - source_centre
+    y = reduced[rows_fit] - reduced[rows_fit].mean(0, keepdim=True)
     gram = x.T @ x
     gram += torch.eye(gram.size(0)) * (ridge * gram.diagonal().mean())
     weight = torch.linalg.solve(gram, x.T @ y)
-    residual = target[rows_test] - (source[rows_test] - centre) @ weight
-    return float(1 - residual.pow(2).sum() / target[rows_test].pow(2).sum())
+    residual = reduced[rows_test] - (source[rows_test] - source_centre) @ weight
+    energy = float(reduced[rows_test].pow(2).sum())
+    explained = float(1 - residual.pow(2).sum() / energy)
+    return explained, energy / float((target[rows_test] - centre).pow(2).sum())
 
 
 def blocks(bench, names):
@@ -292,7 +300,9 @@ def run(args):
               "tokens": int(lengths.sum()), "tokens_per_image": float(lengths.float().mean()),
               "layers": layers, "measurements": {layer: {} for layer in layers}}
 
-    means, dino = {}, _load_dino(args, index, len(names))
+    means = {}
+    loaded = _load_dino(args, index, len(names))
+    dino_rows, dino = loaded if loaded is not None else (None, None)
     for layer in layers:
         centre, within, tiles = moments(directory, layer, lengths)
         means[layer] = centre
@@ -312,12 +322,12 @@ def run(args):
 
     if dino is not None:
         for layer in layers:
-            value = linear_cka(means[layer], dino)
+            value = linear_cka(means[layer][dino_rows], dino)
             report["measurements"][layer]["cka_dino"] = value
             print(f"{args.dataset} CKA(depth {layer}, DINOv3)={value:.4f}", flush=True)
 
     reference = reference_groups(bench)
-    peer = peer_groups(dino, names) if dino is not None else None
+    peer = peer_groups(dino, [names[i] for i in dino_rows.tolist()]) if dino is not None else None
     for layer in layers:
         if reference:
             ratio, members, count = within_over_total(means[layer], index, reference)
@@ -338,14 +348,17 @@ def run(args):
     for first, second in pairs:
         real, null = held_out_canonical(means[first], means[second], rows_a, rows_b)
         angles = principal_angles(means[first], means[second])
-        entry = dict(cka=linear_cka(means[first], means[second]),
+        forward, energy = transfer_r2(means[first], means[second], rows_a, rows_b)
+        backward, _ = transfer_r2(means[second], means[first], rows_a, rows_b)
+        overlap = linear_cka(means[first][dino_rows], means[second][dino_rows]) if dino is not None else None
+        entry = dict(cka=overlap,
                      canonical=[round(float(v), 4) for v in real],
                      canonical_null=[round(float(v), 4) for v in null],
-                     transfer_r2_forward=transfer_r2(means[first], means[second], rows_a, rows_b),
-                     transfer_r2_backward=transfer_r2(means[second], means[first], rows_a, rows_b),
+                     transfer_r2_forward=forward, transfer_r2_target_energy=energy,
+                     transfer_r2_backward=backward,
                      subspace_top=float(angles[:TOP].mean()))
         report["pairs"][f"{first}-{second}"] = entry
-        print(f"{args.dataset} {first}->{second}: CKA={entry['cka']:.4f} "
+        print(f"{args.dataset} {first}->{second}: CKA={overlap if overlap is None else round(overlap, 4)} "
               f"canonical={entry['canonical']} null={entry['canonical_null']} "
               f"R2={entry['transfer_r2_forward']:.3f} reverse={entry['transfer_r2_backward']:.3f} "
               f"top{TOP} subspace={entry['subspace_top']:.3f}", flush=True)
@@ -380,13 +393,14 @@ def _load_dino(args, index, count):
         raise FileNotFoundError(f"No DINO cache at {path}; pass --allow-missing-dino to skip")
     data = load_tensor(path)
     by_name = {name: i for i, name in enumerate(data["ids"])}
-    missing = [name for name in index if name not in by_name]
-    if missing:
-        raise KeyError(f"DINO cache misses {len(missing)} gallery images, first: {missing[0]}")
-    order = torch.tensor([by_name[name] for name in index], dtype=torch.long)
-    if order.numel() != count:
-        raise ValueError(f"DINO cache covers {order.numel()} of {count} gallery images")
-    return data["cls"][order].float()
+    rows = [position for name, position in index.items() if name in by_name]
+    if len(rows) < count:
+        print(f"{args.dataset} DINO cache covers {len(rows)} of {count} gallery images; "
+              f"kernel tests use the intersection", flush=True)
+    order = torch.tensor([by_name[name] for name in index if name in by_name], dtype=torch.long)
+    if order.numel() != len(rows):
+        raise ValueError("DINO row order does not match the intersection")
+    return torch.tensor(rows, dtype=torch.long), data["cls"][order].float()
 
 
 def main():

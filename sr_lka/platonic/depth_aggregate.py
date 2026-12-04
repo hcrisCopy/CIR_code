@@ -31,19 +31,23 @@ from data import load_split
 from metrics import rank_query, summarize
 from runtime import distributed, write_json
 from sr_lka.features import load_tensor
-from sr_lka.platonic.local_retrieval import (TEMPERATURES, _reduce, load_words, read_baseline,
-                                             segment_soft_max)
+from sr_lka.platonic.local_retrieval import (_reduce, load_words, read_baseline, segment_soft_max)
 
 
 GALLERY_BLOCK = 512
+# 0.08 is the temperature the single-depth runs used, so the depth arms stay comparable.
+DEPTH_TEMPERATURE = 0.08
+# Every combination is scanned on a sharper grid than the single-depth runs, because the
+# depth average narrows the similarity spread and the best single-depth temperature was
+# already at the sharp end of the old grid.
+TEMPERATURES = (0.02, 0.03, 0.05, 0.08, 0.2)
 
 
 def arms(layers):
     """Arm names, grouped by the reduction they apply across depth."""
     return ([f"depth{layer}" for layer in layers]
             + [f"mean{int(t * 100):02d}" for t in TEMPERATURES]
-            + [f"max{int(t * 100):02d}" for t in TEMPERATURES]
-            + ["pooled"])
+            + [f"max{int(t * 100):02d}" for t in TEMPERATURES])
 
 
 def open_fields(runs, dataset, split, names, layer):
@@ -69,15 +73,6 @@ def gather(tiles, starts, lengths):
     return torch.cat(pieces), torch.tensor([0] + list(np.cumsum(lengths.tolist())), dtype=torch.long)
 
 
-def token_mean(flat, boundaries):
-    """Per-image mean token, normalised, used by the pooled reference arm."""
-    out = torch.zeros(len(boundaries) - 1, flat.size(1), device=flat.device)
-    out.index_add_(0, torch.repeat_interleave(
-        torch.arange(len(boundaries) - 1, device=flat.device), boundaries[1:] - boundaries[:-1]), flat)
-    out /= (boundaries[1:] - boundaries[:-1]).unsqueeze(1)
-    return F.normalize(out, dim=-1)
-
-
 def run(args, device):
     bench = load_split(args.data_root, args.dataset, args.split)
     if args.limit:
@@ -96,7 +91,6 @@ def run(args, device):
     names_arms = arms(layers)
     scores = {arm: torch.zeros(len(bench.queries), sum(len(v) for v in bench.galleries.values()),
                                device=device) for arm in names_arms}
-    temperature = TEMPERATURES[1]
     offset = 0
 
     for category, names in bench.galleries.items():
@@ -121,7 +115,6 @@ def run(args, device):
                 fields[layer] = F.normalize(flat.to(device, non_blocking=True).float(), dim=-1)
                 del flat
             boundaries = counts.to(device)
-            pooled = token_mean(fields[layers[-1]], boundaries.to(fields[layers[-1]].device))
             with torch.no_grad():
                 for start in tqdm(range(0, len(local), args.batch_size),
                                   desc=f"{args.dataset} {category} [{block}:{stop}]", leave=False):
@@ -134,7 +127,7 @@ def run(args, device):
                     views = {}
                     for layer in layers:
                         views[f"depth{layer}"] = _reduce(
-                            segment_soft_max(evidence[layer], boundaries, temperature),
+                            segment_soft_max(evidence[layer], boundaries, DEPTH_TEMPERATURE),
                             owner, len(chunk))
                     del evidence
                     for t in TEMPERATURES:
@@ -142,9 +135,6 @@ def run(args, device):
                             segment_soft_max(mean_field, boundaries, t), owner, len(chunk))
                         views[f"max{int(t * 100):02d}"] = _reduce(
                             segment_soft_max(max_field, boundaries, t), owner, len(chunk))
-                    centre = words[chunk].masked_fill(~live[..., None], 0).sum(1)
-                    centre = centre / live.sum(1, keepdim=True).clamp_min(1)
-                    views["pooled"] = (pooled @ F.normalize(centre, dim=-1).T).T
                     for arm, values in views.items():
                         if tuple(values.shape) != (len(chunk), stop - block):
                             raise ValueError(f"Arm {arm} produced {tuple(values.shape)}")
