@@ -164,9 +164,12 @@ python -m sr_lka.platonic.train_part_chart --dataset "$ds" --geometry shared --s
 python -m sr_lka.platonic.edit_correspondence --dataset "$ds" --limit 0 --epochs 8
 python -m sr_lka.platonic.grounded_readout --dataset "$ds" --split train --limit 0 --epochs 6
 python -m sr_lka.platonic.grounded_readout --dataset "$ds" --split val --limit 0 --epochs 6
+python -m sr_lka.experiments.edit_intervention --dataset "$ds" --samples 192 --batch 8
 ```
 
 定位结果在 `../CIR_data/runs/<数据集>/sr_lka_edit_correspondence/all/selector/`，检索结果在同库的 `sr_lka_grounded_readout/all/eval/`。完整 val 主指标为 **65.64 / 74.04**，相同预算只读全局与词为 **65.79 / 74.71**。
+
+最后一条命令在训练留出参考图上逐块抹平纹理，测量两条指令选对各自目标所依赖的位置。配对间隔和逐图结果在同库的 `sr_lka_edit_intervention/held-192/`。
 
 </details>
 
