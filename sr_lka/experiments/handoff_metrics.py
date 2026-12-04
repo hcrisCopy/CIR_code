@@ -55,7 +55,7 @@ def collect(roots, runs, scopes):
                 if b'"global_rank"' not in prefix or b'"category"' not in prefix:
                     continue
                 for branch,rows in rank_lists(read_json(item)):
-                    if re.fullmatch(r"\d+(?:[-_]\d+)?\.json",name):
+                    if re.fullmatch(r"(?:(?:dress|shirt|toptee|cirr)[-_])?\d+(?:[-_]\d+)?\.json",name):
                         groups[branch].extend(rows)
                     else:
                         add(item,branch,rows)
@@ -63,6 +63,18 @@ def collect(roots, runs, scopes):
                 if rows:
                     add(path,branch,rows)
     return results
+
+
+def archived_reports(runs, signatures):
+    found = {}
+    for ds, scope in signatures.items():
+        for path in sorted((runs/"archive/math_1203"/ds).glob("*/eval/*/val/all/metrics.json")):
+            item = read_json(path)
+            if item.get("dataset")!=ds or item.get("split")!="val" or item.get("scope_sha256")!=scope or item.get("partial"):
+                continue
+            found[str(path.relative_to(runs))] = dict(dataset=ds, split="val", queries=item["queries"],
+                metrics=item["metrics"], categories=item.get("categories",{}), method=item.get("method_label"))
+    return found
 
 
 def run(args):
@@ -82,7 +94,8 @@ def run(args):
         if receipt.get("dataset")=="cirr" and receipt.get("split")=="test1" and receipt.get("queries")==4148 and not receipt.get("partial"):
             official[str(path.relative_to(runs))] = receipt
     dest = runs/"_checks/handoff/verified_metrics.json"
-    write_json(dest,dict(validation_scopes=signatures,ranked=ranked,official=official))
+    reported = archived_reports(runs,signatures)
+    write_json(dest,dict(validation_scopes=signatures,ranked=ranked,reported=reported,official=official))
     print(f"{len(ranked)} complete ranking sources; {len(official)} official test receipts; {dest}",flush=True)
 
 
