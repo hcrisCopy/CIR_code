@@ -177,9 +177,10 @@ python -m sr_lka.experiments.edit_intervention --dataset "$ds" --samples 192 --b
 python -m sr_lka.experiments.visual_graph_readout --dataset "$ds" --samples 192 --groups 3
 python -m sr_lka.platonic.reference_preservation --dataset "$ds" --split train --limit 0 --epochs 6
 python -m sr_lka.platonic.reference_preservation --dataset "$ds" --split val --limit 0 --epochs 6
+python -m sr_lka.experiments.paired_source_swap --dataset "$ds" --samples 192
 ```
 
-干预结果在同库的 `sr_lka_visual_graph/held-192/`。训练曲线、消融和完整排名在 `sr_lka_reference_preservation/all/`。
+干预结果在同库的 `sr_lka_visual_graph/held-192/`。训练曲线、消融和完整排名在 `sr_lka_reference_preservation/all/`。最后一条命令交叉互换两张参考图和两条相似指令，配对与自然负例对照在 `sr_lka_paired_source_swap/held-192/`。
 
 </details>
 
