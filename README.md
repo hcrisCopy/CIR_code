@@ -151,6 +151,23 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 #### 两个冻结模型是否看到了相同的部件
 
+<details>
+<summary>复现 2B 末层注意力与 DINOv3 对应部位对照</summary>
+
+沿用本节的训练与验证缓存，在两个终端分别设置 `ds=fashioniq`、`CUDA_VISIBLE_DEVICES=0` 和 `ds=cirr`、`CUDA_VISIBLE_DEVICES=1`，导出显卡变量后运行。
+
+```bash
+python -m sr_lka.platonic.dense_parts --dataset "$ds"
+python -m sr_lka.platonic.attention_binding --dataset "$ds"
+python -m sr_lka.platonic.eval_attention_binding --dataset "$ds"
+python -m sr_lka.platonic.attention_influence --dataset "$ds"
+python -m sr_lka.platonic.attention_mass --dataset "$ds"
+```
+
+第三条对完整验证图库排序。最后两条在留出参考图上分别检验检索方向、关注整张图与关注具体部位的贡献。结果在 `../CIR_data/runs/<数据集>/sr_lka_attention_binding/fit-2048-held-256/`。名称含 `label_aware` 的对照使用正确目标，只供诊断。
+
+</details>
+
 用柏拉图式表征假说检验同一张图内的局部关系。Qwen 与 DINOv3 分别计算图块关系，取两者都支持的空间方向，为每张候选图建立局部切空间。检索时根据参考图和修改文字在候选切空间内移动，用一个余弦排序。需要本节的两库训练特征及下方的 `paired_patch_grid` 参考图和图库缓存。
 
 ```bash
