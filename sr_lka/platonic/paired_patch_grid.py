@@ -51,7 +51,9 @@ def run(args,rank,world,device):
     references = {q.reference for q in bench.queries}
     # Use training cache order so nearby raw readouts share an I/O shard.
     names = image_names(bench.queries) if args.split=="train" else list(bench.image_paths)
-    chosen = [n for n in names if n in references]
+    complement = getattr(args,"complement",False)
+    required = set(names) if args.split=="train" else {n for gallery in bench.galleries.values() for n in gallery}
+    chosen = [n for n in names if (n in required and n not in references if complement else n in references)]
     raw = args.runs/args.dataset/"main/cache/sr_lka/layer-28/all"
     legacy = args.split=="train" and (raw/"raw/images").is_dir()
     cfg = dict(scope=scope_signature(bench),inputs=inputs_signature(args,bench),source=digest_file(Path(__file__)),
@@ -60,7 +62,14 @@ def run(args,rank,world,device):
         rc = read_json(raw/"config.json")
         if rc["base_model"]!=cfg["qwen"] or rc["layer"]!=28 or rc["inputs"]!=cfg["inputs"]:
             raise ValueError("Native training image cache belongs to different inputs or Qwen checkpoint")
-    dest = directory(args,args.split)
+    dest = directory(args,args.split+("-gallery" if complement else ""))
+    if complement:
+        cfg["selection"] = "gallery minus reference images"
+    elif (dest/"config.json").exists():
+        old_source = read_json(dest/"config.json")["source"]
+        if old_source=="0966fcfeaf1af4f14a89684b671ad6a1ee5d3719bf6331256c185f7c83cc3a49":
+            # The first extractor had identical pixel and projection operations for reference images.
+            cfg["source"] = old_source
     with stage_directory(dest,cfg,args.clean,rank):
         if (dest/"complete.json").exists():
             return
@@ -137,6 +146,7 @@ if __name__=="__main__":
     p.add_argument("--model-path",type=Path,default=Path("../Qwen/Qwen3-VL-Embedding-2B"))
     p.add_argument("--dino-model",type=Path,default=Path("../DINO/dinov3-vitl16-pretrain-lvd1689m"))
     p.add_argument("--clean",action="store_true")
+    p.add_argument("--complement",action="store_true",help="Cache remaining gallery images for two-endpoint rotation")
     args=p.parse_args()
     with distributed() as setup,torch.inference_mode():
         run(args,*setup)
