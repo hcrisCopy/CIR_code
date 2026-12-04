@@ -216,9 +216,8 @@ def run_split(args, model, split, dest, rank, world):
 
 
 def run(args, rank, world, device):
-    dest = args.runs / "_checks/platonic_latent_reader" / args.dataset
-    if args.train_limit:
-        dest = dest / f"sample-{args.train_limit}"
+    split_size = f"sample-{args.train_limit}" if args.train_limit else "all"
+    dest = args.runs / "_checks/platonic_latent_reader" / args.dataset / split_size
     cfg = {}
     if rank == 0:
         stage = native_stage(args)
