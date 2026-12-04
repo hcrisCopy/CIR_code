@@ -142,6 +142,19 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 ### 3. 训练与评测 SR-LKA
 
+#### 两个冻结模型是否看到了相同的部件
+
+用柏拉图式表征假说检验同一张图内的局部关系。Qwen 与 DINOv3 分别计算图块关系，取两者都支持的空间方向，为每张候选图建立局部切空间。检索时根据参考图和修改文字在候选切空间内移动，用一个余弦排序。需要本节的两库训练特征及下方的 `paired_patch_grid` 参考图和图库缓存。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+ds=fashioniq
+python -m sr_lka.platonic.train_part_chart --dataset "$ds" --geometry shared --stage train --epochs 6 --limit 0
+python -m sr_lka.platonic.train_part_chart --dataset "$ds" --geometry shared --stage val --epochs 6 --limit 0
+```
+
+另一终端将数据集改为 `cirr`、GPU 改为 1。验证指标、图内子空间重叠度和换指令对照在 `../CIR_data/runs/<训练库>/sr_lka_shared_parts/all/eval/<验证库>/`。验证命令加 `--source <训练库> --arms aligned` 可测冻结迁移。两库完整 val 主指标为 **61.95 / 74.75**，低于本节原检索头 **69.15 / 79.42**。
+
 #### DINOv3 局部旋转实验
 
 把 Qwen 和 DINOv3 冻结图块放到同一张 7×7 网格。用训练图对齐同位置的特征，学习指令对哪些图块施加多大的旋转。训练时让旋转后的参考图预测真实目标图的局部二阶矩。检索时，查询和候选图各生成一个 2,048 维向量，只算一次余弦。下方保留当前最好成绩的复现入口。
