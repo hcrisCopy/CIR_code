@@ -63,7 +63,7 @@ def inverse_sqrt(x):
 
 def fit_axes(native, dino, pairs, weights, width):
     # Regularized CCA as whitened cross-covariance SVD, with a training reference as the unit of weight.
-    # https://arxiv.org/abs/1602.01016
+    # https://proceedings.mlr.press/v28/andrew13.html
     words, images = sources(native, dino)
     wb = [tuple(v.cpu() for v in whiten(x, width)) for x in words]
     ib = [tuple(v.cpu() for v in whiten(x, width)) for x in images]
