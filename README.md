@@ -26,7 +26,13 @@ python -m pip install -r requirements.txt
 hf download Qwen/Qwen3-VL-Embedding-2B --local-dir ../Qwen/Qwen3-VL-Embedding-2B
 ```
 
-复现第 3 节的候选核验和目标描述实验时，额外下载两个冻结模型。
+第 3 节还需要 DINOv3 权重。首次部署且已获得模型访问权限时，运行以下命令。
+
+```bash
+hf download facebook/dinov3-vitl16-pretrain-lvd1689m --local-dir ../DINO/dinov3-vitl16-pretrain-lvd1689m
+```
+
+仅复现历史候选核验和目标描述实验时，额外下载以下两个模型。
 
 ```bash
 hf download Qwen/Qwen3-VL-Reranker-2B --local-dir ../Qwen/Qwen3-VL-Reranker-2B
@@ -147,203 +153,28 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate.py \
 
 单卡把进程数改为 1，保持全局 batch 为 32。FashionIQ 显存紧张时也可加 `--checkpoint-decoder`。开启重算后若仍超显存，把 `--encoder-microbatch` 从 4 调到 2。
 
-### 3. 训练与评测 SR-LKA
+### 3. 训练与评测 SR-LKA（短指令版）
 
-#### 两个冻结模型是否看到了相同的部件
+这是两库均有正式成绩的最佳 SR-LKA 版本。冻结 Qwen3-VL-Embedding-2B 和 DINOv3-L/16，分别在两库训练检索头。归档权重在 FashionIQ val 的宏 R@10 / R@50 为 **59.00 / 79.30**，CIRR val 的 Avg 为 **79.42**，CIRR 官方 test1 的 Avg 为 **78.362**。
 
-<details>
-<summary>复现 2B 末层注意力与 DINOv3 对应部位对照</summary>
-
-沿用本节的训练与验证缓存，在两个终端分别设置 `ds=fashioniq`、`CUDA_VISIBLE_DEVICES=0` 和 `ds=cirr`、`CUDA_VISIBLE_DEVICES=1`，导出显卡变量后运行。
+**直接评测。** 在 `CIR_code/` 运行。准备原始数据、上面两个主干的权重，以及对应数据集的完整权重目录 `../CIR_data/runs/<dataset>/sr_lka_short_readout/train/sr_lka/`。以下命令依次评测两个验证集，并生成 CIRR 盲测提交文件。
 
 ```bash
-python -m sr_lka.platonic.dense_parts --dataset "$ds"
-python -m sr_lka.platonic.attention_binding --dataset "$ds"
-python -m sr_lka.platonic.eval_attention_binding --dataset "$ds"
-python -m sr_lka.platonic.attention_influence --dataset "$ds"
-python -m sr_lka.platonic.attention_mass --dataset "$ds"
+python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.short_inference --dataset fashioniq --split val --runs ../CIR_data/runs
+python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.short_inference --dataset cirr --split val --runs ../CIR_data/runs
+python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.short_inference --dataset cirr --split test1 --runs ../CIR_data/runs
 ```
 
-第三条对完整验证图库排序。最后两条在留出参考图上分别检验检索方向、关注整张图与关注具体部位的贡献。结果在 `../CIR_data/runs/<数据集>/sr_lka_attention_binding/fit-2048-held-256/`。名称含 `label_aware` 的对照使用正确目标，只供诊断。
+结果在 `../CIR_data/runs/<dataset>/sr_lka_short_readout/eval/short_readout/`。验证指标见 `val/all/complete.json`。CIRR 的 `test1/all/recall.json` 和 `recall_subset.json` 分别用于官网全库和组内评测。
 
-</details>
-
-用柏拉图式表征假说检验同一张图内的局部关系。Qwen 与 DINOv3 分别计算图块关系，取两者都支持的空间方向，为每张候选图建立局部切空间。检索时根据参考图和修改文字在候选切空间内移动，用一个余弦排序。需要本节的两库训练特征及下方的 `paired_patch_grid` 参考图和图库缓存。
-
-```bash
-export CUDA_VISIBLE_DEVICES=0
-ds=fashioniq
-python -m sr_lka.platonic.train_part_chart --dataset "$ds" --geometry shared --stage train --epochs 6 --limit 0
-python -m sr_lka.platonic.train_part_chart --dataset "$ds" --geometry shared --stage val --epochs 6 --limit 0
-```
-
-另一终端将数据集改为 `cirr`、GPU 改为 1。验证指标、图内子空间重叠度和换指令对照在 `../CIR_data/runs/<训练库>/sr_lka_shared_parts/all/eval/<验证库>/`。验证命令加 `--source <训练库> --arms aligned` 可测冻结迁移。两库完整 val 主指标为 **61.95 / 74.75**，低于本节原检索头 **69.15 / 79.42**。
-
-<details>
-<summary>用同一参考图的两个真实目标训练词定位器</summary>
-
-沿用上方的 `ds` 和显卡设置。训练定位器时分别在两个冻结模型中测图块的参考图→目标图→参考图往返对应，真实目标只用于产生监督。检索时输入参考图和原指令，图库每张图保留一个向量。
-
-```bash
-python -m sr_lka.platonic.edit_correspondence --dataset "$ds" --limit 0 --epochs 8
-python -m sr_lka.platonic.grounded_readout --dataset "$ds" --split train --limit 0 --epochs 6
-python -m sr_lka.platonic.grounded_readout --dataset "$ds" --split val --limit 0 --epochs 6
-python -m sr_lka.experiments.edit_intervention --dataset "$ds" --samples 192 --batch 8
-```
-
-定位结果在 `../CIR_data/runs/<数据集>/sr_lka_edit_correspondence/all/selector/`，检索结果在同库的 `sr_lka_grounded_readout/all/eval/`。完整 val 主指标为 **65.64 / 74.04**，相同预算只读全局与词为 **65.79 / 74.71**。
-
-最后一条命令在训练留出参考图上逐块抹平纹理，测量两条指令选对各自目标所依赖的位置。配对间隔和逐图结果在同库的 `sr_lka_edit_intervention/held-192/`。
-
-在相似编辑指令下检验参考图的作用，两个库使用同一组参数。先测量冻结模型对共享视觉结构的响应，再训练单向量检索头、评测完整 val 并检查配对难度。
-
-```bash
-python -m sr_lka.experiments.visual_graph_readout --dataset "$ds" --samples 192 --groups 3
-python -m sr_lka.platonic.reference_preservation --dataset "$ds" --split train --limit 0 --epochs 6
-python -m sr_lka.platonic.reference_preservation --dataset "$ds" --split val --limit 0 --epochs 6
-python -m sr_lka.experiments.paired_source_swap --dataset "$ds" --samples 192
-```
-
-干预结果在同库的 `sr_lka_visual_graph/held-192/`。训练曲线、消融和完整排名在 `sr_lka_reference_preservation/all/`。最后一条命令交叉互换两张参考图和两条相似指令，配对与自然负例对照在 `sr_lka_paired_source_swap/held-192/`。
-
-</details>
-
-<details>
-<summary>检验定位到的部位是否改变检索结果</summary>
-
-沿用上面的 GPU 和 `ds`。先从训练集留出查询生成匿名图册，每条展示参考图、编辑指令和两个自然召回的候选。原始盲读记录在 `../CIR_data/runs/<数据集>/sr_lka_candidate_witness/held-24/blind_review.json`。
-
-```bash
-python -m sr_lka.experiments.candidate_witness --dataset "$ds" --samples 24 --mode sheets
-python -m sr_lka.experiments.candidate_witness --dataset "$ds" --samples 24 --mode verify
-python -m sr_lka.experiments.witness_transport --dataset "$ds" --samples 24
-python -m sr_lka.experiments.attribute_exchange --dataset "$ds" --samples 24
-python -m sr_lka.experiments.explicit_verifier --dataset "$ds" --samples 24
-```
-
-后三条读取盲读记录，分别测跨图部位对应误差、交换候选局部颜色或纹理后的偏好变化，以及调换左右顺序后的语义判断。结果保存在同一个 `held-24/` 目录。
-
-如需复核 DINO 分辨率，运行 `python -m sr_lka.experiments.native_part_resolution --dataset "$ds" --samples 24`。同一组盲标框下的 7×7、14×14 和 28×28 对应误差在 `held-24/native_resolution/`。
-
-用同一参考图的两个真实编辑目标互换对应部位，训练轻量读出预测换图前后的向量差。权重和独立图像上的审计结果在 `../CIR_data/runs/<数据集>/sr_lka_part_exchange/`。
-
-```bash
-python -m sr_lka.platonic.part_exchange --dataset "$ds" --fit 256 --held 64 --rank 32
-python -m sr_lka.platonic.exchange_readout --dataset "$ds" --split train --epochs 4 --limit 0
-python -m sr_lka.platonic.exchange_readout --dataset "$ds" --split val --epochs 4 --limit 0
-```
-
-后两条只沿实测交换产生的方向更新原检索头的查询向量。整库指标、训练曲线及对照在同库的 `sr_lka_exchange_readout/all/`。
-
-下列对照先诊断真实漏检离榜单边界有多远，再用训练集上越过自然竞争图所需的最小改动监督查询。结果在同库的 `sr_lka_exchange_readout/all/boundary/` 和 `sr_lka_minimum_edit/all/`。
-
-```bash
-python -m sr_lka.experiments.exchange_boundary --dataset "$ds"
-python -m sr_lka.platonic.minimum_edit --dataset "$ds" --split train --epochs 4 --limit 0
-python -m sr_lka.platonic.minimum_edit --dataset "$ds" --split val --epochs 4 --limit 0
-```
-
-图库侧检验遮住哪个部位会改变候选向量。查询侧检验把原指令和参考图写成目标描述后，淡化被替换的部位能否提高目标排名。
-
-```bash
-python -m sr_lka.experiments.transported_views --dataset "$ds" --samples 64 --depth 64 --batch 16
-python -m sr_lka.experiments.candidate_response --dataset "$ds" --samples 64 --batch 5
-python -m sr_lka.experiments.corresponding_change --dataset "$ds" --stage prepare --batch 5
-python -m sr_lka.experiments.corresponding_change --dataset "$ds" --stage eval --batch 5
-python -m sr_lka.experiments.target_description --dataset "$ds" --split train --samples 64
-```
-
-候选遮挡响应在同库的 `sr_lka_candidate_response/`，参考图与候选图对应部位的变化及错位对照在 `sr_lka_corresponding_change/`，目标描述与逐查询排名在 `sr_lka_target_description/`。64 条均为训练留出查询。
-
-</details>
-
-#### DINOv3 局部旋转实验
-
-把 Qwen 和 DINOv3 冻结图块放到同一张 7×7 网格。用训练图对齐同位置的特征，学习指令对哪些图块施加多大的旋转。训练时让旋转后的参考图预测真实目标图的局部二阶矩。检索时，查询和候选图各生成一个 2,048 维向量，只算一次余弦。下方保留当前最好成绩的复现入口。
-
-在服务器已有的 SR-LKA 特征缓存下，从 `CIR_code/` 运行。每库占一张卡。另一个终端将 `ds` 改为 `cirr`、GPU 改为 1。
-
-```bash
-export CUDA_VISIBLE_DEVICES=0
-ds=fashioniq
-for split in train val; do
-  python -m sr_lka.platonic.paired_patch_grid --dataset "$ds" --split "$split"
-  python -m sr_lka.platonic.paired_patch_grid --dataset "$ds" --split "$split" --complement
-done
-python -m sr_lka.platonic.train_moment_rotation --dataset "$ds" --split train --epochs 8 --limit 0
-python -m sr_lka.platonic.train_moment_rotation --dataset "$ds" --split val --limit 0
-python -m sr_lka.platonic.eval_moment_readout --dataset "$ds" --mode rotation
-```
-
-训练命令默认同时跑完整模型、打乱同图位置、整图统一转角、只用 Qwen 和取消旋转五种设置。两库均已训练后，给验证命令加 `--source cirr` 或 `--source fashioniq` 可冻结源库权重做迁移。图块缓存位于 `../CIR_data/runs/_checks/paired_patch_grid/`。权重和损失曲线在 `../CIR_data/runs/<源库>/sr_lka_moment_rotation/all/train/`，单向量和原检索头的验证结果分别在同级的 `eval/` 和 `eval_readout/`。
-
-如需复核位置信息的作用，下列实验用横向、纵向及对角分布预测目标图在单位球面上的编辑位移。复用上一步训练集的对齐矩阵。权重及逐查询结果在 `../CIR_data/runs/<源库>/sr_lka_spatial_innovation/all/`。
-
-```bash
-python -m sr_lka.platonic.spatial_innovation --dataset "$ds" --split train --limit 0
-python -m sr_lka.platonic.spatial_innovation --dataset "$ds" --split val --limit 0
-```
-
-两库完整 val 上，二阶矩旋转的单向量结果为 **58.61 / 68.20**（FashionIQ / CIRR）。将空间位移用于第三节原检索头为 **69.00 / 79.35**，原检索头为 **69.15 / 79.42**。
-
-#### 当前最强基线（短指令版）
-
-同一张参考图与同一句修改文字交给冻结的 Qwen。默认指令和详细的检索指令各产生一路分数，两路都读取语言主干第 14、28 层的修改词，详细指令这一路还使用 Qwen 和 DINOv3 的单图向量。短指令版再让 Qwen 用一句简短的检索指令读一遍，只取最后一个有效 token 的向量，修正详细指令对候选图整体外观的打分。两处融合权重均由训练集留出的参考图确定，两库共用同一套训练流程。
-
-**已有权重，直接评测。** 在 `CIR_code/` 下运行。准备原始数据、`../Qwen/Qwen3-VL-Embedding-2B/`、`../DINO/dinov3-vitl16-pretrain-lvd1689m/`，以及对应数据集的完整权重目录 `../CIR_data/runs/<dataset>/sr_lka_short_readout/train/sr_lka/`。迁移到另一台机器时复制整个权重目录，里面也包含逐条验证排名的核对记录。
-
-```bash
-python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.short_inference \
-  --dataset fashioniq --split val --runs ../CIR_data/runs
-
-python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.short_inference \
-  --dataset cirr --split val --runs ../CIR_data/runs
-
-python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.short_inference \
-  --dataset cirr --split test1 --runs ../CIR_data/runs
-```
-
-结果在 `../CIR_data/runs/<dataset>/sr_lka_short_readout/eval/short_readout/`。验证指标在 `val/all/complete.json`。CIRR 盲测的 `test1/all/recall.json` 和 `test1/all/recall_subset.json` 分别提交到官网的全库和组内检索入口。
-
-| 已归档权重的原图验证结果 | 查询数 | 指标 |
-| --- | ---: | --- |
-| FashionIQ val | 6,016 | R@10 **59.00**，R@50 **79.30**，两者均值 **69.15** |
-| CIRR val | 4,181 | R@1 **51.38**，R@5 **82.13**，Rs@1 **76.70**，后两项均值 **79.42** |
-
-**从头训练。** 准备上述两个冻结模型和原始数据，以下命令会抽取缓存、训练检索头、校准两处融合权重、打包并复核原图验证排名。重新运行会复用缓存和断点。单卡把 `--gpus 2` 改为 `--gpus 1`。
+**从头训练。** 已有上述权重可跳过。两条命令分别重建各库的训练缓存、检索头与权重包。单卡把训练的 `--gpus 2` 和评测的 `--nproc_per_node=2` 都改为 1。
 
 ```bash
 python -m sr_lka.train_readout --dataset fashioniq --method short --gpus 2 --runs ../CIR_data/runs
 python -m sr_lka.train_readout --dataset cirr --method short --gpus 2 --runs ../CIR_data/runs
 ```
 
-短指令的训练校准曲线在 `<runs>/_checks/platonic_short_readout/<dataset>/calibration.png`。需要对照上一版双读模型时，训练参数改为 `--method dual`，验证模块改为 `sr_lka.platonic.dual_inference` 并加 `--weights-only`。第 4 节单独评测默认指令头。
-
-<details>
-<summary>DINOv3 稠密特征实验与复核</summary>
-
-两库完整 val 上，短指令版的主指标为 **69.15 / 79.42**（FashionIQ / CIRR）。用修改指令预测目标图块分布得到 **67.87 / 73.62**，用修改词编辑参考图的局部特征再做单向量检索得到 **64.49 / 74.77**。第三节默认使用上面的短指令权重。
-
-以下命令使用实验服务器已有的 SR-LKA 训练缓存、训练留出权重和原生 DINO 图块缓存。每库占一张卡。以 FashionIQ 为例，CIRR 将数据集改为 `cirr`，将 GPU 改为 1。在各自终端运行。
-
-```bash
-export CUDA_VISIBLE_DEVICES=0
-python -m sr_lka.platonic.train_patch_constraints --dataset fashioniq --limit 0
-python -m sr_lka.platonic.eval_patch_constraints --dataset fashioniq --split val
-python -m sr_lka.platonic.train_region_transport --dataset fashioniq --mode dense --epochs 10 --limit 0
-python -m sr_lka.platonic.eval_region_transport --dataset fashioniq --mode dense --split val
-```
-
-第一组的三种对照在 `../CIR_data/runs/<dataset>/sr_lka_patch_constraints/eval/val/all/complete.json`。第二组把两条命令的 `--mode dense` 都换成 `--mode shared`，可检验 Qwen 能预测的局部成分。对应结果在 `sr_lka_region_transport/eval/<mode>/val/all/complete.json`，训练曲线在同一运行目录的 `train/<mode>/reference_holdout/loss.png`。
-
-关系图与跨空间编辑算子只做了训练留出检验。后者使用上面 `dense` 训练得到的视觉词典。两项结果分别在 `../CIR_data/runs/_checks/platonic_graph_edit_probe/<dataset>/all/` 和 `platonic_commuting_edits/<dataset>/all/`。
-
-```bash
-python -m sr_lka.platonic.graph_edit_probe --dataset fashioniq --limit 0
-python -m sr_lka.platonic.commuting_edits --dataset fashioniq --limit 0
-```
-
-</details>
+训练校准曲线在 `../CIR_data/runs/_checks/platonic_short_readout/<dataset>/calibration.png`。历次方法、分项指标和分析目录见项目工作区的 `../CIR_research/record/SR-LKA实验交接.md`。
 
 ### 4. 评测 SR-LKA
 
