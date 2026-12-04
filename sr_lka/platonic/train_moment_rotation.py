@@ -47,7 +47,7 @@ def prepare(args,device):
     original = {n:i for i,n in enumerate(frozen.names)}
     ix = [original[n] for n in names]
     by_name = {n:i for i,n in enumerate(names)}
-    data = SimpleNamespace(bench=bench,names=names,gallery=tuple(x[ix] for x in frozen.gallery),
+    data = SimpleNamespace(bench=bench,names=names,gallery=tuple(x[ix] for x in frozen.gallery),text=frozen.keys[1],
                            refs=torch.tensor([by_name[n] for n in refs],device=device))
     reorder = torch.tensor([lookup[n] for n in names])
     q,d = torch.cat((q1,q2))[reorder].to(device),torch.cat((d1,d2))[reorder].to(device)
