@@ -63,6 +63,15 @@ def evaluate(args, device):
     if not torch.allclose(query.apply(task,slice(None)).to(device),chart(task,predicted),atol=2e-5):
         raise ValueError("Rotation does not recover the learned spherical chart")
 
+    result, records = score_readout(args, data, device, query, candidate)
+    result.update(source=args.source or args.dataset, mode=args.mode, weights=digest_file(path))
+    out = root/"eval_readout"/args.dataset/args.mode
+    write_json(out/"rankings.json",records)
+    write_json(out/"complete.json",result)
+    print(result,flush=True)
+
+
+def score_readout(args, data, device, query, candidate=None):
     bench = data.bench
     f = features(args,bench,device,0,1)
     parent_dir = f.run/"eval/short_readout/val/all/rankings"
@@ -72,9 +81,10 @@ def evaluate(args, device):
     for cat,names in bench.galleries.items():
         cols = [order[n] for n in names]
         rows = [observed_order[n] for n in names]
-        tables[cat] = (normalized_features(candidate.apply(f.ng[cols],rows)),
-                       normalized_features(candidate.apply(f.tg[cols],rows)))
-    records, baseline = [None]*len(task), [None]*len(task)
+        def gallery(v):
+            return normalized_features(v[cols] if candidate is None else candidate.apply(v[cols],rows))
+        tables[cat] = gallery(f.ng), gallery(f.tg)
+    records, baseline = [None]*len(bench.queries), [None]*len(bench.queries)
     for a,b,queries,groups in score_groups(f,bench,0,1):
         native = load_tensor(shard_file(f.cache,a,b,"pt"))["features"]
         nq = normalized_features(query.apply(native,slice(a,b)))
@@ -91,14 +101,10 @@ def evaluate(args, device):
                 records[a+i] = rank_query(queries[i],names,scores[j],index)
         if baseline[a:b] != read_json(shard_file(parent_dir,a,b,"json")):
             raise ValueError("Section 3 parent rankings differ from archive")
-    result = dict(source=args.source or args.dataset, dataset=args.dataset, mode=args.mode,
-                  weights=digest_file(path), inputs=f.stamp, parent_parity=True,
+    result = dict(dataset=args.dataset, inputs=f.stamp, parent_parity=True,
                   metrics=summarize(args.dataset,records)["metrics"],
                   baseline=summarize(args.dataset,baseline)["metrics"],effect=effects(bench,records,baseline))
-    out = root/"eval_readout"/args.dataset/args.mode
-    write_json(out/"rankings.json",records)
-    write_json(out/"complete.json",result)
-    print(result,flush=True)
+    return result,records
 
 
 if __name__=="__main__":
