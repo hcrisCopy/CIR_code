@@ -13,6 +13,7 @@ from qwen_vl_utils import process_vision_info
 from safetensors import safe_open
 from torch.nn import functional as F
 from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+from tqdm import tqdm
 
 from data import load_split
 from metrics import scope_signature
@@ -77,7 +78,10 @@ def generate_one(model, proc, image_path, edit, eos, limit):
                                      {"type": "text", "text": REQUEST + "\nRequested change: " + edit}]}]
     prompt = proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     images, _ = process_vision_info([messages], image_patch_size=16)
-    inputs = proc(text=[prompt], images=images, do_resize=False, truncation=False, return_tensors="pt")
+    # The embedding tokenizer adds a terminal pooling token by default. The rendered
+    # generation chat already contains its own boundaries and must end at the assistant prefix.
+    inputs = proc(text=[prompt], images=images, do_resize=False, truncation=False,
+                  add_special_tokens=False, return_tensors="pt")
     ids = inputs.input_ids[0]
     cfg, tok = model.config, proc.tokenizer
     ends = ids.eq(cfg.vision_end_token_id).nonzero().flatten()
@@ -154,7 +158,8 @@ def run(args, rank, world, device):
         raise ValueError("Training query and gallery caches have different prompts, images or row identities")
     gallery = F.normalize(source["images"].float(), dim=1)
     objective = GalleryObjective(bench, rows, names, gallery)
-    folder = args.runs / "_checks/platonic_description_probe" / args.dataset / f"train-{len(rows)}-t{args.max_new_tokens}"
+    folder = (args.runs / "_checks/platonic_description_probe" / args.dataset
+              / f"train-{len(rows)}-t{args.max_new_tokens}" / "generation-template")
     cfg = {}
     if rank == 0:
         signature = model_signature(args.model_path)
@@ -172,7 +177,7 @@ def run(args, rank, world, device):
         model, proc, audit = load_verified(args.model_path, device)
         if rank == 0:
             write_json(folder / "weight_audit.json", audit)
-        for i in range(rank, len(rows), world):
+        for i in tqdm(range(rank, len(rows), world), desc="Describe edited training references", disable=rank != 0):
             file = folder / "samples" / f"{i:03d}.json"
             if file.exists():
                 continue
