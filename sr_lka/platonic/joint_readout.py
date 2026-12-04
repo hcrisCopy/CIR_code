@@ -66,7 +66,10 @@ def pooled_fields(args, dest, data, task, tokens, short, device):
     state, train_rows = head_rows(head / "full_fit" / "head.pt")
     qt, gt = task_vectors(head, data, task, tokens, torch.arange(len(task), device=device),
                           torch.arange(train_rows), "full_fit")
-    if all(v == 0 for v in read_json(dest / "calibration.json")["task_scales"].values()):
+    # The two fitted scales of the task head decide whether the gallery side of the task
+    # readout is the published image embedding or its own corrected copy.
+    scales = read_json(head / "calibration.json")
+    if scales["qwen"] == 0 and scales["location"] == 0:
         gt = x
     qt, gt = qt.cpu().numpy(), gt.cpu().numpy()
     w, alpha = record["task_weight"], record["short_fraction"]
