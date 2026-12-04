@@ -11,6 +11,7 @@ from tqdm import tqdm
 
 from metrics import scope_signature, summarize
 from runtime import digest_file, distributed, read_json, save_tensor, stage_directory, write_json
+from sr_lka.experiments.plot_location_evidence import effects
 from sr_lka.features import load_tensor
 from sr_lka.gallery_objective import GalleryObjective
 from sr_lka.platonic.paired_patch_grid import directory
@@ -20,7 +21,7 @@ from sr_lka.platonic.transfer import load_native, native_stage
 from sr_lka.train import plot_loss
 
 
-ARMS = ("shared","qwen","shuffled","global")
+ARMS = ("shared","qwen","shuffled","global","no_binding")
 
 
 @torch.no_grad()
@@ -93,7 +94,7 @@ def coordinates(data,task,q,d,w,arm,rank):
     return torch.cat(out),basis
 
 
-def train(args,net,base,task,local,basis,data,gallery,dest,records):
+def train(args,net,base,task,local,basis,data,gallery,dest,records,arm):
     obj = GalleryObjective(data.bench,data.bench.queries,data.names,gallery)
     device = task.device
     opt = torch.optim.AdamW(net.parameters(),lr=.0004,weight_decay=.02)
@@ -125,7 +126,7 @@ def train(args,net,base,task,local,basis,data,gallery,dest,records):
             gap = qo[:,0,:task.size(1)]-qo[:,1,:task.size(1)]
             logits = (response[ix]*gap[:,None]).sum(2)/scale
             binding = F.kl_div(logits.log_softmax(1),target[ix],reduction="batchmean")
-            loss = retrieval + .1*binding
+            loss = retrieval if arm=="no_binding" else retrieval + .1*binding
             if not loss.isfinite():
                 raise ValueError("Non-finite retrieval or exchange supervision")
             opt.zero_grad(set_to_none=True)
@@ -156,10 +157,14 @@ def run(args,device):
                   epochs=args.epochs,grids=[digest_file(directory(args,s)/"complete.json")
                   for s in (args.split,args.split+"-gallery")])
     if args.split=="val":
+        short_dir = args.runs/args.dataset/"sr_lka_short_readout/eval/short_readout/val/all/rankings"
+        short_rows = [row for file in sorted(short_dir.glob("*.json")) for row in read_json(file)]
+        if [r["key"] for r in short_rows] != [r.key for r in data.bench.queries]:
+            raise ValueError("Short baseline does not cover the same validation queries")
         with stage_directory(data_root/"val/parent",config,args.clean,0) as dest:
-            rows = rankings(bench,base)
-            write_json(dest/"rows.json",rows)
-            write_json(dest/"complete.json",summarize(args.dataset,rows))
+            parent_rows = rankings(bench,base)
+            write_json(dest/"rows.json",parent_rows)
+            write_json(dest/"complete.json",summarize(args.dataset,parent_rows))
     for arm in args.arms:
         dest = data_root/args.split/arm
         trained = data_root/"train"/arm
@@ -170,10 +175,10 @@ def run(args,device):
             if (dest/"complete.json").exists():
                 continue
             torch.manual_seed(42)
-            local,basis = coordinates(data,task,q,d,weights["shared" if arm=="global" else arm],arm,args.rank)
+            local,basis = coordinates(data,task,q,d,weights["shared" if arm in ("global","no_binding") else arm],arm,args.rank)
             net = EditStep(args.rank).to(device)
             if args.split=="train":
-                train(args,net,base,task,local,basis,data,gallery,dest,records)
+                train(args,net,base,task,local,basis,data,gallery,dest,records,arm)
             else:
                 net.load_state_dict(torch.load(trained/"weights.pt",weights_only=True,map_location=device))
                 with torch.inference_mode():
@@ -182,6 +187,7 @@ def run(args,device):
                                       torch.arange(len(task),device=device).split(256)])
                     rows = rankings(bench,pred)
                 report = summarize(args.dataset,rows)
+                report.update(vs_parent=effects(data.bench,rows,parent_rows),vs_short=effects(data.bench,rows,short_rows))
                 write_json(dest/"rows.json",rows)
                 write_json(dest/"complete.json",report)
                 print(args.dataset,arm,report["metrics"],flush=True)
