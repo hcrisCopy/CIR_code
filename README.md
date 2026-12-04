@@ -173,6 +173,32 @@ python -m sr_lka.train_readout --dataset cirr --method short --gpus 2 --runs ../
 
 短指令的训练校准曲线在 `<runs>/_checks/platonic_short_readout/<dataset>/calibration.png`。需要对照上一版双读模型时，训练参数改为 `--method dual`，验证模块改为 `sr_lka.platonic.dual_inference` 并加 `--weights-only`。第 4 节单独评测默认指令头。
 
+<details>
+<summary>DINOv3 稠密特征实验与复核</summary>
+
+两库完整 val 上，短指令版的主指标为 **69.15 / 79.42**（FashionIQ / CIRR）。用修改指令预测目标图块分布得到 **67.87 / 73.62**，用修改词编辑参考图的局部特征再做单向量检索得到 **64.49 / 74.77**。第三节默认使用上面的短指令权重。
+
+以下命令使用实验服务器已有的 SR-LKA 训练缓存、训练留出权重和原生 DINO 图块缓存。每库占一张卡。以 FashionIQ 为例，CIRR 将数据集改为 `cirr`，将 GPU 改为 1。在各自终端运行。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+python -m sr_lka.platonic.train_patch_constraints --dataset fashioniq --limit 0
+python -m sr_lka.platonic.eval_patch_constraints --dataset fashioniq --split val
+python -m sr_lka.platonic.train_region_transport --dataset fashioniq --mode dense --epochs 10 --limit 0
+python -m sr_lka.platonic.eval_region_transport --dataset fashioniq --mode dense --split val
+```
+
+第一组的三种对照在 `../CIR_data/runs/<dataset>/sr_lka_patch_constraints/eval/val/all/complete.json`。第二组把两条命令的 `--mode dense` 都换成 `--mode shared`，可检验 Qwen 能预测的局部成分。对应结果在 `sr_lka_region_transport/eval/<mode>/val/all/complete.json`，训练曲线在同一运行目录的 `train/<mode>/reference_holdout/loss.png`。
+
+关系图与跨空间编辑算子只做了训练留出检验。后者使用上面 `dense` 训练得到的视觉词典。两项结果分别在 `../CIR_data/runs/_checks/platonic_graph_edit_probe/<dataset>/all/` 和 `platonic_commuting_edits/<dataset>/all/`。
+
+```bash
+python -m sr_lka.platonic.graph_edit_probe --dataset fashioniq --limit 0
+python -m sr_lka.platonic.commuting_edits --dataset fashioniq --limit 0
+```
+
+</details>
+
 ### 4. 评测 SR-LKA
 
 ```bash
