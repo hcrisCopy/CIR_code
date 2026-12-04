@@ -88,6 +88,11 @@ def encode(model, bench, names, prompt):
     return x
 
 
+def passed_original_batch(report):
+    original = report["same_batch_vs_archive"]
+    return original["min_cosine"] >= .9999 and original["max_abs"] <= .012
+
+
 def regression(model, bench, images, plan, old_batch, new_batch):
     names = image_names(bench.queries)
     # The archive restarted its microbatches at every 32 rows (sr_lka.visual_cache).
@@ -108,11 +113,8 @@ def regression(model, bench, images, plan, old_batch, new_batch):
         return dict(min_cosine=float((x*y).sum(1).min()), max_abs=float((x-y).abs().max()),
                     max_abs_query_score=float(scores.max()), p95_abs_query_score=float(scores.quantile(.95)))
     same, regrouped, noise = compare(exact, archived), compare(mixed, archived), compare(mixed, exact)
-    # The same-batch comparison checks model/preprocessing parity. The second checks BF16 shape effects.
-    # Use the established FP32 unit-vector tolerance from task_edit_head.load_inputs; retain exact errors.
-    passed = all(x["min_cosine"] >= .9999 and x["max_abs"] <= .012 for x in (same, regrouped))
     return dict(ids=[names[i] for i in ids], archived_batch=old_batch, pilot_batch=new_batch,
-                same_batch_vs_archive=same, regrouped_vs_archive=regrouped, batch_effect=noise, passed=passed)
+                same_batch_vs_archive=same, regrouped_vs_archive=regrouped, batch_effect=noise)
 
 
 def measure(plan, fixed, scores):
@@ -141,14 +143,16 @@ def measure(plan, fixed, scores):
                 five_candidate_nll=float(F.cross_entropy(scores/TEMP, torch.zeros(len(a), dtype=torch.long))))
 
 
-def analyze(folder, plan, detail):
+def analyze(folder, plan, matched, detail):
     ix, q = plan["candidates"], plan["queries"]
     if [plan["ids"][i] for i in ix[:, 0]] != plan["targets"] or len(set(plan["references"])) != len(q):
         raise ValueError("Candidate identities or independent reference rows changed")
     def score(x):
         return (q[:, None].double() * x[ix].double()).sum(2)
-    fixed, prompted = score(plan["default"]), score(detail)
-    pair = [(s - s[:, :1])/TEMP for s in (fixed, prompted)]
+    fixed, paired_default, prompted = score(plan["default"]), score(matched), score(detail)
+    # Keep the archive's ranking anchor; subtract the default from the same microbatch in score units.
+    delta = prompted - paired_default
+    pair = [(s - s[:, :1])/TEMP for s in (fixed, fixed + delta)]
     objective = (*pair, torch.ones_like(fixed, dtype=torch.bool))
     folds = plan["folds"]
     weight = torch.empty((len(q), 1), dtype=torch.float64)
@@ -158,15 +162,24 @@ def analyze(folder, plan, detail):
         weight[folds == k] = value
         weights.append(value)
     final, _ = fit_weight(objective, torch.ones(len(q), dtype=torch.bool))
-    oof = torch.lerp(fixed, prompted, weight)
+    oof = fixed + weight * delta
+    drift = (paired_default - fixed).abs()
+    cosine = (plan["default"] * matched).sum(1)
     report = dict(references=len(q), distinct_candidate_images=len(detail), candidates_per_reference=HARD + 1,
                   pool="four leading eligible training gallery endpoints under the long query plus annotated target",
-                  default=measure(plan, fixed, fixed), detail_only=measure(plan, fixed, prompted),
+                  default=measure(plan, fixed, fixed), archive_to_matched_default=measure(plan, fixed, paired_default),
+                  archive_batch_drift=dict(min_cosine=float(cosine.min()), median_cosine=float(cosine.median()),
+                                           max_abs_score=float(drift.max()), p95_abs_score=float(drift.quantile(.95))),
+                  matched_default=measure(plan, paired_default, paired_default),
+                  matched_default_to_detail=measure(plan, paired_default, prompted),
+                  anchored_full_weight=measure(plan, fixed, fixed + delta),
                   cross_fitted=measure(plan, fixed, oof), three_fold_weights=weights, all_train_weight=final,
+                  score="archived_default + alpha * (paired_detail - paired_default)",
                   ci="4000 paired reference resamples of fixed out-of-fold predictions; no refitting",
                   regression=read_json(folder / "regression.json"))
     save_tensor(folder / "scores.pt", dict(keys=plan["keys"], references=plan["references"], ids=plan["ids"],
-                candidates=ix, ties=plan["ties"], folds=folds, weights=weight, default=fixed, detail=prompted, oof=oof))
+                candidates=ix, ties=plan["ties"], folds=folds, weights=weight, default=fixed,
+                paired_default=paired_default, paired_detail=prompted, delta=delta, oof=oof))
     from matplotlib import pyplot as plt
     fig, ax = plt.subplots(figsize=(4.4, 2.8), layout="constrained")
     alpha = torch.linspace(0, 1, 41)
@@ -189,7 +202,10 @@ def run(args, rank, world, device):
     raw = root / "sr_lka/layer-28/all/config.json"
     gallery = root / "math-head/layer28-train-means.pt"
     long = args.runs / "_checks/platonic_target_intent" / args.dataset / "train-2048-references"
-    folder = args.runs / "_checks/platonic_gallery_instruction" / args.dataset / f"train-{args.references}"
+    previous = args.runs / "_checks/platonic_gallery_instruction" / args.dataset / f"train-{args.references}"
+    folder = previous / "paired"
+    previous_plan = previous / "plan.pt"
+    plan_path = previous_plan if previous_plan.is_file() else folder / "plan.pt"
     script = args.model_path / "scripts/qwen3_vl_embedding.py"
     source, old = read_json(long / "config.json"), read_json(raw)
     rows, subset = selection(bench, args.references)
@@ -208,6 +224,13 @@ def run(args, rank, world, device):
                      query_manifest=digest_file(long / "config.json"), query_complete=digest_file(long / "complete.json"),
                      wrapper=source["official_wrapper"], code=digest_file(Path(__file__)), gpu=torch.cuda.get_device_name(device),
                      packages={p: version(p) for p in ("torch", "transformers", "qwen-vl-utils", "Pillow")})
+        if previous_plan.is_file():
+            old_setup = read_json(previous / "config.json")
+            if any(old_setup.get(key) != value for key, value in setup.items() if key != "code"):
+                raise ValueError("The published pilot plan differs in scope, model, precision, rows or batch")
+            setup["previous_plan_sha256"] = digest_file(previous_plan)
+            if (previous / "regression.json").is_file():
+                setup["previous_regression_sha256"] = digest_file(previous / "regression.json")
     with stage_directory(folder, setup, args.clean, rank):
         if (folder / "summary.json").exists():
             if rank == 0:
@@ -225,38 +248,47 @@ def run(args, rank, world, device):
             if (archive["identity"]["scope"] != setup["scope"] or archive["identity"]["raw_config"] != setup["raw"]):
                 raise ValueError("The image row order does not match the original training archive")
             images = F.normalize(archive["images"].float(), dim=1)
-            p = folder / "plan.pt"
-            if not p.exists():
+            if not plan_path.exists():
                 queries = read_vectors(long, bench, rows)[subset]
-                save_tensor(p, plan_pilot(bench, selected, queries.to(device), images.to(device)))
-            plan = load_tensor(p)
+                save_tensor(plan_path, plan_pilot(bench, selected, queries.to(device), images.to(device)))
+            plan = load_tensor(plan_path)
             if plan["keys"] != [bench.queries[i].key for i in selected]:
                 raise ValueError("The candidate plan is from different training queries")
             if not (folder / "regression.json").exists():
-                report = regression(get_model(), bench, images, plan, old["batch_size"], args.batch_size)
+                if "previous_regression_sha256" in setup:
+                    report = read_json(previous / "regression.json")
+                    report["previous_gate_passed"] = report["passed"]
+                else:
+                    report = regression(get_model(), bench, images, plan, old["batch_size"], args.batch_size)
+                report["passed"] = passed_original_batch(report)
+                report["gate"] = "original archive microbatch; regrouping effects are measured in paired candidate scores"
                 write_json(folder / "regression.json", report)
             if not read_json(folder / "regression.json")["passed"]:
                 raise ValueError(f"Default image cache failed its precision check; see {folder / 'regression.json'}")
         synchronize()
-        plan = load_tensor(folder / "plan.pt")
+        plan = load_tensor(plan_path)
         names = plan["ids"]
         for a, b in tqdm(list(shards(len(names), args.batch_size, rank, world)), disable=rank != 0,
                          desc=f"Gallery detail instruction {bench.dataset} (rank 0 share)"):
             path = shard_file(folder / "images", a, b, "pt")
             if not path.exists():
-                x = encode(get_model(), bench, names[a:b], DETAIL)
-                save_tensor(path, dict(ids=names[a:b], unit=x))
+                batch = names[a:b]
+                default = encode(get_model(), bench, batch, None)
+                detail = encode(get_model(), bench, batch, DETAIL)
+                save_tensor(path, dict(ids=batch, default=default, detail=detail))
         synchronize()
         if rank == 0:
-            parts = []
+            defaults, details = [], []
             for a, b in shards(len(names), args.batch_size):
                 path = shard_file(folder / "images", a, b, "pt")
                 part = load_tensor(path)
                 if part["ids"] != names[a:b]:
                     raise ValueError(f"Wrong training candidate IDs in {path}")
-                check_vectors(part["unit"], b-a, path)
-                parts.append(part["unit"])
-            report = analyze(folder, plan, torch.cat(parts))
+                check_vectors(part["default"], b-a, path)
+                check_vectors(part["detail"], b-a, path)
+                defaults.append(part["default"])
+                details.append(part["detail"])
+            report = analyze(folder, plan, torch.cat(defaults), torch.cat(details))
             print({"dataset": args.dataset, "unique_images": len(names), "weights": report["three_fold_weights"],
                    "cross_fitted": report["cross_fitted"]}, flush=True)
 
