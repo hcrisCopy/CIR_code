@@ -235,7 +235,7 @@ def run(args, device):
             best = summary
             write_json(dest / "joint_summary.json", summary)
             write_json(dest / "joint_rankings.json",
-                       dict(rows=score_rows(args, bench, fields, patch, chosen), lambdas=picks.tolist()))
+                       dict(rows=score_rows(args, bench, fields, patch, chosen), lambdas=list(picks)))
     print("written", dest / "joint_summary.json", flush=True)
 
 
