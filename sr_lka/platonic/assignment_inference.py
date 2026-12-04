@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import math
 from dataclasses import replace
 from pathlib import Path
@@ -15,7 +16,8 @@ from transformers import AutoImageProcessor, AutoModel
 from data import load_split
 from evaluate import evaluate, query_rankings, write_results
 from gallery_cache import gallery_inputs, shard_file, shards
-from metrics import PROTOCOL, normalized_features, scope_signature, summarize
+from metrics import PROTOCOL, cirr_submission, normalized_features, scope_signature, summarize
+from report import CIRR_COUNTS
 from runtime import (digest_file, distributed, inputs_signature, model_signature, read_json,
                      save_tensor, stage_directory, synchronize, write_json)
 from sr_lka.experiments.gallery_metric import paired_cutoffs
@@ -26,6 +28,90 @@ from sr_lka.platonic import edit_assignment, extract
 from sr_lka.platonic.edit_assignment import AssignmentWeights, project
 from sr_lka.platonic.raw_verify import official_gallery, query_cache
 from sr_lka.platonic.transfer import dino_cache, load_dino, load_native, native_stage
+
+
+# This exact predecessor has identical encoders, ranking and shard formats. Its
+# completed and in-flight runs can use the added blind-export checks.
+PRE_EXPORT_AUDIT = "8edcce9cfdac129a39ab1c75bcfe926c2345c0a3b544737fe66bcf6b213a755a"
+TEST_FILES = ("recall.json", "recall_subset.json")
+
+
+def read_prediction(path):
+    def unique_fields(items):
+        result = dict(items)
+        if len(result) != len(items):
+            raise ValueError(f"Duplicate JSON key in {path}")
+        return result
+
+    if path.stat().st_size > 5 * 1024**2:
+        raise ValueError(f"CIRR submission exceeds 5 MiB: {path}")
+    with path.open(encoding="utf-8") as stream:
+        return json.load(stream, object_pairs_hook=unique_fields)
+
+
+def verified_test_exports(bench, dest, batch, summary, records=None):
+    """Validate blind predictions and reconstruct only missing files from ordered retrieval shards."""
+    if ((bench.dataset, bench.split) != ("cirr", "test1") or len(bench.queries) != CIRR_COUNTS["test1"]
+            or summary["queries"] != len(bench.queries) or summary["scope"] != scope_signature(bench)):
+        raise ValueError("CIRR submission requires the complete original rc2 test1 query set")
+    recorded = summary.get("submission_sha256")
+    if "submission_sha256" in summary and (not isinstance(recorded, dict) or set(recorded) != set(TEST_FILES)):
+        raise ValueError(f"Invalid submission checksums in {dest / 'complete.json'}")
+    paths = [dest / f for f in TEST_FILES]
+    missing = [path for path in paths if not path.exists()]
+    # Legacy runs have no export hashes. Compare to their source rankings when those are available.
+    if records is None and (missing or (recorded is None and (dest / "rankings").is_dir())):
+        records = []
+        for a, b in shards(len(bench.queries), batch):
+            path = shard_file(dest / "rankings", a, b, "json")
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing CIRR ranking shard required to verify or restore submissions: {path}")
+            part = read_json(path)
+            if (not isinstance(part, list) or len(part) != b - a or
+                    any(not isinstance(row, dict) or row.get("key") != q.key or row.get("category") != q.category
+                        or "global_top50" not in row or "subset_top3" not in row
+                        for row, q in zip(part, bench.queries[a:b], strict=True))):
+                raise ValueError(f"Invalid CIRR ranking records or query order: {path}")
+            records.extend(part)
+    expected = cirr_submission(records) if records is not None else None
+    ids = {q.key for q in bench.queries}
+    gallery = set(bench.galleries["cirr"])
+    payloads, checksums, recovery = [], {}, []
+    for i, path in enumerate(paths):
+        payload = expected[i] if path in missing else read_prediction(path)
+        metric, count = ("recall", 50) if i == 0 else ("recall_subset", 3)
+        if (not isinstance(payload, dict) or payload.get("version") != "rc2" or payload.get("metric") != metric
+                or payload.keys() - {"version", "metric"} != ids):
+            raise ValueError(f"Invalid CIRR rc2 metadata or query IDs: {path}")
+        for q in bench.queries:
+            values = payload[q.key]
+            allowed = gallery if i == 0 else q.group
+            if (not isinstance(values, list) or len(values) != count or
+                    any(not isinstance(x, str) or x == q.reference or x not in allowed for x in values)
+                    or len(set(values)) != count):
+                raise ValueError(f"Invalid {metric} candidate list at pair {q.key}: {path}")
+        if expected is not None and payload != expected[i]:
+            raise ValueError(f"CIRR predictions differ from the archived ranking shards: {path}")
+        if path in missing:
+            # Match runtime.write_json so a missing export must retain its published digest byte-for-byte.
+            data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            if len(data) > 5 * 1024**2:
+                raise ValueError(f"Restored CIRR submission would exceed 5 MiB: {path}")
+            checksums[path.name] = hashlib.sha256(data).hexdigest()
+            recovery.append((path, payload))
+        else:
+            checksums[path.name] = digest_file(path)
+        payloads.append(payload)
+    if recorded is not None and recorded != checksums:
+        raise ValueError(f"CIRR submission digest differs from the completed run: {dest}")
+    complete_gallery, group_gallery = payloads
+    for q in bench.queries:
+        shared = [x for x in complete_gallery[q.key] if x in q.group][:3]
+        if group_gallery[q.key][:len(shared)] != shared:
+            raise ValueError(f"Global and subset predictions disagree on the rank order for pair {q.key}")
+    for path, payload in recovery:
+        write_json(path, payload)
+    return checksums
 
 
 def prepare_dino(args, rank, world, device):
@@ -165,10 +251,17 @@ def run(args, rank, world, device):
                       query_source="cached pooled edits" if args.cached_edits else "raw images",
                       dino=digest_file(cache), axes=digest_file(weights / "axes.pt"), head=digest_file(weights / "head.pt"),
                       source=digest_file(Path(__file__)), trained_source=fit["source"])
+        if not args.clean and (dest / "config.json").is_file():
+            previous = read_json(dest / "config.json")
+            if previous.get("source") == PRE_EXPORT_AUDIT:
+                config["source"] = PRE_EXPORT_AUDIT
     with stage_directory(dest, config, args.clean, rank):
         if (dest / "complete.json").is_file():
             if rank == 0:
-                print(dest, read_json(dest / "complete.json"), flush=True)
+                summary = read_json(dest / "complete.json")
+                if bench.split == "test1":
+                    verified_test_exports(bench, dest, official["batch_size"], summary)
+                print(dest, summary, flush=True)
             return
         frame = load_tensor(weights / "axes.pt")
         head = AssignmentWeights(frame["query_axes"].shape[1]).to(device).eval()
@@ -216,6 +309,8 @@ def run(args, rank, world, device):
                 write_json(dest / "paired_queries.json", [dict(key=q.key, reference=q.reference, category=q.category,
                            native=old, assignment=new) for q, old, new in zip(bench.queries, native, results, strict=True)])
             write_results(bench, "sr_lka", results, dest, context, None)
+            if bench.split == "test1":
+                summary["submission_sha256"] = verified_test_exports(bench, dest, batch, summary, results)
             write_json(dest / "complete.json", summary)
             print(dest, summary, flush=True)
 
