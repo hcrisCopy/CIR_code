@@ -24,6 +24,8 @@ from sr_lka.platonic.intent_examples import read_train_intent, train_directory
 
 WIDTH, HIDDEN = instruction_first.WIDTH, instruction_first.HIDDEN
 MIN_COSINE, MAX_ABS = .9999, .012
+# This predecessor used identical forwards and serialized tensors; only its post-run audit was shorter.
+INITIAL_EXTRACTOR = "d73b098905651561561cca401e07a67ef1d91c559efd1c52d40561aea02088d9"
 
 
 @dataclass
@@ -313,10 +315,22 @@ def run(args, rank, world, device):
                           gpu=torch.cuda.get_device_name(device), source={f.__name__:digest_file(Path(f.__file__))
                           for f in (target_intent, instruction_first)}, extractor=digest_file(Path(__file__)),
                           packages={p:version(p) for p in ("torch", "transformers", "qwen-vl-utils", "Pillow")})
+            if not args.clean and (dest / "config.json").is_file():
+                previous = read_json(dest / "config.json")
+                if previous.get("extractor") == INITIAL_EXTRACTOR:
+                    config["extractor"] = INITIAL_EXTRACTOR
         with stage_directory(dest, config, args.clean, rank):
             if (dest / "complete.json").exists():
                 if rank == 0:
-                    load_task_edit_tokens(dest, [q.key for q in bench.queries[:count]])
+                    restored = load_task_edit_tokens(dest, [q.key for q in bench.queries[:count]])
+                    receipt = read_json(dest / "complete.json")
+                    # A previous run may have finished before the independent full-train terminal archive.
+                    if (split == "train" and receipt["terminal_check"]["published_rows"] < count
+                            and (train_directory(args.runs, args.dataset) / "complete.json").is_file()):
+                        all_vectors = read_train_intent(args.runs, bench)
+                        receipt["terminal_check"].update(audit(restored.terminal, all_vectors[:count]),
+                                                         source="train-all", published_rows=count)
+                        write_json(dest / "complete.json", receipt)
                     discard_parts(dest, len(groups))
                     print(f"Verified {dest}", flush=True)
                 continue
