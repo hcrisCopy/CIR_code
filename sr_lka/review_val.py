@@ -22,7 +22,13 @@ def review_data(run_dir, data_root):
     if (config["dataset"], config["split"]) != ("cirr", "val") or config["mode"] not in SR_LKA_LABELS:
         raise ValueError("Expected an SR-LKA CIRR validation evaluation.")
     bench = load_split(data_root, "cirr", "val", config["limit"])
-    expected = {"dataset": "cirr", "split": "val", "method_label": SR_LKA_LABELS[config["mode"]],
+    family = SR_LKA_LABELS[config["mode"]]
+    label = context["method_label"]
+    # The evaluator appends the trained architecture to the main SR-LKA display name.
+    if label != family and not (config["mode"] == "sr_lka" and isinstance(label, str)
+                                and label.startswith(family + " (") and label.endswith(")")):
+        raise ValueError("The saved method label does not match the trained mode.")
+    expected = {"dataset": "cirr", "split": "val",
                 "partial": len(bench.queries) < bench.total_queries, "protocol": PROTOCOL,
                 "queries": len(bench.queries), "scope_sha256": scope_signature(bench)}
     if bench.total_queries != CIRR_COUNTS["val"] or any(context[k] != v for k, v in expected.items()):
