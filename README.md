@@ -200,10 +200,11 @@ python -m sr_lka.experiments.paired_source_swap --dataset "$ds" --samples 192
 python -m sr_lka.experiments.candidate_witness --dataset "$ds" --samples 24 --mode sheets
 python -m sr_lka.experiments.candidate_witness --dataset "$ds" --samples 24 --mode verify
 python -m sr_lka.experiments.witness_transport --dataset "$ds" --samples 24
+python -m sr_lka.experiments.attribute_exchange --dataset "$ds" --samples 24
 python -m sr_lka.experiments.explicit_verifier --dataset "$ds" --samples 24
 ```
 
-最后两条读取上述盲读记录，分别比较跨图部位对应误差、交换候选前后的语义判断。结果保存在同一个 `held-24/` 目录。
+后三条读取盲读记录，分别测跨图部位对应误差、交换候选局部颜色或纹理后的偏好变化，以及调换左右顺序后的语义判断。结果保存在同一个 `held-24/` 目录。
 
 图库侧检验遮住哪个部位会改变候选向量。查询侧检验把原指令和参考图写成目标描述后，淡化被替换的部位能否提高目标排名。
 
