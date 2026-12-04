@@ -216,6 +216,14 @@ python -m sr_lka.platonic.exchange_readout --dataset "$ds" --split val --epochs 
 
 后两条只沿实测交换产生的方向更新原检索头的查询向量。整库指标、训练曲线及对照在同库的 `sr_lka_exchange_readout/all/`。
 
+下列对照先诊断真实漏检离榜单边界有多远，再用训练集上越过自然竞争图所需的最小改动监督查询。结果在同库的 `sr_lka_exchange_readout/all/boundary/` 和 `sr_lka_minimum_edit/all/`。
+
+```bash
+python -m sr_lka.experiments.exchange_boundary --dataset "$ds"
+python -m sr_lka.platonic.minimum_edit --dataset "$ds" --split train --epochs 4 --limit 0
+python -m sr_lka.platonic.minimum_edit --dataset "$ds" --split val --epochs 4 --limit 0
+```
+
 图库侧检验遮住哪个部位会改变候选向量。查询侧检验把原指令和参考图写成目标描述后，淡化被替换的部位能否提高目标排名。
 
 ```bash
