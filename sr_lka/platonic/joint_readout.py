@@ -121,10 +121,13 @@ def patch_fields(args, bench, temperature, device):
         tables, counts = [], None
         for depth in DEPTHS:
             patches, counts = load_patch_table(args.runs, args.dataset, args.split, names, depth)
-            fields = patches.float().to(device)
+            # One allocation per depth: a half-precision copy followed by a host-side cast would
+            # hold two full-precision galleries at once, which is what the first run ran out of.
+            fields = patches.to(device=device, dtype=torch.float32, non_blocking=True)
+            del patches
             fields /= fields.norm(dim=-1, keepdim=True).clamp_min(1e-6)
             tables.append(fields)
-            del patches
+            torch.cuda.empty_cache()
         boundaries = torch.tensor([0] + list(np.cumsum(counts)), device=device)
         scores = torch.zeros(len(local), len(names), device=device)
         for start in tqdm(range(0, len(local), args.batch_size), desc=f"{args.dataset} {category}",
@@ -248,7 +251,7 @@ if __name__ == "__main__":
     parser.add_argument("--model-path", type=Path, default=Path("../Qwen/Qwen3-VL-Embedding-2B"))
     # The published pilot size; only the short-prompt archive naming needs it on val.
     parser.add_argument("--references", type=int, default=2048)
-    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--batch-size", type=int, default=32)
     args = parser.parse_args()
     with torch.inference_mode():
         run(args, torch.device("cuda"))
