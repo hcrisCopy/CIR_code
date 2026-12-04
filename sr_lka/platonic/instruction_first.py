@@ -74,10 +74,13 @@ def echo_inputs(model, paths, edits):
         a, b = int(start[0]), int(end[0])
         t, h, w = grid
         # Check the actual model input IDs on both sides, not just the Python chat content.
+        template_ids = proc.tokenizer.encode(prompt, add_special_tokens=True)
+        marker_start = template_ids.index(cfg.vision_start_token_id)
+        marker_end = template_ids.index(cfg.vision_end_token_id)
         if (t != 1 or h % merge or w % merge or b - a - 1 != (h // merge) * (w // merge)
                 or not ids[a+1:b].eq(cfg.image_token_id).all()
-                or ids[:a].tolist() != proc.tokenizer.encode(prefix, add_special_tokens=False)
-                or ids[b+1:valid].tolist() != proc.tokenizer.encode(suffix, add_special_tokens=False)):
+                or ids[:a].tolist() != template_ids[:marker_start]
+                or ids[b+1:valid].tolist() != template_ids[marker_end+1:]):
             raise ValueError(f"Tokenized query disagrees with the echoed edits or its reference grid at row {i}")
         spans.append((a+1, b, h // merge, w // merge, valid-1))
     return inputs.to(model.backbone.device), spans
