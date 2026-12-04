@@ -41,6 +41,9 @@ from sr_lka.platonic.transfer import dino_cache, native_stage
 
 FOLDS = 5
 RIDGE = 1e-2
+# Below this squared chord a displacement is numerically absent; scores there are the
+# neutral 0 rather than the ratio of two vanishing quantities.
+DEGENERATE = 1e-6
 ARMS = ("csd", "csd_perm", "move", "qwen_shift", "dino_shift")
 
 
@@ -59,6 +62,10 @@ def cross_scores(src_base, src_ref, dst_base, dst_ref):
     Returns (N, n). Expanding the numerator keeps the candidate axis intact, so a
     whole category is scored with a handful of matrix products instead of an
     (n, N, d) intermediate.
+
+    The reference image is itself a candidate, and for it both displacements are the
+    zero vector, so the angle is undefined. Such candidates receive the neutral score
+    0 instead of letting the vanishing denominator promote them to rank one.
     """
     num = ((src_base * dst_base).sum(1)[:, None]
            - src_base @ dst_ref.T
@@ -66,7 +73,8 @@ def cross_scores(src_base, src_ref, dst_base, dst_ref):
            + (src_ref * dst_ref).sum(1)[None])
     src_sq = (src_base ** 2).sum(1)[:, None] - 2 * (src_base @ src_ref.T) + (src_ref ** 2).sum(1)[None]
     dst_sq = (dst_base ** 2).sum(1)[:, None] - 2 * (dst_base @ dst_ref.T) + (dst_ref ** 2).sum(1)[None]
-    return num / torch.sqrt(src_sq.clamp_min(1e-12) * dst_sq.clamp_min(1e-12))
+    den = torch.sqrt(src_sq.clamp_min(0)) * torch.sqrt(dst_sq.clamp_min(0))
+    return torch.where(den > DEGENERATE, num / den.clamp_min(DEGENERATE), torch.zeros_like(num))
 
 
 def direction_scores(base, ref, target):
@@ -75,14 +83,15 @@ def direction_scores(base, ref, target):
            - base @ ref.T
            - (ref * target).sum(1)[None]
            + (ref * ref).sum(1)[None])
-    chord = torch.sqrt((2 - 2 * (base @ ref.T)).clamp_min(1e-12))
-    reach = torch.sqrt((2 - 2 * (ref * target).sum(1)).clamp_min(1e-12))[None]
-    return num / (chord * reach)
+    chord = torch.sqrt((2 - 2 * (base @ ref.T)).clamp_min(0))
+    reach = torch.sqrt((2 - 2 * (ref * target).sum(1)).clamp_min(0))[None]
+    den = chord * reach
+    return torch.where(den > DEGENERATE, num / den.clamp_min(DEGENERATE), torch.zeros_like(num))
 
 
 def move_scores(base, ref):
     """Negative chord from the reference: a candidate that barely moves cannot help."""
-    return -torch.sqrt((2 - 2 * (base @ ref.T)).clamp_min(1e-12))
+    return -torch.sqrt((2 - 2 * (base @ ref.T)).clamp_min(0))
 
 
 def load_views(args, device):
