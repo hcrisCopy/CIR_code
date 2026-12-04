@@ -171,7 +171,7 @@ python -m sr_lka.experiments.edit_intervention --dataset "$ds" --samples 192 --b
 
 最后一条命令在训练留出参考图上逐块抹平纹理，测量两条指令选对各自目标所依赖的位置。配对间隔和逐图结果在同库的 `sr_lka_edit_intervention/held-192/`。
 
-在相似编辑指令下检验参考图的作用，两个库使用同一组参数。第一步测量冻结模型对共享视觉结构的响应，后两步训练单向量检索头并评测完整 val。
+在相似编辑指令下检验参考图的作用，两个库使用同一组参数。先测量冻结模型对共享视觉结构的响应，再训练单向量检索头、评测完整 val 并检查配对难度。
 
 ```bash
 python -m sr_lka.experiments.visual_graph_readout --dataset "$ds" --samples 192 --groups 3
