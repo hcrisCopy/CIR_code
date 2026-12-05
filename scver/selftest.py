@@ -51,7 +51,7 @@ def check_evidence(model):
         if span < width:
             assert attention[i, :, span:].abs().max() < 1e-8, f"padding received attention at {i}"
         assert (attention[i, :, :span].sum(1) - 1).abs().max() < 1e-5, i
-    print("evidence ok: slots unit norm, padding silent")
+    print("evidence ok: slot scale stable, padding silent")
 
 
 def check_empty_edit(model):

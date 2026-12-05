@@ -90,7 +90,8 @@ class EditReader(nn.Module):
         value = self.value(late.float())
         context = self.context_norm(self.context(
             torch.cat((unit(terminal), unit(reference)), dim=-1) * self.scale))
-        logits = torch.einsum("fd,bfd->bfl", self.queries + context, combined) / math.sqrt(self.dim)
+        key = self.queries[None] + context[:, None, :]
+        logits = torch.einsum("bfd,bld->bfl", key, combined) / math.sqrt(self.dim)
         attention = masked_softmax(logits, mask[:, None, :].expand_as(logits), dim=2)
         factors = self.combine(torch.einsum("bfl,bfd->bfd", attention, value))
         return dict(factors=factors, attention=attention,
