@@ -235,7 +235,8 @@ def short_queries(args, run, m, bench, rank, world):
     return x,digest_file(stage/"complete.json")
 
 
-def score(bench,dest,formal,cache,ng,tq,tg,short,long,w,alpha,batch,reference,rank,world,export=None):
+def score(bench,dest,formal,cache,ng,tq,tg,short,long,w,alpha,batch,reference,rank,world,export=None,
+          verify_native=True):
     pos={n:i for i,n in enumerate(bench.image_paths)}
     tables={}
     for c,names in bench.galleries.items():
@@ -268,6 +269,7 @@ def score(bench,dest,formal,cache,ng,tq,tg,short,long,w,alpha,batch,reference,ra
         results=[None]*len(rows)
         checks=[None]*len(rows)
         tops=[None]*len(rows)
+        drift=[0]
         for cat in dict.fromkeys(q.category for q in rows):
             ix=[i for i,q in enumerate(rows) if q.category==cat]
             n,t,order=tables[cat]
@@ -278,7 +280,9 @@ def score(bench,dest,formal,cache,ng,tq,tg,short,long,w,alpha,batch,reference,ra
                 def ranked(s):
                     return rank_query(rows[i],bench.galleries[cat],s,order)
                 if ranked(left[j])!=native_rows[i]:
-                    raise ValueError(f"Native evaluation differs for {rows[i].key}")
+                    if verify_native:
+                        raise ValueError(f"Native evaluation differs for {rows[i].key}")
+                    drift[0]+=1
                 results[i]=ranked(final[j])
                 if export is not None:
                     keep=min(100,len(final[j]))
@@ -294,6 +298,9 @@ def score(bench,dest,formal,cache,ng,tq,tg,short,long,w,alpha,batch,reference,ra
             save_tensor(dumped,dict(ids=[q.key for q in rows],nq=nq,qt=qt,dq=dq[a:b],
                                     short=short[a:b],top=tops,mix=dict(task_weight=float(w),
                                                                       short_fraction=float(alpha))))
+        if drift[0]:
+            print(f"[native drift] {drift[0]} of {len(rows)} native rankings differ from the archive "
+                  f"at {a}:{b}",flush=True)
         write_json(path,results)
         if reference is not None:
             write_json(proof,dict(rows=checks,rankings_sha256=digest_file(path)))
@@ -342,13 +349,14 @@ def run(args,rank,world,device):
                 verified_test_exports(bench,dest,batch,read_json(dest/"complete.json"))
                 print("Verified rc2 submissions:",dest,flush=True)
             return
-        reference=read_json(weights/"validation_reference.json") if bench.split=="val" else None
+        reference=(read_json(weights/"validation_reference.json")
+                   if bench.split=="val" and not args.accept_reference_drift else None)
         if reference is not None and (reference["scope"]!=setup["scope"]
                                      or [v[0] for v in reference["rows"]]!=[q.key for q in bench.queries]):
             raise ValueError("Packaged validation references differ from this input split")
         score(bench,dest,formal,cache,ng,tq.cpu(),tg.cpu(),short,long.cpu(),parent["task_weight"],
               m["short_fraction"],batch,reference["rows"] if reference is not None else None,rank,world,
-              args.export)
+              args.export,verify_native=reference is not None)
         if rank==0:
             records=[]
             for a,b in shards(expected,batch):
@@ -366,6 +374,12 @@ def run(args,rank,world,device):
                 if observed!=reference["metrics"]:
                     raise ValueError("The complete validation metrics differ from the first short-readout experiment")
                 report.update(metrics=observed,exact_validation_rows=len(records))
+            elif bench.split=="val":
+                published=read_json(weights/"validation_reference.json")["metrics"]
+                observed=summarize(bench.dataset,records)["metrics"]
+                print("drifted anchor (this machine):",{k:round(v,2) for k,v in observed.items()},flush=True)
+                print("published reference          :",{k:round(v,2) for k,v in published.items()},flush=True)
+                report.update(metrics=observed,drifted_anchor=True,published=published)
             else:
                 write_results(bench,"sr_lka",records,dest,dict(ctx,method_label="SR-LKA short readout"),None)
                 report["submission_sha256"]=verified_test_exports(bench,dest,batch,report,records)
@@ -387,6 +401,10 @@ if __name__=="__main__":
     p.add_argument("--clean-queries",action="store_true",
                    help="Re-encode the cached native query vectors. The published cache records the GPU "
                         "model name and torch version, so moving the cache to another card asks for this.")
+    p.add_argument("--accept-reference-drift",action="store_true",
+                   help="Re-encode the native query vectors on this card and report the drift against the "
+                        "archived validation reference instead of failing. Use only when the published "
+                        "native query cache is unavailable; the anchor then describes this machine.")
     p.add_argument("--export",type=Path,default=None,
                    help="Also dump per-query side vectors and the top-100 candidate scores of the released readout.")
     args=p.parse_args()
