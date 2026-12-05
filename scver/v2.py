@@ -137,6 +137,7 @@ def train(args, device):
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
                                   lr=args.lr, weight_decay=args.weight_decay)
     qwen_pool, dino_pool = qwen_pool.to(device), dino_pool.to(device)
+    references = references.to(device)
     count = min(len(bench.queries), args.limit or len(bench.queries))
     steps = math.ceil(count / args.batch)
     scheduler = torch.optim.lr_scheduler.LambdaLR(
@@ -205,14 +206,15 @@ def evaluate(args, device):
     model.load_state_dict(state["model"])
     model.eval()
     qwen_pool, dino_pool = qwen_pool.to(device), dino_pool.to(device)
+    references = references.to(device)
     candidates = model.candidates(qwen_pool, dino_pool)
     columns = {c: [index[n] for n in members] for c, members in bench.galleries.items()}
     lookup = {c: {n: i for i, n in enumerate(members)} for c, members in bench.galleries.items()}
     rows = torch.arange(min(len(bench.queries), args.limit or len(bench.queries)))
     records = []
     for start in range(0, len(rows), args.batch):
-        chunk = rows[start:start + args.batch]
-        late, early, text_mask = tokens.batch(chunk.to(device))
+        chunk = rows[start:start + args.batch].to(device)
+        late, early, text_mask = tokens.batch(chunk)
         edit = model.reader(tokens.terminal[chunk.to(device)], qwen_pool[references[chunk]],
                             late, early, text_mask)
         queries = model.queries(qwen_pool[references[chunk]], tokens.terminal[chunk.to(device)],
