@@ -67,21 +67,26 @@ class Inputs:
 
     @torch.inference_mode()
     def slot_table(self, model, batch=48):
-        """Slots of the whole training gallery, bucketed by token count to bound padding.
+        """Slots of the whole training gallery, read block by block and bucketed by length.
 
         Recomputed every epoch and never written to disk: the projections change with training,
-        so a stored table would be stale. Sorting by length keeps a bucket's padded width close
-        to its real width, which is what makes this fit in 32 GB.
+        so a stored table would be stale. Ordering by length inside one storage block keeps the
+        padded width near the real width while every block is still read as one stream.
         """
-        order = torch.argsort(self.visual.lengths, descending=False)
         pieces = [None] * len(self.names)
-        for start in range(0, len(order), batch):
-            rows = order[start:start + batch]
-            qwen, native, mask = evidence_inputs(self.visual, self.native, self.grid, rows)
-            out = model.slot_table(qwen.to(self.device), native.to(self.device),
-                                   mask.to(self.device)).float()
-            for offset, row in enumerate(rows.tolist()):
-                pieces[row] = out[offset]
+        groups = self.visual.blocks_rows()
+        for group in groups:
+            lengths = self.visual.lengths[group]
+            ranked = [group[i] for i in torch.argsort(lengths).tolist()]
+            for start in range(0, len(ranked), batch):
+                rows = torch.tensor(ranked[start:start + batch], dtype=torch.long)
+                qwen, native, mask = evidence_inputs(self.visual, self.native, self.grid, rows)
+                out = model.slot_table(qwen.to(self.device), native.to(self.device),
+                                       mask.to(self.device)).float()
+                for offset, row in enumerate(rows.tolist()):
+                    pieces[row] = out[offset]
+        if any(piece is None for piece in pieces):
+            raise ValueError("Some gallery rows received no slot")
         table = torch.stack(pieces)
         if table.shape[:2] != (len(self.names), model.evidence.slots):
             raise ValueError(f"Slot table {tuple(table.shape)} does not match the gallery")

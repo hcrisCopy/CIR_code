@@ -102,6 +102,18 @@ class VisualTokens:
         if covered != len(native):
             raise ValueError(f"{covered} cached images in the shards, order lists {len(native)}")
 
+    def blocks_rows(self) -> list[list[int]]:
+        """Name rows grouped by storage block, so a caller can read each block as one stream.
+
+        Padding is bounded by sorting inside a block, not across the whole gallery: reordering
+        across blocks turns a sequential read of tens of gigabytes into random access, which is
+        far more expensive than the padding it saves.
+        """
+        groups = {}
+        for position, block in enumerate(self.block_of):
+            groups.setdefault(block, []).append(position)
+        return [groups[block] for block in sorted(groups)]
+
     def tokens_of(self, rows) -> list[torch.Tensor]:
         """One [tokens, 2048] block per requested name row, in the requested order."""
         rows = torch.as_tensor(rows, dtype=torch.long).reshape(-1)
