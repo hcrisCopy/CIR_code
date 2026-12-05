@@ -181,7 +181,7 @@ Qwen3-VL-Embedding-2B 的 hidden states（`assets/qwen/`，合计约 150 G）。
 | 内容 | 位置 | 格式 | 备注 |
 |---|---|---|---|
 | 视觉 28 层（末层） | `final_state/{库}/`（`images/`、`queries/`） | bf16 / 2048 | CIRR 91 G、FIQ 24 G |
-| 视觉 14 层，训练 | `visual_patches/{库}/train/` | fp16 / 2048，分片 | CIRR 已完成；FIQ 抽取中 |
+| 视觉 14 层，训练 | `visual_patches/{库}/train/` | fp16 / 2048，分片 | CIRR 67 G / FIQ 13 G，均已完成 |
 | 视觉 14 层，验证 | `visual_patches/{库}/val/layer-14.pt` | fp16 / 2048 | 带 `lengths.pt` |
 | 视觉 7 层 | `visual_patches/{库}/val/layer-7.pt` | fp16 / 2048 | 训练侧只有 CIRR |
 | 文本 28 层 | `text_layer28/{库}/{train,val}/packed.pt` | bf16 / 2048 | — |
@@ -201,10 +201,9 @@ DINOv3 ViT-L/16（`assets/dino/`，合计约 4.9 G）。原生 patch 是 224×22
 | PCA 基 | `patches/{库}/basis/projection.pt` | fp32 | 只在训练集拟合 |
 | CLS 与区域向量 | `regions/{库}/` | fp32 | — |
 
-**还缺两项，按顺序抽。**
+**还缺一项。**
 
-1. **FashionIQ 训练集视觉 patch**（只抽 14 层即可，实测约 13 G，不是整库两层）。抽法同下表的 FashionIQ 命令。
-2. **第 7 层文本 token**（两库 train+val，约 3 G）。`scope_patches` 目前只落视觉，抽它要在同一次图文联合 forward 里顺带存 `text`。
+**第 7 层文本 token**（两库 train+val，约 3 G）。`scope_patches` 目前只落视觉，抽它要在同一次图文联合 forward 里顺带存 `text`。视觉侧四个划分（两库 × train/val）都已抽完，合计约 105 G，逐图网格已与缓存 token 数对账通过（`python -m scver.check_grid --dataset {库} --split {划分}`）。
 
 **抽取命令。** 抽的是冻结 Qwen3-VL-Embedding-2B 第 7、14 个 block 的完整视觉 token，不截断、不池化、全 2048 维，**fp16** 落盘（`values.half()`，比全精度省一半字节，读出训练与评测直接按 fp16 读回）。产物落到 `assets/qwen/visual_patches/<dataset>/train/`（旧路径 `runs/_checks/platonic_scope_patches/<dataset>/train/` 是指向它的符号链接），512 图一片，中断重跑自动跳过已有分片。图序取自 `assets/dino/patches/<dataset>/train/complete.json`，先有它才能抽。
 
