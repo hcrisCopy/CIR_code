@@ -145,7 +145,7 @@ class Competition(nn.Module):
     def __init__(self, dim=128, eta=0.1, width=32):
         super().__init__()
         self.eta = eta
-        self.score = nn.Sequential(nn.Linear(dim + 5, 64), nn.GELU(), nn.Linear(64, 1))
+        self.score = nn.Sequential(nn.Linear(dim + 6, 64), nn.GELU(), nn.Linear(64, 1))
         self.set_context = nn.Sequential(nn.Linear(5, width), nn.GELU(), nn.Linear(width, width))
         self.correct = nn.Sequential(nn.Linear(2 * width + 5, width), nn.GELU(),
                                      nn.Linear(width, 1))
@@ -158,9 +158,9 @@ class Competition(nn.Module):
         keep_score = evidence_match(selector["keep"], candidate_slots, temperature)
         old_score = evidence_match(selector["edited"], candidate_slots, temperature)
         new_score = evidence_match(selector["target"], candidate_slots, temperature)
-        role_mean = selector["roles"].mean(2)
-        roles = role_mean.mean(2)[:, :, None].expand(-1, -1, width)
-        pair = torch.cat((factors[:, :, None].expand(-1, -1, width),
+        # Mean role probability per factor, broadcast over candidates: a context, not a score.
+        roles = selector["roles"].mean(2)[:, :, None, :].expand(-1, -1, width, -1)
+        pair = torch.cat((factors[:, :, None, :].expand(-1, -1, width, -1),
                           keep_score, old_score, new_score, roles), dim=-1)
         local = (beta[..., None] * self.score(pair).squeeze(-1)).sum(1)
         coordinates = torch.stack((global_scores, local,
