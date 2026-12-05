@@ -1,0 +1,202 @@
+"""Read the released short readout as one inner product, then change that readout.
+
+The published archive only stored the rank of each target, never the candidate scores, so nothing
+could be reranked on top of it.  `short_inference --export` now dumps the query-side vectors and
+the candidate-side matrices of the released readout.  With them the whole score becomes
+
+    s(c) = <concat[(1-w) nq, w qt, alpha*w dq], concat[n_c, t_c, x_c]>
+
+i.e. a single inner product in a concatenated space.  That is the only reason the zero-parameter
+orthogonal readout is well defined here: subtracting the reference direction from the query is a
+projection in exactly the space the score lives in.
+
+Stages
+    check   rebuild the released ranking from the export and require exact parity
+    orth    swap the subset (same-reference) ranking for the orthogonal query, gallery part kept
+"""
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from data import load_split
+from gallery_cache import shards
+from metrics import rank_query, summarize
+from runtime import read_json
+from sr_lka.features import load_tensor
+
+RUN = "sr_lka_short_readout"
+CUTOFFS = (1, 2, 5, 10, 50, 100)
+
+
+def export_root(runs, dataset):
+    return runs / "scver" / "parent_export" / dataset
+
+
+def load_gallery(root):
+    """Per-category candidate matrices of the released readout: native part and task part."""
+    tables = {}
+    for path in sorted((root / "gallery").glob("*.pt")):
+        part = load_tensor(path)
+        tables[path.stem] = (part["names"], part["n"].astype(np.float32), part["t"].astype(np.float32))
+    if not tables:
+        raise FileNotFoundError(f"No exported gallery matrices under {root / 'gallery'}")
+    return tables
+
+
+def load_queries(root):
+    """Concatenate the exported query shards in the original query order."""
+    paths = sorted((root / "queries").glob("*.pt"))
+    if not paths:
+        raise FileNotFoundError(f"No exported query shards under {root / 'queries'}")
+    pieces = [load_tensor(path) for path in paths]
+    keys = [key for part in pieces for key in part["ids"]]
+    stack = {}
+    for field in ("nq", "qt", "dq", "short"):
+        stack[field] = np.concatenate([part[field].astype(np.float32) for part in pieces])
+    mix = pieces[0]["mix"]
+    for part in pieces[1:]:
+        if part["mix"] != mix:
+            raise ValueError("Exported query shards disagree about the parent mixture")
+    return keys, stack, mix
+
+
+def candidate_space(native, task, width):
+    """[n_c, t_c, x_c]: the three blocks the released score multiplies with the query blocks."""
+    if native.shape[0] != task.shape[0]:
+        raise ValueError("Native and task gallery matrices disagree about the gallery size")
+    if task.shape[1] < width:
+        raise ValueError(f"Task gallery has only {task.shape[1]} columns, needs {width}")
+    return np.concatenate((native, task, task[:, :width]), axis=1)
+
+
+def query_space(nq, qt, dq, task_weight, short_fraction, width):
+    """The matching query blocks, weighted exactly as the released scoring code does."""
+    if dq.shape[1] != width:
+        raise ValueError(f"Short correction is {dq.shape[1]} wide, gallery image block is {width}")
+    if qt.shape[1] < width:
+        raise ValueError("Task query vector is narrower than the gallery image block")
+    return np.concatenate(((1.0 - task_weight) * nq,
+                           task_weight * qt,
+                           (short_fraction * task_weight) * dq), axis=1)
+
+
+def scores_for(query_vector, candidates):
+    values = query_vector @ candidates.T
+    if values.ndim != 1 or not np.isfinite(values).all():
+        raise ValueError("Non-finite reconstructed scores")
+    return values
+
+
+def subset_rank(query, scores, index):
+    """Rank of the target inside its own reference group, matching COMBINER's convention."""
+    target = scores[index[query.target]]
+    group = [index[name] for name in query.group if name != query.reference]
+    return 1 + int((scores[group] > target).sum())
+
+
+def recall(records, dataset):
+    metrics = {}
+    for k in CUTOFFS:
+        if all("global_rank" in r for r in records):
+            metrics[f"R@{k}"] = 100.0 * sum(r["global_rank"] <= k for r in records) / len(records)
+    if dataset == "cirr":
+        for k in (1, 2, 3):
+            metrics[f"Rs@{k}"] = 100.0 * sum(r["subset_rank"] <= k for r in records) / len(records)
+        metrics["mean(R@5,Rs@1)"] = 0.5 * (metrics["R@5"] + metrics["Rs@1"])
+    else:
+        metrics["mean(R@10,R@50)"] = 0.5 * (metrics["R@10"] + metrics["R@50"])
+    return metrics
+
+
+def reconstruct(args, bench, keys, stack, mix, tables):
+    """One pass over the gallery producing the released score vector for every query."""
+    if keys != [q.key for q in bench.queries]:
+        raise ValueError("Exported query order differs from the benchmark split")
+    width = 2048
+    by_category = {}
+    for category, (names, native, task) in tables.items():
+        by_category[category] = (names, candidate_space(native, task, width),
+                                 {name: i for i, name in enumerate(names)})
+    query_vectors = query_space(stack["nq"], stack["qt"], stack["dq"],
+                                mix["task_weight"], mix["short_fraction"], width)
+    return by_category, query_vectors
+
+
+def stage_check(args, bench, by_category, query_vectors):
+    archive = args.runs / args.dataset / RUN / "eval/short_readout" / args.split / "all"
+    records = []
+    mismatched = []
+    for row, query in enumerate(bench.queries):
+        names, candidates, index = by_category[query.category]
+        scores = scores_for(query_vectors[row], candidates)
+        record = rank_query(query, names, scores, index)
+        records.append(record)
+    for path in sorted((archive / "rankings").glob("*.json")):
+        stored = read_json(path)
+        start = int(path.stem.split("-")[0])
+        for offset, expected in enumerate(stored):
+            got = records[start + offset]
+            if any(got.get(field) != expected.get(field) for field in ("key", "global_rank", "subset_rank")):
+                mismatched.append((expected["key"], expected.get("global_rank"), got.get("global_rank")))
+    if mismatched:
+        raise ValueError(f"{len(mismatched)} of {len(records)} released rankings are not reproduced, "
+                         f"first {mismatched[0]}")
+    measured = recall(records, args.dataset)
+    reference = read_json(archive / "complete.json")["metrics"]
+    for name, value in reference.items():
+        if abs(measured[name] - value) > 1e-9:
+            raise ValueError(f"{name}: rebuilt {measured[name]:.4f} != released {value:.4f}")
+    print("released readout reproduced exactly:", {k: round(v, 2) for k, v in measured.items()})
+    return records
+
+
+def stage_orth(args, bench, by_category, query_vectors, baseline):
+    """Rank the reference group by the query with its own reference direction removed."""
+    records = []
+    for row, query in enumerate(bench.queries):
+        if query.category != "cirr":
+            records.append(baseline[row])
+            continue
+        names, candidates, index = by_category[query.category]
+        reference = candidates[index[query.reference]]
+        norm = float(reference @ reference)
+        if not math.isfinite(norm) or norm <= 0:
+            raise ValueError(f"Reference candidate vector is degenerate for {query.key}")
+        vector = query_vectors[row]
+        orthogonal = vector - (float(vector @ reference) / norm) * reference
+        if not np.isfinite(orthogonal).all():
+            raise ValueError(f"Non-finite orthogonal query for {query.key}")
+        record = dict(baseline[row])
+        record["subset_rank"] = subset_rank(query, scores_for(orthogonal, candidates), index)
+        records.append(record)
+    measured = recall(records, args.dataset)
+    before = recall(baseline, args.dataset)
+    print("global ranking unchanged, subset readout swapped:",
+          {k: (round(before[k], 2), round(measured[k], 2)) for k in measured})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", default="cirr", choices=("cirr",))
+    parser.add_argument("--split", default="val", choices=("val",))
+    parser.add_argument("--runs", type=Path, default=Path("../CIR_data/runs"))
+    parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
+    parser.add_argument("--stage", default="check", choices=("check", "orth"))
+    args = parser.parse_args()
+    root = export_root(args.runs, args.dataset)
+    bench = load_split(args.data_root, args.dataset, args.split)
+    tables = load_gallery(root)
+    keys, stack, mix = load_queries(root)
+    by_category, query_vectors = reconstruct(args, bench, keys, stack, mix, tables)
+    baseline = stage_check(args, bench, by_category, query_vectors)
+    if args.stage == "orth":
+        stage_orth(args, bench, by_category, query_vectors, baseline)
+
+
+if __name__ == "__main__":
+    main()
