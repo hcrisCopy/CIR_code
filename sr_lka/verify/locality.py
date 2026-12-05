@@ -119,6 +119,24 @@ def evaluate_adaptive(bench, rows, gamma, loading):
     return summarize(bench.dataset, records)["metrics"]
 
 
+def evaluate_class(bench, rows, beta, members):
+    """Keep the score budget, move it inside each reference's own identity neighbourhood.
+
+    The nearest `members` images to the reference are exactly the ones where "is this the same
+    object" is already settled, so the remaining decision is the edit. Their scores are permuted
+    among themselves, which leaves the retrieval budget of the whole gallery untouched.
+    """
+    records = []
+    for query, row in zip(bench.queries, rows, strict=True):
+        score = row["score"]
+        near = np.argsort(-row["identity"], kind="stable")[:members]
+        ranked = near[np.argsort(-(score[near] - beta * row["identity"][near]), kind="stable")]
+        fixed = score.copy()
+        fixed[ranked] = np.sort(score[near])[::-1]
+        records.append(rank_query(query, row["names"], fixed, row["index"]))
+    return summarize(bench.dataset, records)["metrics"]
+
+
 def evaluate(bench, rows, beta, shuffle_seed=None):
     """Rank the complete gallery with the identity prior added; shuffling breaks reference pairing."""
     donors = {}
@@ -163,6 +181,11 @@ def run(args):
     for gamma in args.gammas:
         adaptive[gamma] = evaluate_adaptive(bench, rows, gamma, loading)
         print(f"adaptive gamma={gamma}", {k: round(v, 3) for k, v in adaptive[gamma].items()}, flush=True)
+    classes = {}
+    for members in args.members:
+        for beta in args.class_betas:
+            classes[f"{members}/{beta}"] = evaluate_class(bench, rows, beta, members)
+            print(f"identity class members={members} beta={beta}", {k: round(v, 3) for k, v in classes[f"{members}/{beta}"].items()}, flush=True)
     staged = {}
     for depth in args.depths:
         for beta in args.stage_betas:
@@ -177,7 +200,7 @@ def run(args):
         dataset=args.dataset, split=args.split, queries=len(bench.queries), baseline=baseline,
         identity_only=identity_only, grid={str(b): v for b, v in grid.items()},
         shuffled={str(b): v for b, v in shuffled.items()}, shortlist=staged,
-        adaptive={str(g): v for g, v in adaptive.items()}, loading_stats=[float(loading.mean()), float(loading.std())],
+        adaptive={str(g): v for g, v in adaptive.items()}, classes=classes, loading_stats=[float(loading.mean()), float(loading.std())],
         scores=digest_file(args.runs / "_checks/verify_scores" / args.dataset / args.split / "scores.npz"),
         gallery=args.gallery, source=digest_file(Path(__file__))))
     print("saved", dest, flush=True)
@@ -189,6 +212,8 @@ if __name__ == "__main__":
     parser.add_argument("--split", default="val", choices=("val",))
     parser.add_argument("--gallery", default="sr_lka_native_location/eval/sr_lka/val/gallery_cache")
     parser.add_argument("--shuffle", type=float, nargs="*", default=[-0.3])
+    parser.add_argument("--members", type=int, nargs="*", default=[4, 8, 16, 32])
+    parser.add_argument("--class-betas", type=float, nargs="*", default=[0.05, 0.1, 0.2, 0.3])
     parser.add_argument("--gammas", type=float, nargs="*", default=[0.2, 0.3, 0.4, 0.5, 0.7, 1.0])
     parser.add_argument("--depths", type=int, nargs="*", default=[8, 16, 32, 64])
     parser.add_argument("--stage-betas", type=float, nargs="*", default=[0.1, 0.15, 0.2, 0.3, 0.5])
