@@ -174,17 +174,29 @@ python -m sr_lka.train_readout --dataset fashioniq --method short --gpus 2 --run
 python -m sr_lka.train_readout --dataset cirr --method short --gpus 2 --runs ../CIR_data/runs
 ```
 
-**训练集 token 缓存（可选，只在上面的池化头之外做局部读出时才需要）。**
+**token 缓存现状（局部读出前先看这张表，已经有的不要重抽）。** 两边都是冻结主干的 hidden states，按位置分成视觉和文本两路，只在第 7 / 14 / 28 个 block 上取值，不池化。
 
-- **抽什么**　冻结 Qwen3-VL-Embedding-2B 第 7、14 个 block 的完整视觉 token：不截断、不池化、全 2048 维。
-- **精度**　**fp16**（写入时 `values.half()`，比全精度省一半字节）；读出训练与评测都按 fp16 读回，无需再转换。
-- **抽哪里**　`../CIR_data/runs/_checks/platonic_scope_patches/<dataset>/train/`，512 图一片，中断重跑自动跳过已有分片。
-- **图序**　与 `_checks/platonic_native_patches/<dataset>/train/complete.json` 共用，先有它才能抽。
+| 侧 | 层 | 训练集 | 验证集 | 格式 |
+|---|---|---|---|---|
+| 视觉 | 28 | `{库}/main/cache/sr_lka/layer-28/all/raw/*/visual` | 同左 | bf16 / 2048（CIRR 89 G、FIQ 22 G） |
+| 视觉 | 14 | `_checks/platonic_scope_patches/cirr/train/`（仅 CIRR） | `_checks/platonic_val_patches/{库}/layer-14.pt` | fp16 / 2048 |
+| 视觉 | 7 | 同上（仅 CIRR） | `.../layer-7.pt` | fp16 / 2048 |
+| 文本 | 28 | `{库}/main/cache/math-edit-tokens/layer-28/train/packed.pt` | `.../val/packed.pt` | bf16 / 2048 |
+| 文本 | 14 | `{库}/main/cache/layer-edits/layer-14/train/all/queries/` | `.../val/all/queries/` | bf16 / 2048 |
+| 文本 | 7 | **缺** | **缺** | — |
+| DINOv3 14×14 | — | `_checks/platonic_native_patches/{库}/train/patches.f16` | `.../val/patches.f16` | fp16 / PCA-192 |
+
+**还缺两项，按顺序抽。**
+
+1. **FashionIQ 训练集视觉 patch**（7/14 层，两库唯一缺口的大件，约 38–42 G）。抽法同下表的 FashionIQ 命令。
+2. **第 7 层文本 token**（两库 train+val，约 3 G）。`scope_patches` 目前只落视觉，抽它要在同一次图文联合 forward 里顺带存 `text`。
+
+**抽取命令。** 抽的是冻结 Qwen3-VL-Embedding-2B 第 7、14 个 block 的完整视觉 token，不截断、不池化、全 2048 维，**fp16** 落盘（`values.half()`，比全精度省一半字节，读出训练与评测直接按 fp16 读回）。产物在 `../CIR_data/runs/_checks/platonic_scope_patches/<dataset>/train/`，512 图一片，中断重跑自动跳过已有分片。图序取自 `_checks/platonic_native_patches/<dataset>/train/complete.json`，先有它才能抽。
 
 ```bash
 # CIRR 训练集：16,742 图，两层共 67 G（已完成）
 python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.scope_patches --dataset cirr --split train --runs ../CIR_data/runs
-# FashionIQ 训练集：--images-from refs 只存查询参考图，约为全家库的一半（约 36–40 G）
+# FashionIQ 训练集：--images-from refs 只存查询参考图，约为全家库的一半（约 38–42 G，待抽）
 python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.scope_patches --dataset fashioniq --split train --images-from refs --runs ../CIR_data/runs
 ```
 
