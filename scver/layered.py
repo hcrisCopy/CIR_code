@@ -33,6 +33,13 @@ RUN = "sr_lka_short_readout"
 CUTOFFS = (1, 2, 5, 10, 50, 100)
 
 
+def as_numpy(value):
+    """save_tensor promotes arrays to tensors, so accept either here."""
+    if hasattr(value, "detach"):
+        return value.detach().to(torch.float32).cpu().numpy()
+    return np.asarray(value, dtype=np.float32)
+
+
 def load_raw(path):
     """Own exports only: they hold NumPy arrays, which weights_only=True refuses by design."""
     return torch.load(path, map_location="cpu", weights_only=False)
@@ -47,7 +54,7 @@ def load_gallery(root):
     tables = {}
     for path in sorted((root / "gallery").glob("*.pt")):
         part = load_raw(path)
-        tables[path.stem] = (part["names"], part["n"].astype(np.float32), part["t"].astype(np.float32))
+        tables[path.stem] = (list(part["names"]), as_numpy(part["n"]), as_numpy(part["t"]))
     if not tables:
         raise FileNotFoundError(f"No exported gallery matrices under {root / 'gallery'}")
     return tables
@@ -62,7 +69,7 @@ def load_queries(root):
     keys = [key for part in pieces for key in part["ids"]]
     stack = {}
     for field in ("nq", "qt", "dq", "short"):
-        stack[field] = np.concatenate([part[field].astype(np.float32) for part in pieces])
+        stack[field] = np.concatenate([as_numpy(part[field]) for part in pieces])
     mix = pieces[0]["mix"]
     for part in pieces[1:]:
         if part["mix"] != mix:
