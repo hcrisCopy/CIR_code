@@ -50,7 +50,7 @@ def fit_codebook(tokens, k, iterations, seed):
 
 def image_slots(tokens, lengths, codebook, temperature):
     """Soft assignment keeps a token usable by several attributes instead of forcing a hard split."""
-    offsets = torch.cat((torch.zeros(1, dtype=torch.long), lengths.cumsum(0)))
+    offsets = torch.cat((torch.zeros(1, dtype=torch.long, device=lengths.device), lengths.cumsum(0)))
     out = torch.empty((len(lengths), codebook.shape[0], tokens.shape[1]), dtype=torch.float16)
     block = 128
     for start in range(0, len(lengths), block):
