@@ -80,7 +80,7 @@ def statistics(reference, candidate, words, temperature):
 @torch.inference_mode()
 def run(args, rank, world, device):
     bench = load_split(args.data_root, args.dataset, args.split)
-    patches, offsets = patch_index(args.runs / args.cache / "patches.pt", list(bench.image_paths))
+    patches, offsets = patch_index(args.runs / args.cache, list(bench.image_paths))
     position = {n: i for i, n in enumerate(bench.image_paths)}
     directory = args.runs / args.dataset / "main/cache/layer-edits" / f"layer-{args.layer}" / args.split / "all"
     spans = word_spans(directory, [q.key for q in bench.queries])
