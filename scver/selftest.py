@@ -48,7 +48,8 @@ def check_evidence(model):
         assert (norms - norms[0]).abs().max() < 2e-2, (i, norms)
     attention = model.evidence(qwen, native, mask)["attention"]
     for i, span in enumerate(spans):
-        assert attention[i, :, span:].abs().max() < 1e-8, f"padding received attention at {i}"
+        if span < width:
+            assert attention[i, :, span:].abs().max() < 1e-8, f"padding received attention at {i}"
         assert (attention[i, :, :span].sum(1) - 1).abs().max() < 1e-5, i
     print("evidence ok: slots unit norm, padding silent")
 
