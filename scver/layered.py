@@ -228,14 +228,81 @@ def stage_orth(args, bench, by_category, query_vectors, baseline, task_width):
     return records
 
 
+def folds_by_reference(bench, count=3):
+    """Group queries by reference image so no reference is calibrated and reported at once."""
+    groups = {}
+    for row, query in enumerate(bench.queries):
+        groups.setdefault(query.reference, []).append(row)
+    keys = sorted(groups)
+    assignment = np.zeros(len(bench.queries), dtype=np.int64)
+    for position, name in enumerate(keys):
+        for row in groups[name]:
+            assignment[row] = position % count
+    return assignment
+
+
+def stage_crossfit(args, bench, by_category, query_vectors, baseline, task_width):
+    """Pick the removal strength on held-out references, then report the outer-fold result."""
+    assignment = folds_by_reference(bench, args.folds)
+    grid = [step / 20 for step in range(0, 21)]
+    chosen = {}
+    scored = {}
+    for fold in range(args.folds):
+        inner = assignment != fold
+        best = None
+        for beta in grid:
+            records = orth_records(args, bench, by_category, query_vectors, baseline, task_width,
+                                   beta, subset=inner)
+            value = recall(records, args.dataset)["Rs@1"]
+            scored[(fold, beta)] = value
+            if best is None or value > best[1]:
+                best = (beta, value)
+        chosen[fold] = best[0]
+    records = []
+    for fold in range(args.folds):
+        records.extend(orth_records(args, bench, by_category, query_vectors, baseline, task_width,
+                                    chosen[fold], subset=assignment != fold,
+                                    take=assignment == fold))
+    measured = recall(records, args.dataset)
+    before = recall(baseline, args.dataset)
+    print("cross-fitted removal strength per fold:", chosen)
+    for name in measured:
+        print(f"  {name:<18} {before[name]:7.2f} -> {measured[name]:7.2f}  "
+              f"({measured[name] - before[name]:+.2f})")
+    return records
+
+
+def orth_records(args, bench, by_category, query_vectors, baseline, task_width, beta,
+                 subset=None, take=None):
+    """Orthogonal subset ranks for the selected rows; others keep the released numbers."""
+    spans = block_slices((query_vectors.shape[1] - 2048 - task_width, task_width, 2048))
+    chosen = {"concat": [(0, query_vectors.shape[1])], "block": spans,
+              "native": spans[:1], "short": spans[2:]}[args.mode]
+    records = list(baseline)
+    for row, query in enumerate(bench.queries):
+        if query.category != "cirr":
+            continue
+        if (subset is not None and not subset[row]) or (take is not None and not take[row]):
+            continue
+        names, candidates, index = by_category[query.category]
+        reference = candidates[index[query.reference]]
+        orthogonal = remove_reference(query_vectors[row], reference, beta, chosen)
+        record = dict(baseline[row])
+        record["subset_rank"] = rank_query(query, names, scores_for(orthogonal, candidates),
+                                           index)["subset_rank"]
+        records[row] = record
+    return records
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", default="cirr", choices=("cirr",))
     parser.add_argument("--split", default="val", choices=("val",))
     parser.add_argument("--runs", type=Path, default=Path("../CIR_data/runs"))
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
-    parser.add_argument("--stage", default="check", choices=("check", "orth"))
+    parser.add_argument("--stage", default="check", choices=("check", "orth", "crossfit"))
     parser.add_argument("--mode", default="block", choices=("concat", "block", "native", "short"))
+    parser.add_argument("--folds", type=int, default=3)
     parser.add_argument("--beta", type=float, default=1.0,
                         help="How much of the reference direction to remove; 1 is the zero-parameter value")
     args = parser.parse_args()
@@ -248,6 +315,8 @@ def main():
     baseline = stage_check(args, bench, by_category, query_vectors)
     if args.stage == "orth":
         stage_orth(args, bench, by_category, query_vectors, baseline, task_width)
+    elif args.stage == "crossfit":
+        stage_crossfit(args, bench, by_category, query_vectors, baseline, task_width)
 
 
 if __name__ == "__main__":
