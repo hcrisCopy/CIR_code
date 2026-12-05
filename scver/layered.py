@@ -27,10 +27,15 @@ from data import load_split
 from gallery_cache import shards
 from metrics import rank_query, summarize
 from runtime import read_json
-from sr_lka.features import load_tensor
+
 
 RUN = "sr_lka_short_readout"
 CUTOFFS = (1, 2, 5, 10, 50, 100)
+
+
+def load_raw(path):
+    """Own exports only: they hold NumPy arrays, which weights_only=True refuses by design."""
+    return torch.load(path, map_location="cpu", weights_only=False)
 
 
 def export_root(runs, dataset):
@@ -41,7 +46,7 @@ def load_gallery(root):
     """Per-category candidate matrices of the released readout: native part and task part."""
     tables = {}
     for path in sorted((root / "gallery").glob("*.pt")):
-        part = load_tensor(path)
+        part = load_raw(path)
         tables[path.stem] = (part["names"], part["n"].astype(np.float32), part["t"].astype(np.float32))
     if not tables:
         raise FileNotFoundError(f"No exported gallery matrices under {root / 'gallery'}")
@@ -53,7 +58,7 @@ def load_queries(root):
     paths = sorted((root / "queries").glob("*.pt"))
     if not paths:
         raise FileNotFoundError(f"No exported query shards under {root / 'queries'}")
-    pieces = [load_tensor(path) for path in paths]
+    pieces = [load_raw(path) for path in paths]
     keys = [key for part in pieces for key in part["ids"]]
     stack = {}
     for field in ("nq", "qt", "dq", "short"):
