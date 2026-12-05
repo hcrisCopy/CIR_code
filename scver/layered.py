@@ -156,7 +156,11 @@ def stage_check(args, bench, by_category, query_vectors):
 
 
 def stage_orth(args, bench, by_category, query_vectors, baseline):
-    """Rank the reference group by the query with its own reference direction removed."""
+    """Rank the reference group by the query with its own reference direction removed.
+
+    Only the subset rank is taken from the orthogonal readout; the global rank stays the released
+    one, so R@1/R@5/R@10/R@50 cannot move and the change is attributable to the group decision.
+    """
     records = []
     for row, query in enumerate(bench.queries):
         if query.category != "cirr":
@@ -168,16 +172,20 @@ def stage_orth(args, bench, by_category, query_vectors, baseline):
         if not math.isfinite(norm) or norm <= 0:
             raise ValueError(f"Reference candidate vector is degenerate for {query.key}")
         vector = query_vectors[row]
-        orthogonal = vector - (float(vector @ reference) / norm) * reference
+        orthogonal = vector - (args.beta * float(vector @ reference) / norm) * reference
         if not np.isfinite(orthogonal).all():
             raise ValueError(f"Non-finite orthogonal query for {query.key}")
         record = dict(baseline[row])
-        record["subset_rank"] = subset_rank(query, scores_for(orthogonal, candidates), index)
+        record["subset_rank"] = rank_query(query, names, scores_for(orthogonal, candidates),
+                                           index)["subset_rank"]
         records.append(record)
     measured = recall(records, args.dataset)
     before = recall(baseline, args.dataset)
-    print("global ranking unchanged, subset readout swapped:",
-          {k: (round(before[k], 2), round(measured[k], 2)) for k in measured})
+    print(f"beta={args.beta}: global ranking kept, subset readout swapped:")
+    for name in measured:
+        print(f"  {name:<18} {before[name]:7.2f} -> {measured[name]:7.2f}  "
+              f"({measured[name] - before[name]:+.2f})")
+    return records
 
 
 def main():
@@ -187,6 +195,8 @@ def main():
     parser.add_argument("--runs", type=Path, default=Path("../CIR_data/runs"))
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     parser.add_argument("--stage", default="check", choices=("check", "orth"))
+    parser.add_argument("--beta", type=float, default=1.0,
+                        help="How much of the reference direction to remove; 1 is the zero-parameter value")
     args = parser.parse_args()
     root = export_root(args.runs, args.dataset)
     bench = load_split(args.data_root, args.dataset, args.split)
