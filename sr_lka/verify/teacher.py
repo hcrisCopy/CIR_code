@@ -82,7 +82,8 @@ class Reader:
                                                   instruction=INSTRUCTION) for name in names]
         values = []
         for i, j in shards(len(pairs), size):
-            values.extend(self.rerank.compute_scores(self.rerank.tokenize(pairs[i:j])))
+            batch = self.rerank.tokenize(pairs[i:j]).to(self.rerank.model.device)
+            values.extend(self.rerank.compute_scores(batch))
         return np.asarray(values, dtype=np.float32)
 
 
