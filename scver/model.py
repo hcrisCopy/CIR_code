@@ -169,8 +169,9 @@ class Competition(nn.Module):
                                    (beta[..., None] * new_score).sum(1),
                                    (beta[..., None] * old_score).sum(1)), dim=-1)
         context = self.set_context(coordinates)
-        shared = context.mean(1, keepdim=True).expand_as(coordinates)
-        spread = context.max(1, keepdim=True).values.expand_as(coordinates)
+        width = coordinates.shape[1]
+        shared = context.mean(1, keepdim=True).expand(-1, width, -1)
+        spread = context.max(1, keepdim=True).values.expand(-1, width, -1)
         pooled = torch.cat((coordinates, shared, spread), dim=-1)
         correction = self.eta * torch.tanh(self.correct(pooled).squeeze(-1))
         return dict(local=local, correction=correction, coordinates=coordinates,
