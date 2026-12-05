@@ -191,10 +191,10 @@ def train(args, device):
             optimizer.step()
             scheduler.step()
             seen += len(rows)
-            totals["loss"] += float(loss) * len(rows)
-            totals["global_"] += float(global_loss) * len(rows)
-            totals["sibling"] += float(sibling_loss) * len(rows)
-            totals["local"] += float(local_loss) * len(rows)
+            totals["loss"] += float(loss.detach()) * len(rows)
+            totals["global_"] += float(global_loss.detach()) * len(rows)
+            totals["sibling"] += float(sibling_loss.detach()) * len(rows)
+            totals["local"] += float(local_loss.detach()) * len(rows)
             bar.set_postfix(loss=f"{float(loss):.4f}", g=f"{float(global_loss):.4f}")
         record = {key: value / max(seen, 1) for key, value in totals.items()}
         record.update(epoch=epoch, lr=scheduler.get_last_lr()[0], seconds=time.time() - started,
