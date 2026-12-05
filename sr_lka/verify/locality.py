@@ -38,6 +38,12 @@ FOLDS = 5
 
 def gallery_matrix(bench, directory):
     """The frozen image-only embeddings, in benchmark image order."""
+    # The shared cache nests one hashed directory per encoder identity.
+    if not any(directory.glob("*.pt")):
+        nested = sorted(path for path in directory.iterdir() if path.is_dir())
+        if len(nested) != 1:
+            raise FileNotFoundError(f"Expected exactly one gallery identity under {directory}")
+        directory = nested[0]
     ids = list(bench.image_paths)
     blocks = []
     for start, end in shards(len(ids), 32):
