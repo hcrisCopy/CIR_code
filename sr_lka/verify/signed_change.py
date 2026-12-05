@@ -69,13 +69,18 @@ def centred(value):
 
 
 @torch.inference_mode()
-def statistics(reference, candidate, words, temperature):
+def statistics(reference, candidate, words):
+    """Per-word strongest response in one image; the three statistics differ only in how they use it.
+
+    Images have different patch counts, so a support map cannot be carried from the reference to a
+    candidate. The per-word maximum is well defined on both sides and keeps the comparison exact:
+    the three statistics share the same evidence and differ only by the reference subtraction and
+    the sign, which is the single factor this experiment is meant to isolate.
+    """
     r, c, h = centred(reference), centred(candidate), centred(words)
-    support = torch.softmax((h @ r.T) / temperature, dim=1)          # words x reference patches
-    change = (support @ c) - (support @ r)                            # words x channels
-    signed = (h * change).sum(1)
-    exist = (h @ c.T).amax(1)
-    return signed.sum(), exist.sum(), signed.abs().sum()
+    here, there = (h @ c.T).amax(1), (h @ r.T).amax(1)
+    change = here - there
+    return change.sum(), here.sum(), change.abs().sum()
 
 
 @torch.inference_mode()
@@ -97,13 +102,13 @@ def run(args, rank, world, device):
         values = {"signed": [], "exist": [], "absolute": []}
         for name in group:
             candidate = patches[offsets[position[name]]:offsets[position[name] + 1]].to(device)
-            signed, exist, absolute = statistics(reference, candidate, words, args.temperature)
+            signed, exist, absolute = statistics(reference, candidate, words)
             values["signed"].append(float(signed))
             values["exist"].append(float(exist))
             values["absolute"].append(float(absolute))
         records.append(dict(key=query.key, target=group.index(query.target),
                             scores={k: v for k, v in values.items()}))
-    report = dict(dataset=args.dataset, split=args.split, layer=args.layer, temperature=args.temperature,
+    report = dict(dataset=args.dataset, split=args.split, layer=args.layer,
                   queries=len(records), chance=100.0 / len(records[0]["scores"]["signed"]), metrics={},
                   cache=args.cache, source=digest_file(Path(__file__)))
     for name in ("exist", "absolute", "signed"):
@@ -131,7 +136,6 @@ if __name__ == "__main__":
     parser.add_argument("--split", default="val", choices=("val",))
     parser.add_argument("--layer", type=int, default=14, choices=(7, 14))
     parser.add_argument("--cache", default="_checks/platonic_val_patches/cirr/val/layer-14.pt")
-    parser.add_argument("--temperature", type=float, default=0.05)
     parser.add_argument("--limit", type=int, default=0, help="0 scores every query.")
     parser.add_argument("--runs", type=Path, default=Path("../CIR_data/runs"))
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
