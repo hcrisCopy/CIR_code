@@ -25,15 +25,67 @@ from data import load_split
 from gallery_cache import shards
 from runtime import save_tensor, write_json
 from sr_lka.encoder import FrozenReadout
+from sr_lka.features import load_tensor
 from sr_lka.platonic.patch_store import (CURRENT, native_order, open_store,
                                          patch_directory)
 
 
 DEPTHS = (7, 14)
+# The basis is fitted on a subsample of training patches: enough rows to determine the
+# 512 leading directions of a 2048-dim token, few enough to keep the SVD small.
+SAMPLE_IMAGES = 512
+SAMPLE_PATCHES = 32
 
 
 @torch.inference_mode()
-def capture(model, paths, layers, want_final):
+def fit_basis(args, bench, names, model, directory, device, layers):
+    """Training-only PCA basis, so both depths fit on disk and on the device.
+
+    A full-precision training table costs about 3.2 MB per image per two depths, and the
+    training gallery is an order of magnitude larger than the validation one. Projecting
+    onto a basis fitted on training patches keeps the position information that a word
+    alignment uses, at a quarter of the bytes, and matches what the DINOv3 cache already
+    does. The basis is never fitted on the reported split.
+    """
+    path = directory / "basis" / "projection.pt"
+    if path.exists():
+        return load_tensor(path)
+    if args.split != "train":
+        raise ValueError("A projection basis has to be fitted on the training split; "
+                         "project the reported split onto a training basis instead")
+    rng = torch.Generator().manual_seed(42)
+    take = min(len(names), SAMPLE_IMAGES)
+    picked = [names[i] for i in torch.randperm(len(names), generator=rng)[:take].tolist()]
+    depth = layers[-1]
+    rows = []
+    for a in tqdm(range(0, len(picked), args.batch_size), desc="fit basis"):
+        chunk = picked[a:a + args.batch_size]
+        out, _, counts, _ = capture(model, [bench.image_paths[n] for n in chunk], [depth], False)
+        tokens = out[depth].float()
+        start = 0
+        for count in counts.tolist():
+            count = int(count)
+            if count <= 0:
+                continue
+            pick = torch.randperm(count, generator=rng)[:SAMPLE_PATCHES].to(tokens.device)
+            rows.append(tokens[start + pick].cpu())
+            start += count
+    values = torch.cat(rows)
+    center = values.mean(0)
+    values -= center
+    if len(values) <= args.width:
+        raise ValueError(f"Need more than {args.width} sampled patches, got {len(values)}")
+    _, _, vt = torch.linalg.svd(values, full_matrices=False)
+    axes = vt[:args.width].T.contiguous()
+    save_tensor(path, dict(axes=axes, center=center, width=args.width, depth=depth,
+                           images=take, patches=len(values)))
+    print(f"basis written {path} from {len(values)} training patches", flush=True)
+    return dict(axes=axes, center=center, width=args.width)
+
+
+
+@torch.inference_mode()
+def capture(model, paths, layers, want_final, basis=None):
     """Visual token spans of the requested blocks, plus the final state when asked.
 
     A pre-hook on block L sees the sequence that block consumes, which is the state the
@@ -57,11 +109,18 @@ def capture(model, paths, layers, want_final):
     columns, valid = layout.visual.columns, layout.visual.valid
     if int(valid.sum(1).min()) < 1:
         raise ValueError("A gallery image produced no visual token")
-    out = {layer: captured[layer][0][rows[:, None], columns][valid].float().half().cpu()
+    out = {layer: captured[layer][0][rows[:, None], columns][valid].float()
            for layer in layers}
-    spans = (final[rows[:, None], columns][valid].float().half().cpu()
-             if want_final else None)
-    return out, spans, valid.sum(1).cpu(), int(valid.size(1))
+    spans = final[rows[:, None], columns][valid].float() if want_final else None
+    if basis is not None:
+        centre = basis["center"].to(final.device)
+        axes = basis["axes"].to(final.device)
+        out = {layer: (values - centre) @ axes for layer, values in out.items()}
+        if spans is not None:
+            spans = (spans - centre) @ axes
+    return ({layer: values.half().cpu() for layer, values in out.items()},
+            None if spans is None else spans.half().cpu(),
+            valid.sum(1).cpu(), int(valid.size(1)))
 
 
 def image_order(args, bench):
@@ -120,6 +179,9 @@ def main():
                              "refs keeps only the query reference images")
     parser.add_argument("--final", action="store_true",
                         help="Also store the final state; it already exists for train")
+    parser.add_argument("--width", type=int, default=0,
+                        help="Project onto this many training PCA directions; 0 keeps "
+                             "the full 2048-dim token")
     parser.add_argument("--limit", type=int, default=0)
     args = parser.parse_args()
 
@@ -138,7 +200,7 @@ def main():
     identity = dict(dataset=args.dataset, split=args.split, images=names, layers=layers,
                     final=bool(args.final), batch_size=args.batch_size,
                     shard=args.shard, images_from=args.images_from,
-                    model_path=str(args.model_path))
+                    model_path=str(args.model_path), width=int(args.width))
     # The image order is written before extraction so a reader can map names to rows even
     # if the run is interrupted and resumed later.
     existing = directory / "config.json"
@@ -160,7 +222,11 @@ def main():
     if model.depth != 28:
         raise ValueError(f"Expected a 28-block backbone, found {model.depth}")
 
-    total_patches, width = 0, 0
+    basis = None
+    if args.width:
+        basis = fit_basis(args, bench, names, model, directory, device, layers)
+
+    total_patches, columns_per_image = 0, 0
     boundaries = list(shards(len(names), args.shard, rank, world))
     done = 0
     for start, end in tqdm(boundaries, desc=f"{args.dataset}/{args.split} shards",
@@ -177,7 +243,8 @@ def main():
         for a in range(start, end, args.batch_size):
             b = min(a + args.batch_size, end)
             paths = [bench.image_paths[n] for n in names[a:b]]
-            out, spans, count, width = capture(model, paths, layers, args.final)
+            out, spans, count, columns_per_image = capture(model, paths, layers,
+                                                           args.final, basis)
             for layer in layers:
                 collected[layer].append(out[layer])
             if args.final:
@@ -204,7 +271,7 @@ def main():
             raise ValueError(f"cache holds {len(counts)} rows but {len(names)} were planned")
         write_json(directory / "config.json", dict(
             identity, patches_per_image=int(sum(counts) / max(len(counts), 1)),
-            padded_columns=width, skipped_shards=done))
+            padded_columns=columns_per_image, skipped_shards=done))
         print("written", directory, json.dumps(dict(images=len(names),
                                                     patches=sum(counts),
                                                     layers=layers, final=args.final,
