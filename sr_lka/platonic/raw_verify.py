@@ -57,6 +57,16 @@ def query_cache(args, bench, official, adapter, dest, rank, world, device):
                       source={f: digest_file(root / f) for f in encoder_files}, torch=str(torch.__version__),
                       device=torch.cuda.get_device_name(device))
     batch = official['batch_size']
+    # The published cache records the GPU model name and the torch version.  Those two entries say
+    # nothing about the encoded vectors, and re-encoding on another card shifts the native ranking,
+    # so a cache whose other fields all match is reused as it stands instead of being rebuilt.
+    manifest = dest / "config.json"
+    volatile = {'device', 'torch'}
+    if not args.clean_queries and manifest.is_file():
+        stored = read_json(manifest)
+        if ({k: v for k, v in stored.items() if k not in volatile}
+                == {k: v for k, v in config.items() if k not in volatile}):
+            config = stored
     with stage_directory(dest, config, args.clean_queries, rank):
         needed = [(a, b) for a, b in shards(len(bench.queries), batch, rank, world)
                   if not shard_file(dest, a, b, 'pt').is_file()]
