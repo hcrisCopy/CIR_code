@@ -44,12 +44,11 @@ class Inputs:
         self.names = gallery_order(args.runs, args.dataset)
         index = {name: i for i, name in enumerate(self.names)}
         # `image_paths` also covers images of other splits; only the training candidates matter.
-        needed = {n for values in self.bench.galleries.values() for n in values}
-        needed |= {q.reference for q in self.bench.queries}
+        needed = {q.reference for q in self.bench.queries}
         needed |= {q.target for q in self.bench.queries if q.target is not None}
         absent = sorted(n for n in needed if n not in index)
         if absent:
-            raise KeyError(f"{len(absent)} training candidates are outside the token cache, "
+            raise KeyError(f"{len(absent)} queries reference an image absent from the token cache, "
                            f"first {absent[0]}")
         self.visual = VisualTokens(args.runs, args.dataset, "train", self.names)
         self.native = DinoPatches(args.runs, args.dataset, "train", self.names)

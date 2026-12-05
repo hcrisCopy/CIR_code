@@ -28,10 +28,17 @@ def legal_masks(bench, names, queries, siblings="negative"):
         raise ValueError("Gallery names contain duplicates")
     categories = list(bench.galleries)
     allowed_per_category = torch.zeros(len(categories), len(names), dtype=torch.bool)
+    outside = 0
     for row, category in enumerate(categories):
-        members = [index[n] for n in bench.galleries[category]]
+        members = [index[n] for n in bench.galleries[category] if n in index]
+        outside += len(bench.galleries[category]) - len(members)
         allowed_per_category[row] = False
         allowed_per_category[row, members] = True
+    if outside:
+        # These images never appear as a reference or a target, so the token cache skipped them.
+        # They can only act as negatives, and dropping them leaves the training pool slightly
+        # smaller while every query keeps its target. Evaluation still uses the full gallery.
+        print(f"training pool excludes {outside} gallery images with no query role", flush=True)
     category_of = torch.tensor([categories.index(q.category) for q in queries], dtype=torch.long)
     target = torch.tensor([index[q.target] for q in queries], dtype=torch.long)
     reference = torch.tensor([index[q.reference] for q in queries], dtype=torch.long)
