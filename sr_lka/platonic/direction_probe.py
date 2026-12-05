@@ -70,7 +70,7 @@ def folds_by_reference(reference, folds):
     if len(unique) < folds:
         raise ValueError(f"{len(unique)} references cannot be split into {folds} folds")
     assignment = torch.randperm(len(unique), generator=torch.Generator().manual_seed(42)) % folds
-    return assignment[inverse]
+    return assignment.to(inverse.device)[inverse]
 
 
 def ridge(x, y, fit, ridge):
