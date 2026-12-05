@@ -51,8 +51,9 @@ def names_for(runs: Path, dataset: str, split: str) -> list[str]:
                      / "complete.json")["ids"]
 
 
-def token_path(runs: Path, dataset: str, split: str) -> Path:
-    return runs / "scver" / "pool" / dataset / split
+def token_path(runs: Path, dataset: str, split: str, layer: int) -> Path:
+    """Pooled matrices are per depth: layer 14 and 28 must never overwrite each other."""
+    return runs / "scver" / "pool" / dataset / f"layer-{layer}" / split
 
 
 @torch.inference_mode()
@@ -81,7 +82,7 @@ def prep(args, device):
         raise ValueError(f"{int((~done).sum())} images received no pooled vector")
     if not (torch.isfinite(qwen_pool.float()).all() and torch.isfinite(dino_pool.float()).all()):
         raise ValueError("Non-finite pooled vectors")
-    destination = token_path(args.runs, args.dataset, args.split)
+    destination = token_path(args.runs, args.dataset, args.split, args.layer)
     destination.mkdir(parents=True, exist_ok=True)
     save_tensor(destination / POOL, dict(names=names, qwen=qwen_pool, dino=dino_pool,
                                          qwen_dim=2048, dino_dim=int(dino_pool.shape[-1]),
@@ -119,9 +120,11 @@ def build(args, bench_split, device):
     bench = load_split(args.data_root, args.dataset, bench_split, show_progress=True)
     names = names_for(args.runs, args.dataset, bench_split)
     index = {n: i for i, n in enumerate(names)}
-    pool = load_tensor(token_path(args.runs, args.dataset, bench_split) / POOL)
+    pool = load_tensor(token_path(args.runs, args.dataset, bench_split, args.layer) / POOL)
     if pool["names"] != names:
         raise ValueError("Pooled vectors were written for a different image order")
+    if int(pool["layer"]) != args.layer:
+        raise ValueError(f"Pooled vectors are from depth {int(pool['layer'])}, not {args.layer}")
     directory = args.runs / "_checks" / "platonic_task_edit_tokens" / args.dataset / bench_split
     tokens = load_task_edit_tokens(directory, [q.key for q in bench.queries], device=device)
     lookup = torch.tensor([index[q.reference] for q in bench.queries], dtype=torch.long)
