@@ -32,6 +32,7 @@ from metrics import rank_query, summarize
 from runtime import distributed, write_json
 from sr_lka.features import load_tensor
 from sr_lka.platonic.local_retrieval import (_reduce, load_words, read_baseline, segment_soft_max)
+from sr_lka.platonic.patch_store import patch_directory
 
 
 GALLERY_BLOCK = 512
@@ -57,7 +58,7 @@ def arms(layers):
 def open_fields(runs, dataset, split, names, layer):
     """Row offsets of each gallery image inside the cached patch table, in gallery order."""
     import json
-    directory = runs / "_checks" / "platonic_val_patches" / dataset / split
+    directory = patch_directory(runs, dataset, split)
     config = json.load(open(directory / "config.json", encoding="utf-8"))
     order = {name: i for i, name in enumerate(config["images"])}
     missing = [name for name in names if name not in order]

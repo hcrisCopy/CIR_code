@@ -35,8 +35,7 @@ from tqdm import tqdm
 from data import load_split
 from metrics import rank_query, summarize
 from runtime import distributed, write_json
-from sr_lka.features import load_tensor
-
+from sr_lka.platonic.patch_store import open_store
 
 
 TEMPERATURES = (0.05, 0.08, 0.2, 0.5, 1.0)
@@ -81,29 +80,13 @@ def load_words(root, dataset, split, keys):
 
 
 def load_patch_table(root, dataset, split, names, layer):
-    """Gather every cached visual token, ordered as the gallery, with image boundaries."""
-    import json
-    directory = root / "_checks" / "platonic_val_patches" / dataset / split
-    config_path = directory / "config.json"
-    if not config_path.exists():
-        raise FileNotFoundError(f"No validation patch cache under {directory}; "
-                                f"run sr_lka.platonic.val_patches first")
-    config = json.load(open(config_path))
-    order = {n: i for i, n in enumerate(config["images"])}
-    missing = [n for n in names if n not in order]
-    if missing:
-        raise KeyError(f"{len(missing)} gallery images are outside the patch cache, "
-                       f"first: {missing[0]}")
-    path = directory / ("final.pt" if layer == "final" else f"layer-{layer}.pt")
-    tiles = load_tensor(path)
-    lengths = load_tensor(directory / "lengths.pt")
-    bounds = torch.cat((torch.zeros(1, dtype=torch.long), lengths.cumsum(0)))
-    picks = [order[n] for n in names]
-    pieces = [tiles[int(bounds[i]):int(bounds[i + 1])] for i in picks]
-    counts = [int(lengths[i]) for i in picks]
-    if sum(counts) != sum(p.size(0) for p in pieces):
-        raise ValueError("Patch spans do not match the recorded per-image lengths")
-    return torch.cat(pieces), counts
+    """Gather every cached visual token, ordered as the gallery, with image boundaries.
+
+    The store hides whether the split is one tensor per layer or a set of shards, so a
+    training gallery is never assembled unless a caller asks for all of it.
+    """
+    store = open_store(root, dataset, split)
+    return store.read(layer, store.rows_of(names))
 
 
 def segment_soft_max(sims, boundaries, temperature):

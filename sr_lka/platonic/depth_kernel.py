@@ -41,6 +41,7 @@ import torch
 from data import load_split
 from runtime import distributed, write_json
 from sr_lka.features import load_tensor
+from sr_lka.platonic.patch_store import patch_directory
 
 
 LAYERS = ("7", "14", "final")
@@ -281,7 +282,7 @@ def displacements(means, index, pairs):
 
 
 def run(args):
-    directory = args.runs / "_checks/platonic_val_patches" / args.dataset / args.split
+    directory = patch_directory(args.runs, args.dataset, args.split)
     if not (directory / "config.json").exists():
         raise FileNotFoundError(f"No patch cache under {directory}; run val_patches first")
     names, lengths = read_cache(directory)
