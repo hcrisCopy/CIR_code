@@ -42,7 +42,10 @@ class VisualTokens:
         self.layer, self.names = layer, list(names)
         # Depth 28 is stored under the `final` payload name by scope_patches; both the training
         # shards and the packed validation table use that suffix.
+        # The packed validation table is `final.pt`; scope_patches names its training shards
+        # `*.layer-final.pt`. The two suffixes differ, so keep them separate.
         self.payload = "final" if layer == 28 else f"layer-{layer}"
+        self.shard_suffix = "layer-final" if layer == 28 else f"layer-{layer}"
         self.index = {name: i for i, name in enumerate(self.names)}
         if len(self.index) != len(self.names):
             raise ValueError("The requested image order contains duplicates")
@@ -80,7 +83,7 @@ class VisualTokens:
         native = read_json(native_directory / "complete.json")["ids"]
         if len(native) != len(self.names) or set(native) != set(self.names):
             raise ValueError("The training token cache and the requested image order differ")
-        shards = sorted(token_directory.glob(f"*.{self.payload}.pt"))
+        shards = sorted(token_directory.glob(f"*.{self.shard_suffix}.pt"))
         if not shards:
             raise FileNotFoundError(f"No layer-{self.layer} training shards in {token_directory}; "
                                     f"extract them with sr_lka.platonic.scope_patches")
