@@ -174,6 +174,22 @@ python -m sr_lka.train_readout --dataset fashioniq --method short --gpus 2 --run
 python -m sr_lka.train_readout --dataset cirr --method short --gpus 2 --runs ../CIR_data/runs
 ```
 
+**训练集 token 缓存（可选，只在上面的池化头之外做局部读出时才需要）。**
+
+- **抽什么**　冻结 Qwen3-VL-Embedding-2B 第 7、14 个 block 的完整视觉 token：不截断、不池化、全 2048 维。
+- **精度**　**fp16**（写入时 `values.half()`，比全精度省一半字节）；读出训练与评测都按 fp16 读回，无需再转换。
+- **抽哪里**　`../CIR_data/runs/_checks/platonic_scope_patches/<dataset>/train/`，512 图一片，中断重跑自动跳过已有分片。
+- **图序**　与 `_checks/platonic_native_patches/<dataset>/train/complete.json` 共用，先有它才能抽。
+
+```bash
+# CIRR 训练集：16,742 图，两层共 67 G（已完成）
+python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.scope_patches --dataset cirr --split train --runs ../CIR_data/runs
+# FashionIQ 训练集：--images-from refs 只存查询参考图，约为全家库的一半（约 36–40 G）
+python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.scope_patches --dataset fashioniq --split train --images-from refs --runs ../CIR_data/runs
+```
+
+末层不在这里抽：训练集末层 patch 已存在 `../CIR_data/runs/<dataset>/main/cache/sr_lka/layer-28/all/raw/`，确需在末层训练才加 `--final`。验证集三层（7/14/final，27 G）在 `_checks/platonic_val_patches/`，不需要重抽。
+
 训练校准曲线在 `../CIR_data/runs/_checks/platonic_short_readout/<dataset>/calibration.png`。历次方法、分项指标和分析目录见项目工作区的 `../CIR_research/record/SR-LKA实验交接.md`。
 
 ### 4. 评测 SR-LKA
