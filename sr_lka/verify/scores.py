@@ -32,6 +32,9 @@ from metrics import normalized_features, rank_query, summarize
 from runtime import digest_file, distributed, read_json, save_tensor, stage_directory, synchronize, write_json
 from sr_lka.features import load_tensor
 from sr_lka.platonic import dual_inference as dual, dual_readout, short_inference as si
+from sr_lka.platonic.assignment_inference import prepare_native
+from sr_lka.platonic.raw_verify import official_gallery
+from sr_lka.platonic.transfer import native_stage
 
 
 RUN = "sr_lka_short_readout"
@@ -39,11 +42,37 @@ TOPK = 64
 
 
 @torch.inference_mode()
+def native_parts(args, bench, rank, world, device):
+    """Reuse the published native query shards; keep every guard except the recorded GPU name."""
+    stage = native_stage(args)
+    formal, cfg, _ = prepare_native(args, bench, stage, rank, world, device)
+    adapter = stage / "adapter.pt"
+    width = load_tensor(adapter)["model_args"]["rank"]
+    gallery = official_gallery(bench, formal.parent / "gallery_cache", cfg, 2048 + width + 1)
+    cache = args.runs / "_checks/platonic_raw" / args.dataset / "queries"
+    cached = read_json(cache / "config.json")
+    if rank == 0:
+        # `query_cache` also pins the device name, which changes with the rented GPU and does not
+        # affect the frozen forward. Everything that identifies the model, inputs or rows stays.
+        if (cached["dataset"] != args.dataset or cached["adapter"] != cfg["adapter_sha256"]
+                or cached["base_model"] != cfg["base_model"] or cached["batch_size"] != cfg["batch_size"]
+                or cached["inputs"] != cfg["inputs"]):
+            raise ValueError("Published native query shards were produced by a different model or input set")
+    batch = cfg["batch_size"]
+    for a, b in shards(len(bench.queries), batch):
+        if not shard_file(cache, a, b, "pt").is_file():
+            raise FileNotFoundError(f"Missing published native query shard {a}:{b} under {cache}")
+        if load_tensor(shard_file(cache, a, b, "pt"))["ids"] != [q.key for q in bench.queries[a:b]]:
+            raise ValueError(f"Published native query rows differ at {a}:{b}")
+    return formal, cfg, gallery, cache
+
+
+@torch.inference_mode()
 def branches(args, run_dir, bench, rank, world, device):
     """Rebuild the three frozen scoring branches exactly as the released inference does."""
     weights, manifest = si.package(args, run_dir, rank)
     parent = manifest["parent"]
-    formal, cfg, _, gallery, cache, _ = si.native(args, run_dir, weights, parent, bench, rank, world, device)
+    formal, cfg, gallery, cache = native_parts(args, bench, rank, world, device)
     tokens, long, _ = dual.terminal_evidence(args, bench, cfg, parent, rank, world, device)
     images = F.normalize(gallery[:, :2048].to(device), dim=1)
     visual = si.dino(args, bench, images, parent["dino"], rank, world, device)
