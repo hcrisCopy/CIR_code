@@ -50,14 +50,16 @@ def fit_codebook(tokens, k, iterations, seed):
 
 def image_slots(tokens, lengths, codebook, temperature):
     """Soft assignment keeps a token usable by several attributes instead of forcing a hard split."""
-    offsets = torch.cat((torch.zeros(1, dtype=torch.long, device=lengths.device), lengths.cumsum(0)))
+    device = codebook.device
+    tokens, lengths = tokens.to(device), lengths.to(device)
+    offsets = torch.cat((torch.zeros(1, dtype=torch.long, device=device), lengths.cumsum(0)))
     out = torch.empty((len(lengths), codebook.shape[0], tokens.shape[1]), dtype=torch.float16)
     block = 128
     for start in range(0, len(lengths), block):
         stop = min(start + block, len(lengths))
         width = int(lengths[start:stop].max())
-        padded = torch.zeros((stop - start, width, tokens.shape[1]), dtype=tokens.dtype)
-        mask = torch.zeros((stop - start, width), dtype=torch.bool)
+        padded = torch.zeros((stop - start, width, tokens.shape[1]), dtype=tokens.dtype, device=device)
+        mask = torch.zeros((stop - start, width), dtype=torch.bool, device=device)
         for row in range(start, stop):
             span = tokens[int(offsets[row]):int(offsets[row + 1])]
             padded[row - start, :span.shape[0]] = span
@@ -118,7 +120,7 @@ def run(args):
     pieces, ids = [], []
     for names, tokens, lengths in tqdm(chunks(args), desc=f"Pool {args.dataset}/{args.split}",
                                        disable=False):
-        pieces.append(image_slots(tokens, lengths.to(device), codebook, args.temperature))
+        pieces.append(image_slots(tokens, lengths, codebook, args.temperature))
         ids.extend(names)
     slots = torch.cat(pieces)
     if slots.shape[0] != len(ids):
