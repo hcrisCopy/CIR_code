@@ -66,17 +66,23 @@ class Inputs:
         self.text_width = int(self.tokens.late.shape[-1])
 
     @torch.inference_mode()
-    def slot_table(self, model, batch=512):
-        """Slots of the whole training gallery. Recomputed every epoch, never cached on disk."""
-        rows = torch.arange(len(self.names))
-        pieces = []
-        for start, stop in tqdm(list(chunks(len(rows), batch)),
-                                desc="Gallery slots", leave=False, disable=not self.args.verbose):
-            qwen, native, mask = evidence_inputs(self.visual, self.native, self.grid,
-                                                 rows[start:stop])
-            pieces.append(model.slot_table(qwen.to(self.device), native.to(self.device),
-                                           mask.to(self.device)).float())
-        table = torch.cat(pieces)
+    def slot_table(self, model, batch=48):
+        """Slots of the whole training gallery, bucketed by token count to bound padding.
+
+        Recomputed every epoch and never written to disk: the projections change with training,
+        so a stored table would be stale. Sorting by length keeps a bucket's padded width close
+        to its real width, which is what makes this fit in 32 GB.
+        """
+        order = torch.argsort(self.visual.lengths, descending=False)
+        pieces = [None] * len(self.names)
+        for start in range(0, len(order), batch):
+            rows = order[start:start + batch]
+            qwen, native, mask = evidence_inputs(self.visual, self.native, self.grid, rows)
+            out = model.slot_table(qwen.to(self.device), native.to(self.device),
+                                   mask.to(self.device)).float()
+            for offset, row in enumerate(rows.tolist()):
+                pieces[row] = out[offset]
+        table = torch.stack(pieces)
         if table.shape[:2] != (len(self.names), model.evidence.slots):
             raise ValueError(f"Slot table {tuple(table.shape)} does not match the gallery")
         return table
