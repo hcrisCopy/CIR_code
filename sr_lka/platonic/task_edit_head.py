@@ -113,7 +113,8 @@ def holdout(refs):
 def fit(args, directory, data, task, tokens, coords, rows, rank, world):
     # Keep local pair indices within the active fit. A held-out reference can never supply a partner.
     bench_rows = [data.bench.queries[i] for i in rows.tolist()]
-    objective = GalleryObjective(data.bench, bench_rows, data.names, data.gallery[0])
+    objective = GalleryObjective(data.bench, bench_rows, data.names, data.gallery[0],
+                                 siblings=args.siblings)
     if not torch.equal(data.refs[rows], objective.ref):
         raise ValueError("Misaligned active training references")
     _, _, partners = alternatives(SimpleNamespace(bench=SimpleNamespace(queries=bench_rows), refs=objective.ref))
@@ -196,7 +197,8 @@ def training(args, dest, rank, world, device):
     n = min(len(data.refs), args.train_limit or len(data.refs))
     rows = torch.arange(n, device=device)
     keep, held = holdout(data.refs[:n])
-    objective = GalleryObjective(data.bench, data.bench.queries[:n], data.names, data.gallery[0])
+    objective = GalleryObjective(data.bench, data.bench.queries[:n], data.names, data.gallery[0],
+                                 siblings=args.siblings)
     path = dest / "gallery.pt"
     if rank == 0 and not path.is_file():
         seen = torch.cat((objective.ref[keep], objective.target[keep])).unique()
@@ -279,9 +281,14 @@ def run(args, rank, world, device):
     dest = args.runs / "_checks/platonic_task_edit_head" / args.dataset
     if args.train_limit:
         dest = dest / f"first-{args.train_limit}"
+    # A different sibling treatment is a different reading of the same supervision, so it is
+    # written beside the published archive instead of over it.
+    if args.siblings != "blocked":
+        dest = dest.with_name(dest.name + f"-siblings-{args.siblings}")
     cfg = {}
     if rank == 0:
-        cfg = {k: getattr(args, k) for k in ("dataset", "width", "hidden", "epochs", "lr", "global_batch", "temperature", "train_limit")}
+        cfg = {k: getattr(args, k) for k in ("dataset", "width", "hidden", "epochs", "lr", "global_batch",
+                                             "temperature", "train_limit", "siblings")}
         cfg.update(source=digest_file(Path(__file__)), protocol=PROTOCOL, seed=42, native=digest_file(native_stage(args)/"adapter.pt"),
                    task={s: digest_file(p/"complete.json") for s, p in (("train", train_directory(args.runs, args.dataset)),
                                    ("val", cache_dir(args, "val")))},
@@ -311,6 +318,9 @@ if __name__ == "__main__":
     parser.add_argument("--global-batch", type=int, default=128)
     parser.add_argument("--temperature", type=float, default=.05)
     parser.add_argument("--train-limit", type=int, default=0)
+    parser.add_argument("--siblings", default="blocked", choices=("blocked", "negative"),
+                        help="Whether the other targets of a reference are false negatives "
+                             "or the candidates the same-reference metric ranks over")
     parser.add_argument("--clean", action="store_true")
     parser.set_defaults(split="val", clean_queries=False)
     args = parser.parse_args()

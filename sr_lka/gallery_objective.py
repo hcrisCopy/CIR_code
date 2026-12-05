@@ -10,7 +10,8 @@ from torch.nn.utils.rnn import pad_sequence
 class GalleryObjective:
     """Contrast each query against its training gallery, excluding other known positives."""
 
-    def __init__(self, complete_train_bench, selected_rows, image_names, normalized_gallery):
+    def __init__(self, complete_train_bench, selected_rows, image_names, normalized_gallery,
+                 siblings="blocked"):
         if complete_train_bench.split != "train":
             raise ValueError("Gallery supervision requires the labeled training split")
         self.gallery = normalized_gallery
@@ -34,13 +35,21 @@ class GalleryObjective:
                 raise ValueError("Known positives must come from labeled training triplets")
             if q.reference in references and q.target in ids:
                 known_targets[q.reference].add(q.target)
+        if siblings not in {"blocked", "negative"}:
+            raise ValueError(f"Unknown sibling treatment {siblings!r}")
         exclusions = []
         for q in selected_rows:
             if q.target not in known_targets[q.reference]:
                 raise ValueError(f"Missing annotated target for {q.key}")
-            forbidden = (known_targets[q.reference] | {q.reference}) - {q.target}
+            # "blocked" is the published recipe: every other target of the same reference is
+            # treated as a false negative and removed from the candidate set. "negative"
+            # keeps them, because the same-reference group is exactly the candidate set the
+            # same-reference metric ranks over, and the instruction is what tells them apart.
+            forbidden = (known_targets[q.reference] | {q.reference}) - {q.target} \
+                if siblings == "blocked" else {q.reference}
             exclusions.append(torch.tensor(sorted(ids[x] for x in forbidden), dtype=torch.long))
         self.blocked = pad_sequence(exclusions, batch_first=True, padding_value=-1).to(device)
+        self.siblings = siblings
 
     def loss_sum(self, encoded, local, temperature):
         return self.loss_from_scores(encoded @ self.gallery.T, local, temperature)
