@@ -36,31 +36,36 @@ MARGIN = 0.0
 
 
 def smallest_correction(anchor, target, competitors, margin):
-    """Dual QP: minimise ||delta|| subject to <anchor + delta, target - c_j> >= margin."""
+    """Exact dual solution by enumerating active sets (K is small).
+
+    min ||delta||^2  s.t.  <anchor + delta, target - c_j> >= margin  for every j
+    Dual: min 1/2 lam' G lam - s' lam, lam >= 0, with G = A A' and s = b - A anchor.
+    A subset of active constraints with a non-negative multiplier vector and dual feasibility
+    G lam >= s is a KKT point; the cheapest such point is the optimum.
+    """
     gaps = target[None, :] - competitors
     slack = margin - gaps @ anchor
     gram = gaps @ gaps.T
-
-    def objective(lam):
-        return .5 * lam @ gram @ lam - slack @ lam
-
-    def gradient(lam):
-        return gram @ lam - slack
-
-    lam = np.zeros(len(slack))
-    for _ in range(200):
-        value, grad = objective(lam), gradient(lam)
-        step = 1.0
-        while step > 1e-8:
-            move = np.maximum(lam - step * grad, 0.0)
-            if objective(move) <= value - 1e-12:
-                break
-            step *= .5
-        if np.abs(move - lam).max() < 1e-10:
-            lam = move
-            break
-        lam = move
-    delta = lam @ gaps
+    index = np.arange(len(slack))
+    best, best_value = None, np.inf
+    for mask in range(1, 1 << len(slack)):
+        active = index[(mask >> index) & 1 == 1]
+        lam = np.zeros(len(slack))
+        try:
+            lam[active] = np.linalg.solve(gram[np.ix_(active, active)], slack[active])
+        except np.linalg.LinAlgError:
+            continue
+        if lam[active].min() < -1e-9:
+            continue
+        lam = np.maximum(lam, 0.0)
+        if (gram @ lam - slack).min() < -1e-7:
+            continue
+        value = lam @ gram @ lam
+        if value < best_value:
+            best, best_value = lam, value
+    if best is None:
+        raise ValueError("No feasible ranking constraint set was found")
+    delta = best @ gaps
     if (gaps @ delta - slack).min() < -1e-6:
         raise ValueError("Projected correction violates a ranking constraint")
     return delta
