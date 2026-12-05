@@ -174,31 +174,48 @@ python -m sr_lka.train_readout --dataset fashioniq --method short --gpus 2 --run
 python -m sr_lka.train_readout --dataset cirr --method short --gpus 2 --runs ../CIR_data/runs
 ```
 
-**token 缓存现状（局部读出前先看这张表，已经有的不要重抽）。** 两边都是冻结主干的 hidden states，按位置分成视觉和文本两路，只在第 7 / 14 / 28 个 block 上取值，不池化。
+**可复用资产（先看这张表，已经有的不要重抽）。** 所有大块中间产物都放在 `../CIR_data/assets/`，按主干分两棵树；`{库}` 取 `cirr` 或 `fashioniq`。历史脚本里写的 `runs/_checks/platonic_*` 现在都是指向这里的符号链接，不用改代码也能继续跑。
 
-| 侧 | 层 | 训练集 | 验证集 | 格式 |
-|---|---|---|---|---|
-| 视觉 | 28 | `{库}/main/cache/sr_lka/layer-28/all/raw/*/visual` | 同左 | bf16 / 2048（CIRR 89 G、FIQ 22 G） |
-| 视觉 | 14 | `_checks/platonic_scope_patches/cirr/train/`（仅 CIRR） | `_checks/platonic_val_patches/{库}/layer-14.pt` | fp16 / 2048 |
-| 视觉 | 7 | 同上（仅 CIRR） | `.../layer-7.pt` | fp16 / 2048 |
-| 文本 | 28 | `{库}/main/cache/math-edit-tokens/layer-28/train/packed.pt` | `.../val/packed.pt` | bf16 / 2048 |
-| 文本 | 14 | `{库}/main/cache/layer-edits/layer-14/train/all/queries/` | `.../val/all/queries/` | bf16 / 2048 |
-| 文本 | 7 | **缺** | **缺** | — |
-| DINOv3 14×14 | — | `_checks/platonic_native_patches/{库}/train/patches.f16` | `.../val/patches.f16` | fp16 / PCA-192 |
+Qwen3-VL-Embedding-2B 的 hidden states（`assets/qwen/`，合计约 150 G）。视觉和文本都按位置取，不池化。
+
+| 内容 | 位置 | 格式 | 备注 |
+|---|---|---|---|
+| 视觉 28 层（末层） | `final_state/{库}/`（`images/`、`queries/`） | bf16 / 2048 | CIRR 91 G、FIQ 24 G |
+| 视觉 14 层，训练 | `visual_patches/{库}/train/` | fp16 / 2048，分片 | CIRR 已完成；FIQ 抽取中 |
+| 视觉 14 层，验证 | `visual_patches/{库}/val/layer-14.pt` | fp16 / 2048 | 带 `lengths.pt` |
+| 视觉 7 层 | `visual_patches/{库}/val/layer-7.pt` | fp16 / 2048 | 训练侧只有 CIRR |
+| 文本 28 层 | `text_layer28/{库}/{train,val}/packed.pt` | bf16 / 2048 | — |
+| 文本 14 层 | `text_layer14/{库}/{train,val}/all/queries/` | bf16 / 2048 | — |
+| 文本 7 层 | — | — | **缺** |
+| 任务指令双层词 token | `edit_tokens/{库}/{train,val}/` | fp16 / **192** | 已投影，词头按 192 接 |
+| 任务指令查询向量 | `task_intent/{库}/{train,val}/vectors.pt` | fp32 / 2048 | — |
+| 短指令查询向量 | `prompt_agreement/short_queries/{库}/` | fp32 / 2048 | — |
+| 原生查询向量 | `native_queries/{库}/queries/` | fp32 / 2113 | 2048 + 64 + 1 |
+| 属性槽码本与槽 | `attribute_slots/{库}/` | fp16 / 2048 × 32 | 仅 CIRR |
+
+DINOv3 ViT-L/16（`assets/dino/`，合计约 4.9 G）。原生 patch 是 224×224 正方形缩放的 14×14 网格，已投到训练集 PCA-192。
+
+| 内容 | 位置 | 格式 | 备注 |
+|---|---|---|---|
+| 稠密 patch | `patches/{库}/{train,val}/patches.f16` | fp16 / PCA-192 | 每图 196 个，配 `complete.json` 影像序 |
+| PCA 基 | `patches/{库}/basis/projection.pt` | fp32 | 只在训练集拟合 |
+| CLS 与区域向量 | `regions/{库}/` | fp32 | — |
 
 **还缺两项，按顺序抽。**
 
-1. **FashionIQ 训练集视觉 patch**（7/14 层，两库唯一缺口的大件，约 38–42 G）。抽法同下表的 FashionIQ 命令。
+1. **FashionIQ 训练集视觉 patch**（只抽 14 层即可，实测约 13 G，不是整库两层）。抽法同下表的 FashionIQ 命令。
 2. **第 7 层文本 token**（两库 train+val，约 3 G）。`scope_patches` 目前只落视觉，抽它要在同一次图文联合 forward 里顺带存 `text`。
 
-**抽取命令。** 抽的是冻结 Qwen3-VL-Embedding-2B 第 7、14 个 block 的完整视觉 token，不截断、不池化、全 2048 维，**fp16** 落盘（`values.half()`，比全精度省一半字节，读出训练与评测直接按 fp16 读回）。产物在 `../CIR_data/runs/_checks/platonic_scope_patches/<dataset>/train/`，512 图一片，中断重跑自动跳过已有分片。图序取自 `_checks/platonic_native_patches/<dataset>/train/complete.json`，先有它才能抽。
+**抽取命令。** 抽的是冻结 Qwen3-VL-Embedding-2B 第 7、14 个 block 的完整视觉 token，不截断、不池化、全 2048 维，**fp16** 落盘（`values.half()`，比全精度省一半字节，读出训练与评测直接按 fp16 读回）。产物落到 `assets/qwen/visual_patches/<dataset>/train/`（旧路径 `runs/_checks/platonic_scope_patches/<dataset>/train/` 是指向它的符号链接），512 图一片，中断重跑自动跳过已有分片。图序取自 `assets/dino/patches/<dataset>/train/complete.json`，先有它才能抽。
 
 ```bash
-# CIRR 训练集：16,742 图，两层共 67 G（已完成）
+# CIRR 训练集：16,742 图，7+14 两层共 67 G（已完成）
 python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.scope_patches --dataset cirr --split train --runs ../CIR_data/runs
-# FashionIQ 训练集：--images-from refs 只存查询参考图，约为全家库的一半（约 38–42 G，待抽）
-python -m torch.distributed.run --standalone --nproc_per_node=2 --module sr_lka.platonic.scope_patches --dataset fashioniq --split train --images-from refs --runs ../CIR_data/runs
+# FashionIQ 训练集：25,136 图，只抽 14 层约 13 G（已完成）
+python -m torch.distributed.run --standalone --nproc_per_node=1 --module sr_lka.platonic.scope_patches --dataset fashioniq --split train --layers 14 --images-from native --runs ../CIR_data/runs
 ```
+
+FashionIQ 这里必须用 `--images-from native`（抽整个训练图库），不能用 `--images-from refs`：SCVER 的候选侧需要正例和自然负例的视觉证据，只抽参考图会让候选缺证据。
 
 末层不在这里抽：训练集末层 patch 已存在 `../CIR_data/runs/<dataset>/main/cache/sr_lka/layer-28/all/raw/`，确需在末层训练才加 `--final`。验证集三层（7/14/final，27 G）在 `_checks/platonic_val_patches/`，不需要重抽。
 
