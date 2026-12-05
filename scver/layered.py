@@ -228,6 +228,15 @@ def stage_orth(args, bench, by_category, query_vectors, baseline, task_width):
     return records
 
 
+def masked_recall(records, mask, name="Rs@1"):
+    """Recall restricted to the rows a fold actually owns."""
+    cutoff = int(name.split("@")[1])
+    values = [records[row][name] for row in range(len(records)) if mask[row]]
+    if not values:
+        raise ValueError("Empty fold")
+    return 100.0 * sum(value <= cutoff for value in values) / len(values)
+
+
 def folds_by_reference(bench, count=3):
     """Group queries by reference image so no reference is calibrated and reported at once."""
     groups = {}
@@ -253,7 +262,7 @@ def stage_crossfit(args, bench, by_category, query_vectors, baseline, task_width
         for beta in grid:
             records = orth_records(args, bench, by_category, query_vectors, baseline, task_width,
                                    beta, subset=inner)
-            value = recall(records, args.dataset)["Rs@1"]
+            value = masked_recall(records, inner, "Rs@1")
             scored[(fold, beta)] = value
             if best is None or value > best[1]:
                 best = (beta, value)
