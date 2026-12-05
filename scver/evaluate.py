@@ -35,16 +35,25 @@ def gallery_order(runs: Path, dataset: str, split: str) -> list[str]:
                      / "config.json")["images"]
 
 
-def load_model(path: Path, device):
+def load_model(path: Path, device, random_init: bool = False):
     state = load_tensor(path)
     config = state["config"]
     model = SCVER(hidden=2048, native=config["native_width"], token_width=config["text_width"],
                   dim=config["dim"], slots=config["slots"], factors=config["factors"],
                   eta=config["eta"], slot_temperature=config["slot_temperature"],
                   local_temperature=config["local_temperature"]).to(device)
-    model.load_state_dict(state["model"])
+    if not random_init:
+        model.load_state_dict(state["model"])
     model.eval()
     return model, config
+
+
+def pooled_scores(model, selector, candidate_slots):
+    """Sum_f beta_f * cos(e'_f, mean_s z_s): a matcher that pools instead of taking a maximum."""
+    prototype = F.normalize(selector["target"].float(), dim=-1)
+    pooled = F.normalize(candidate_slots.float().mean(2), dim=-1)
+    cosine = torch.einsum("bfd,bjd->bfj", prototype, pooled)
+    return (selector["beta"][..., None] * cosine).sum(1)
 
 
 @torch.inference_mode()
@@ -76,7 +85,9 @@ def run(args, device):
                        f"first {outside[0]}")
 
     model, config = load_model(args.runs / "scver" / args.dataset / args.arm / args.run
-                               / "model.pt", device)
+                               / "model.pt", device, args.random_init)
+    if args.random_init:
+        print("random init: weights are freshly seeded, the checkpoint is NOT loaded", flush=True)
     visual = VisualTokens(args.runs, args.dataset, args.split, names)
     dino = DinoPatches(args.runs, args.dataset, args.split, names)
     grid = GridIndex(args.runs, args.dataset, args.split, bench, names)
@@ -98,10 +109,19 @@ def run(args, device):
         queries = [bench.queries[int(i)] for i in chunk]
         references = torch.tensor([index[q.reference] for q in queries], dtype=torch.long)
         qwen, native, mask = evidence_inputs(visual, dino, grid, references)
-        late, early, text_mask = tokens.batch(chunk.to(device))
+        # The text-swap control keeps the reference and replaces only the instruction, so a
+        # pipeline that ignores the edit text scores exactly as well as with the real one.
+        text_rows = chunk.to(device)
+        if args.swap_text:
+            generator = torch.Generator().manual_seed(42)
+            text_rows = text_rows[torch.randperm(len(text_rows), generator=generator)]
+        late, early, text_mask = tokens.batch(text_rows)
         out = model.encode(qwen.to(device), native.to(device), mask.to(device),
-                           tokens.terminal[chunk.to(device)], late, early, text_mask)
-        scores = model.slot_scores(out["selector"], slots[None])
+                           tokens.terminal[text_rows], late, early, text_mask)
+        if args.match == "pooled":
+            scores = pooled_scores(model, out["selector"], slots[None])
+        else:
+            scores = model.slot_scores(out["selector"], slots[None])
         if not torch.isfinite(scores).all():
             raise ValueError("Non-finite slot scores")
         scores = scores.float().cpu()
@@ -118,9 +138,13 @@ def run(args, device):
     result = summarize(args.dataset, records)
     result.update(dataset=args.dataset, split=args.split, protocol=PROTOCOL, arm=args.arm,
                   run=args.run, queries=len(records), scope=scope_signature(bench),
-                  gallery=len(names), slot_config=dict(slots=config["slots"], dim=config["dim"],
-                                                       factors=config["factors"]))
-    destination = args.runs / "scver" / args.dataset / args.arm / args.run / f"eval_{args.split}"
+                  gallery=len(names), matcher=args.match, random_init=bool(args.random_init),
+                  text_swapped=bool(args.swap_text),
+                  slot_config=dict(slots=config["slots"], dim=config["dim"],
+                                   factors=config["factors"]))
+    tag = args.tag or f"{args.match}" + ("-random" if args.random_init else "") \
+        + ("-swapped" if args.swap_text else "")
+    destination = args.runs / "scver" / args.dataset / args.arm / args.run / f"eval_{args.split}_{tag}"
     destination.mkdir(parents=True, exist_ok=True)
     write_json(destination / "metrics.json", result)
     print(json.dumps(result["metrics"], ensure_ascii=False), flush=True)
@@ -146,6 +170,13 @@ if __name__ == "__main__":
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--limit", type=int, default=0, help="0 scores every query")
+    parser.add_argument("--match", default="max", choices=("max", "pooled"),
+                        help="Cross-image evidence matcher: smooth maximum over slots, or slot mean")
+    parser.add_argument("--random-init", action="store_true",
+                        help="Score the architecture with freshly seeded weights as a control")
+    parser.add_argument("--swap-text", action="store_true",
+                        help="Replace each instruction with another query's as a control")
+    parser.add_argument("--tag", default="", help="Suffix for the written result directory")
     args = parser.parse_args()
     if args.limit < 0:
         parser.error("--limit must not be negative")
