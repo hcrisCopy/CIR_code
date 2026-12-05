@@ -90,6 +90,33 @@ def evaluate_shortlist(bench, rows, beta, depth):
     return summarize(bench.dataset, records)["metrics"]
 
 
+def query_loading(args, bench, gallery):
+    """How much of each composed query is the reference image itself, measured on the native branch."""
+    position = {n: i for i, n in enumerate(bench.image_paths)}
+    features = {}
+    for start, end in shards(len(bench.queries), 32):
+        part = load_tensor(shard_file(args.runs / "_checks/platonic_raw" / args.dataset / "queries", start, end, "pt"))
+        if part["ids"] != [q.key for q in bench.queries[start:end]]:
+            raise ValueError(f"Native query shard identity differs at {start}:{end}")
+        block = part["features"][:, :2048].float().numpy()
+        block = block / np.linalg.norm(block, axis=1, keepdims=True)
+        for offset, row in enumerate(block):
+            features[(start + offset)] = row
+    loading = []
+    for i, query in enumerate(bench.queries):
+        loading.append(float(features[i] @ gallery[position[query.reference]]))
+    return np.asarray(loading)
+
+
+def evaluate_adaptive(bench, rows, gamma, loading):
+    """Scale the identity demotion by the query's own identity loading instead of one global scalar."""
+    records = []
+    for query, row, weight in zip(bench.queries, rows, loading, strict=True):
+        score = row["score"] - gamma * weight * row["identity"]
+        records.append(rank_query(query, row["names"], score, row["index"]))
+    return summarize(bench.dataset, records)["metrics"]
+
+
 def evaluate(bench, rows, beta, shuffle_seed=None):
     """Rank the complete gallery with the identity prior added; shuffling breaks reference pairing."""
     donors = {}
@@ -128,6 +155,12 @@ def run(args):
     for beta in BETAS:
         grid[beta] = evaluate(bench, rows, beta)
         print(f"beta={beta:<5}", {k: round(v, 3) for k, v in grid[beta].items()}, flush=True)
+    loading = query_loading(args, bench, gallery)
+    print(f"identity loading: mean {loading.mean():.3f} sd {loading.std():.3f}", flush=True)
+    adaptive = {}
+    for gamma in args.gammas:
+        adaptive[gamma] = evaluate_adaptive(bench, rows, gamma, loading)
+        print(f"adaptive gamma={gamma}", {k: round(v, 3) for k, v in adaptive[gamma].items()}, flush=True)
     staged = {}
     for depth in args.depths:
         for beta in args.stage_betas:
@@ -142,6 +175,7 @@ def run(args):
         dataset=args.dataset, split=args.split, queries=len(bench.queries), baseline=baseline,
         identity_only=identity_only, grid={str(b): v for b, v in grid.items()},
         shuffled={str(b): v for b, v in shuffled.items()}, shortlist=staged,
+        adaptive={str(g): v for g, v in adaptive.items()}, loading_stats=[float(loading.mean()), float(loading.std())],
         scores=digest_file(args.runs / "_checks/verify_scores" / args.dataset / args.split / "scores.npz"),
         gallery=args.gallery, source=digest_file(Path(__file__))))
     print("saved", dest, flush=True)
@@ -153,6 +187,7 @@ if __name__ == "__main__":
     parser.add_argument("--split", default="val", choices=("val",))
     parser.add_argument("--gallery", default="sr_lka_native_location/eval/sr_lka/val/gallery_cache")
     parser.add_argument("--shuffle", type=float, nargs="*", default=[-0.3])
+    parser.add_argument("--gammas", type=float, nargs="*", default=[0.2, 0.3, 0.4, 0.5, 0.7, 1.0])
     parser.add_argument("--depths", type=int, nargs="*", default=[8, 16, 32, 64])
     parser.add_argument("--stage-betas", type=float, nargs="*", default=[0.1, 0.15, 0.2, 0.3, 0.5])
     parser.add_argument("--runs", type=Path, default=Path("../CIR_data/runs"))
