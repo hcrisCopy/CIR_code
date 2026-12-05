@@ -161,7 +161,8 @@ class Competition(nn.Module):
         # Mean role probability per factor, broadcast over candidates: a context, not a score.
         roles = selector["roles"].mean(2)[:, :, None, :].expand(-1, -1, width, -1)
         pair = torch.cat((factors[:, :, None, :].expand(-1, -1, width, -1),
-                          keep_score, old_score, new_score, roles), dim=-1)
+                          keep_score[..., None], old_score[..., None], new_score[..., None],
+                          roles), dim=-1)
         local = (beta[..., None] * self.score(pair).squeeze(-1)).sum(1)
         coordinates = torch.stack((global_scores, local,
                                    (beta[..., None] * keep_score).sum(1),
