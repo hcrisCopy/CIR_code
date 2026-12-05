@@ -153,12 +153,13 @@ def train(args, device):
     history = []
     for epoch in range(args.epochs):
         model.train()
-        candidates = model.candidates(qwen_pool, dino_pool)
         total, seen = 0.0, 0
         bar = tqdm(query_batches(count, args.batch, args.seed + epoch), total=steps,
                    desc=f"{tag} epoch {epoch}")
         for rows in bar:
             rows = rows.to(device)
+            # Rebuilt every step: the candidate vector depends on W_D, which is being trained.
+            candidates = model.candidates(qwen_pool, dino_pool)
             late, early, text_mask = tokens.batch(rows)
             edit = model.reader(tokens.terminal[rows], qwen_pool[references[rows]], late, early,
                                 text_mask)
