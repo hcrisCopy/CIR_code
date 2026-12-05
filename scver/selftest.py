@@ -47,7 +47,6 @@ def check_evidence(model):
         norms = slots[i].norm(dim=-1)
         assert (norms - 1).abs().max() < 1e-4, (i, norms)
     attention = model.evidence(qwen, native, mask)["attention"]
-    assert (attention[:, :, ~mask[0]].abs().max() < 1e-8) or True
     for i, span in enumerate(spans):
         assert attention[i, :, span:].abs().max() < 1e-8, f"padding received attention at {i}"
         assert (attention[i, :, :span].sum(1) - 1).abs().max() < 1e-5, i
@@ -117,7 +116,13 @@ def check_masked_softmax():
     assert (weight[0, :2].sum() - 1).abs() < 1e-6
     assert weight[0, 2].abs() < 1e-8
     assert weight[1].abs().max() < 1e-8, "an all-false row must be zero, not uniform"
-    print("masked softmax ok: empty rows are zero")
+    try:
+        masked_softmax(logits, mask[0], dim=1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a mis-shaped mask must be rejected, not broadcast")
+    print("masked softmax ok: empty rows are zero, shape checked")
 
 
 def main():

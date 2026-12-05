@@ -28,6 +28,9 @@ def unit(x: torch.Tensor) -> torch.Tensor:
 
 
 def masked_softmax(logits: torch.Tensor, mask: torch.Tensor, dim: int) -> torch.Tensor:
+    if mask.shape != logits.shape:
+        raise ValueError(f"Mask {tuple(mask.shape)} must match logits {tuple(logits.shape)}; "
+                         f"broadcast the absent axis at the call site")
     filled = logits.masked_fill(~mask, torch.finfo(logits.dtype).min)
     weight = filled.softmax(dim)
     # Rows without a valid position would otherwise carry the uniform distribution.
@@ -58,7 +61,7 @@ class EvidenceEncoder(nn.Module):
         leftover = self.norm(self.residual(native.float()) - self.subtract(anchor.detach()))
         token = self.norm(self.merge(torch.cat((anchor, common, leftover), dim=-1)))
         logits = torch.einsum("sd,bnd->bsn", self.queries, token) / math.sqrt(self.dim)
-        attention = masked_softmax(logits, mask, dim=2)
+        attention = masked_softmax(logits, mask[:, None, :].expand_as(logits), dim=2)
         mass = attention.sum(2)
         if not (mass > 0).all():
             raise ValueError("An evidence slot received no token; check the visual mask")
@@ -88,7 +91,7 @@ class EditReader(nn.Module):
         context = self.context_norm(self.context(
             torch.cat((unit(terminal), unit(reference)), dim=-1) * self.scale))
         logits = torch.einsum("fd,bfd->bfl", self.queries + context, combined) / math.sqrt(self.dim)
-        attention = masked_softmax(logits, mask, dim=2)
+        attention = masked_softmax(logits, mask[:, None, :].expand_as(logits), dim=2)
         factors = self.combine(torch.einsum("bfl,bfd->bfd", attention, value))
         return dict(factors=factors, attention=attention,
                     edit=factors.mean(1), mask=mask)
