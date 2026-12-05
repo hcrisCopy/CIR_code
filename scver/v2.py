@@ -45,8 +45,13 @@ POOL = "pool.pt"
 
 def names_for(runs: Path, dataset: str, split: str) -> list[str]:
     if split == "val":
-        return read_json(runs / "_checks/platonic_val_patches" / dataset / split
-                         / "config.json")["images"]
+        # FashionIQ lists an image once per role it plays, so the recorded order repeats ids.
+        listed = read_json(runs / "_checks/platonic_val_patches" / dataset / split
+                          / "config.json")["images"]
+        unique = list(dict.fromkeys(listed))
+        if len(unique) != len(listed):
+            print(f"gallery order repeats {len(listed) - len(unique)} ids; deduplicated", flush=True)
+        return unique
     return read_json(runs / "_checks/platonic_native_patches" / dataset / "train"
                      / "complete.json")["ids"]
 
