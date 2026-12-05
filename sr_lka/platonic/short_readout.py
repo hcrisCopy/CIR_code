@@ -190,7 +190,7 @@ def validate(args, dest, dual, head, rank, world, device):
             or not report["native_parity"] or not report["task_parity"] or context["partial"]
             or rows != list(range(bench.total_queries)) or data.names != list(bench.image_paths)):
         raise ValueError("Validation requires the original complete ranked dual readout and gallery order")
-    raw = args.runs/"_checks/platonic_raw"/args.dataset/"queries"
+    raw = args.runs/"../assets/qwen/native_queries"/args.dataset/"queries"
     width = load_tensor(native_stage(args)/"adapter.pt")["model_args"]["rank"]
     gn = official_gallery(bench,official.parent/"gallery_cache",cfg,2048+width+1)
     x = gn[:,:2048]

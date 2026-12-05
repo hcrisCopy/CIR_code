@@ -19,13 +19,13 @@ from scver.grid import check_split, overlap_weights
 def cached(rows_root: Path, dataset: str, split: str):
     """Return (names, lengths) exactly as the existing caches order them."""
     if split == "val":
-        source = rows_root / "_checks/platonic_val_patches" / dataset / split
+        source = rows_root / "../assets/qwen/visual_patches" / dataset / split
         names = read_json(source / "config.json")["images"]
         lengths = torch.load(source / "lengths.pt", map_location="cpu", weights_only=True)
         return names, lengths
-    native = read_json(rows_root / "_checks/platonic_native_patches" / dataset / "train"
+    native = read_json(rows_root / "../assets/dino/patches" / dataset / "train"
                        / "complete.json")["ids"]
-    directory = rows_root / "_checks/platonic_scope_patches" / dataset / "train"
+    directory = rows_root / "../assets/qwen/visual_patches" / dataset / "train"
     shards = sorted(directory.glob("*.lengths.pt"))
     if not shards:
         raise FileNotFoundError(f"No visual token cache for {dataset}/train in {directory}; "

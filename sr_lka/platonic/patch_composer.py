@@ -167,7 +167,7 @@ def evaluate(args, dest):
 
 def run(args, rank, world):
     if args.patch_root is None:
-        args.patch_root = args.runs / "_checks/platonic_native_patches"
+        args.patch_root = args.runs / "../assets/dino/patches"
     dest = args.runs / "_checks/platonic_patch_composer" / args.run / args.dataset
     if args.train_limit:
         dest = dest / f"first-{args.train_limit}"

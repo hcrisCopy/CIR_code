@@ -240,7 +240,7 @@ def evaluate(args, val, folder, rank, world):
     stage = native_stage(args)
     formal = stage.parents[1] / "eval/sr_lka/val/all"
     config, published = read_json(formal / "config.json"), read_json(formal / "metrics.json")
-    query_dir = args.runs / "_checks/platonic_raw" / ds / "queries"
+    query_dir = args.runs / "../assets/qwen/native_queries" / ds / "queries"
     query_cfg = read_json(query_dir / "config.json")
     if (published["partial"] or published["protocol"] != PROTOCOL or published["scope_sha256"] != scope_signature(bench)
             or published["queries"] != len(bench.queries) or query_cfg["inputs"] != config["inputs"]
@@ -312,7 +312,7 @@ def run(args, rank, world, device):
                    val_cache=digest_file(main / "analysis/sr_lka/math-val-features/config.json"),
                    formal=digest_file(native_stage(args) / "adapter.pt"),
                    official_metrics=digest_file(native_stage(args).parents[1] / "eval/sr_lka/val/all/metrics.json"),
-                   formal_queries=digest_file(args.runs / "_checks/platonic_raw" / args.dataset / "queries/config.json"),
+                   formal_queries=digest_file(args.runs / "../assets/qwen/native_queries" / args.dataset / "queries/config.json"),
                    text={s: digest_file(args.runs / "_checks/upgrade_text_view" / args.dataset /
                                         "text_cache" / s / "config.json") for s in ("train","val")},
                    dino={s: digest_file(dino_cache(args, s)) for s in ("train","val")})

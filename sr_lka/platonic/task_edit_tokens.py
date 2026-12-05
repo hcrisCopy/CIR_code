@@ -184,7 +184,7 @@ def audit(actual, original):
 
 
 def candidate_reference(args, bench):
-    root = args.runs / "_checks/platonic_target_intent" / args.dataset
+    root = args.runs / "../assets/qwen/task_intent" / args.dataset
     full = train_directory(args.runs, args.dataset)
     if bench.split == "train" and (full / "complete.json").exists():
         return full, list(range(len(bench.queries))), read_train_intent(args.runs, bench)
@@ -274,7 +274,7 @@ def run(args, rank, world, device):
             wrapper = cls(str(args.model_path), dtype=torch.bfloat16, attn_implementation="sdpa", local_files_only=True)
         return wrapper
 
-    reference_root = args.runs / "_checks/platonic_target_intent" / args.dataset
+    reference_root = args.runs / "../assets/qwen/task_intent" / args.dataset
     for split in args.split:
         bench = load_split(args.data_root, args.dataset, split, show_progress=rank == 0)
         count = args.limit or len(bench.queries)
@@ -293,7 +293,7 @@ def run(args, rank, world, device):
             raise ValueError(f"Native terminal parity requires the original microbatch size {args.encoder_batch}")
         jobs = scheduled_batches(bench, args.encoder_batch, count)
         groups = [jobs[a:b] for a, b in shards(len(jobs), 8)]
-        dest = args.runs / "_checks/platonic_task_edit_tokens" / args.dataset
+        dest = args.runs / "../assets/qwen/edit_tokens" / args.dataset
         if args.limit:
             dest = dest / f"first-{args.limit}"
         dest = dest / split

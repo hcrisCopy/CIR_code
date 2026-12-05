@@ -8,8 +8,8 @@ shared codebook of `--slots` attribute directions fitted on training tokens, and
 pools the tokens that belong to it. One image becomes `--slots` slot vectors.
 
 Outputs (relative to --runs):
-    _checks/combiner_slots/{dataset}/codebook.pt        shared attribute directions [slots, 2048]
-    _checks/combiner_slots/{dataset}/{split}/slots.pt   ids plus [images, slots, 2048] fp16
+    ../assets/qwen/attribute_slots/{dataset}/codebook.pt        shared attribute directions [slots, 2048]
+    ../assets/qwen/attribute_slots/{dataset}/{split}/slots.pt   ids plus [images, slots, 2048] fp16
 """
 
 import argparse
@@ -74,9 +74,9 @@ def image_slots(tokens, lengths, codebook, temperature):
 def chunks(args):
     """Yield (ids, tokens, lengths) per stored shard without ever holding every shard at once."""
     if args.split == "train":
-        ids = read_json(args.runs / "_checks/platonic_native_patches" / args.dataset
+        ids = read_json(args.runs / "../assets/dino/patches" / args.dataset
                         / "train/complete.json")["ids"]
-        directory = args.runs / "_checks/platonic_scope_patches" / args.dataset / "train"
+        directory = args.runs / "../assets/qwen/visual_patches" / args.dataset / "train"
         cursor = 0
         for path in sorted(directory.glob(f"*.layer-{args.layer}.pt")):
             part = load_tensor(path)
@@ -88,7 +88,7 @@ def chunks(args):
         if cursor != len(ids):
             raise ValueError(f"Shards cover {cursor} images but the reference order lists {len(ids)}")
         return
-    source = args.runs / "_checks/platonic_val_patches" / args.dataset / args.split
+    source = args.runs / "../assets/qwen/visual_patches" / args.dataset / args.split
     ids = read_json(source / "config.json")["images"]
     tokens, lengths = load_tensor(source / f"layer-{args.layer}.pt"), load_tensor(source / "lengths.pt")
     if lengths.shape[0] != len(ids):
@@ -97,7 +97,7 @@ def chunks(args):
 
 
 def run(args):
-    dest = args.runs / "_checks/combiner_slots" / args.dataset
+    dest = args.runs / "../assets/qwen/attribute_slots" / args.dataset
     device = torch.device("cuda", 0)
     codebook_path = dest / "codebook.pt"
     if not codebook_path.is_file():

@@ -186,7 +186,7 @@ def evaluate(args, dest, rank, world, device):
     bench = data.bench
     base = native_stage(args)
     formal, cfg, context = prepare_native(args, bench, base, rank, world, device)
-    native_dir = args.runs / "_checks/platonic_raw" / args.dataset / "queries"
+    native_dir = args.runs / "../assets/qwen/native_queries" / args.dataset / "queries"
     query_cache(args, bench, cfg, base / "adapter.pt", native_dir, rank, world, device)
     native_width = load_tensor(base / "adapter.pt")["model_args"]["rank"]
     original = official_gallery(bench, formal.parent / "gallery_cache", cfg, 2048 + native_width + 1)

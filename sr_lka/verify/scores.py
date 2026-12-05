@@ -49,7 +49,7 @@ def native_parts(args, bench, rank, world, device):
     adapter = stage / "adapter.pt"
     width = load_tensor(adapter)["model_args"]["rank"]
     gallery = official_gallery(bench, formal.parent / "gallery_cache", cfg, 2048 + width + 1)
-    cache = args.runs / "_checks/platonic_raw" / args.dataset / "queries"
+    cache = args.runs / "../assets/qwen/native_queries" / args.dataset / "queries"
     cached = read_json(cache / "config.json")
     if rank == 0:
         # `query_cache` also pins the device name, which changes with the rented GPU and does not

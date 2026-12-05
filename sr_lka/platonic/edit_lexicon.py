@@ -155,7 +155,7 @@ def train(args, folder, device, rank, world):
 def validate(args, folder, device):
     ds = args.dataset
     bench = load_split(args.data_root, ds, "val")
-    raw = args.runs / "_checks/platonic_raw" / ds
+    raw = args.runs / "../assets/qwen/native_queries" / ds
     run = native_stage(args).parents[1] / "eval/sr_lka/val/all"
     official = read_json(run / "config.json")
     published = read_json(run / "metrics.json")
@@ -232,7 +232,7 @@ def run(args, rank, world, device):
         config.update(seed=42, protocol=PROTOCOL, source=digest_file(Path(__file__)),
                       adapter=digest_file(native_stage(args) / "adapter.pt"),
                       dino={s: digest_file(dino_cache(args, s)) for s in ("train", "val")},
-                      raw_queries=digest_file(args.runs / "_checks/platonic_raw" / args.dataset / "queries/config.json"),
+                      raw_queries=digest_file(args.runs / "../assets/qwen/native_queries" / args.dataset / "queries/config.json"),
                       official=digest_file(native_stage(args).parents[1] / "eval/sr_lka/val/all/metrics.json"))
     with stage_directory(folder, config, args.clean, rank):
         if not (folder / "head.pt").exists():

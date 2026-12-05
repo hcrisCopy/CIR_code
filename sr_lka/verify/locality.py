@@ -93,7 +93,7 @@ def evaluate_shortlist(bench, rows, beta, depth):
 def query_loading(args, bench, gallery):
     """How much of each composed query is the reference image itself, measured on the native branch."""
     position = {n: i for i, n in enumerate(bench.image_paths)}
-    directory = args.runs / "_checks/platonic_raw" / args.dataset / "queries"
+    directory = args.runs / "../assets/qwen/native_queries" / args.dataset / "queries"
     width = read_json(directory / "config.json")["batch_size"]
     features = {}
     for start, end in shards(len(bench.queries), width):

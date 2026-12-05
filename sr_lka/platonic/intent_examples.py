@@ -20,7 +20,7 @@ from sr_lka.platonic import target_intent
 
 
 def train_directory(runs, dataset):
-    return Path(runs) / "_checks/platonic_target_intent" / dataset / "train-all"
+    return Path(runs) / "../assets/qwen/task_intent" / dataset / "train-all"
 
 
 def row_signatures(bench):

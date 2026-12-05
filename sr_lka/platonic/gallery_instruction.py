@@ -201,7 +201,7 @@ def run(args, rank, world, device):
     root = args.runs / args.dataset / "main/cache"
     raw = root / "sr_lka/layer-28/all/config.json"
     gallery = root / "math-head/layer28-train-means.pt"
-    long = args.runs / "_checks/platonic_target_intent" / args.dataset / "train-2048-references"
+    long = args.runs / "../assets/qwen/task_intent" / args.dataset / "train-2048-references"
     previous = args.runs / "_checks/platonic_gallery_instruction" / args.dataset / f"train-{args.references}"
     folder = previous / "paired"
     previous_plan = previous / "plan.pt"

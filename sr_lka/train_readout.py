@@ -92,7 +92,7 @@ def rebuild(args):
          "--cache-batch-size", "4", "--rank", "64", "--width", "128", "--beta", ".1",
          "--weight", ".1", "--lr", ".0003", "--temperature", ".05"]),
         ("sr_lka.platonic.extract", common + ["--split", "train", "val", "--model-path", str(args.dino_model),
-         "--output-root", str(args.runs / "_checks/platonic_dino"), "--batch-size", "64", "--limit-images", "0"]),
+         "--output-root", str(args.runs / "../assets/dino/regions"), "--batch-size", "64", "--limit-images", "0"]),
         ("sr_lka.platonic.target_intent", shared + ["--split", "train", "val", "--train-references", "2048",
          "--batch-size", "4", "--cache-only"]),
         ("sr_lka.platonic.intent_examples", shared + ["--batch-size", "4"]),

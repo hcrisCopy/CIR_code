@@ -5,13 +5,13 @@ project. This module only resolves those stores, checks their identities, and ha
 tensors aligned to one name order, so no SCVER stage re-runs a backbone.
 
 Stores used, all relative to --runs:
-  Qwen layer-14 visual tokens, train  `_checks/platonic_scope_patches/{ds}/train/*.layer-14.pt`
+  Qwen layer-14 visual tokens, train  `../assets/qwen/visual_patches/{ds}/train/*.layer-14.pt`
                                      (shards; image order = native patch cache order)
-  Qwen layer-14 visual tokens, val    `_checks/platonic_val_patches/{ds}/val/{layer-14,lengths}.pt`
-  DINOv3 ViT-L/16 patches             `_checks/platonic_native_patches/{ds}/{split}/patches.f16`
-  task-instruction edit tokens        `_checks/platonic_task_edit_tokens/{ds}/{split}/`
-  task-instruction query vectors      `_checks/platonic_target_intent/{ds}/{split}/vectors.pt`
-  short-instruction query vectors     `_checks/platonic_prompt_agreement/short_queries/{ds}/...`
+  Qwen layer-14 visual tokens, val    `../assets/qwen/visual_patches/{ds}/val/{layer-14,lengths}.pt`
+  DINOv3 ViT-L/16 patches             `../assets/dino/patches/{ds}/{split}/patches.f16`
+  task-instruction edit tokens        `../assets/qwen/edit_tokens/{ds}/{split}/`
+  task-instruction query vectors      `../assets/qwen/task_intent/{ds}/{split}/vectors.pt`
+  short-instruction query vectors     `../assets/qwen/prompt_agreement/short_queries/{ds}/...`
 
 DINOv3 patches are registered onto the Qwen token grid on the fly from the existing cache, so
 the only derived quantity written here is the per-image token grid.
@@ -49,7 +49,7 @@ class VisualTokens:
         self.lengths = torch.zeros(len(self.names), dtype=torch.long)
         self.offsets = {}
         if split == "val":
-            directory = runs / "_checks/platonic_val_patches" / dataset / split
+            directory = runs / "../assets/qwen/visual_patches" / dataset / split
             cached = read_json(directory / "config.json")["images"]
             lookup = {name: i for i, name in enumerate(cached)}
             missing = [n for n in self.names if n not in lookup]
@@ -70,8 +70,8 @@ class VisualTokens:
                 self.local_row[position] = source
                 self.lengths[position] = int(length[source])
             return
-        self._load_sharded(runs / "_checks/platonic_scope_patches" / dataset / "train",
-                           runs / "_checks/platonic_native_patches" / dataset / "train")
+        self._load_sharded(runs / "../assets/qwen/visual_patches" / dataset / "train",
+                           runs / "../assets/dino/patches" / dataset / "train")
 
     def _load_sharded(self, token_directory: Path, native_directory: Path):
         native = read_json(native_directory / "complete.json")["ids"]
@@ -131,7 +131,7 @@ class DinoPatches:
     """DINOv3 PCA-192 patch maps, mmap-read in an explicit name order."""
 
     def __init__(self, runs: Path, dataset: str, split: str, names: list[str]):
-        directory = runs / "_checks/platonic_native_patches" / dataset / split
+        directory = runs / "../assets/dino/patches" / dataset / split
         table, basis = load_native_patches(directory, list(names))
         if table.shape[1] != NATIVE_GRID ** 2:
             raise ValueError(f"Native patch map is not {NATIVE_GRID}x{NATIVE_GRID}")
