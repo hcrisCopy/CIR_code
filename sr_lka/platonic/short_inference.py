@@ -235,12 +235,19 @@ def short_queries(args, run, m, bench, rank, world):
     return x,digest_file(stage/"complete.json")
 
 
-def score(bench,dest,formal,cache,ng,tq,tg,short,long,w,alpha,batch,reference,rank,world):
+def score(bench,dest,formal,cache,ng,tq,tg,short,long,w,alpha,batch,reference,rank,world,export=None):
     pos={n:i for i,n in enumerate(bench.image_paths)}
     tables={}
     for c,names in bench.galleries.items():
         ix=[pos[n] for n in names]
         tables[c]=(normalized_features(ng[ix]),normalized_features(tg[ix]),{n:i for i,n in enumerate(names)})
+    if export is not None:
+        # Downstream readouts need the candidate-side matrices, which the published ranking files
+        # never recorded. They are dumped here verbatim, already normalised.
+        (export/"gallery").mkdir(parents=True,exist_ok=True)
+        for c,(n_g,t_g,_) in tables.items():
+            save_tensor(export/"gallery"/f"{c}.pt",dict(names=list(bench.galleries[c]),n=n_g,t=t_g))
+        (export/"queries").mkdir(parents=True,exist_ok=True)
     # Mirror the original NumPy FP32 norm, batched matrix multiplications and multiplication order exactly.
     norm=np.asarray([np.linalg.norm(q) for q in tq.numpy()],dtype=np.float32)[:,None]
     dq=(short-long).numpy()/norm
@@ -249,7 +256,8 @@ def score(bench,dest,formal,cache,ng,tq,tg,short,long,w,alpha,batch,reference,ra
     for a,b in tqdm(list(shards(len(tq),batch,rank,world)),desc="Rank complete short-readout galleries",disable=rank!=0):
         path=shard_file(dest/"rankings",a,b,"json")
         proof=shard_file(dest/"validation_parity",a,b,"json")
-        if path.is_file() and (reference is None or proof.is_file()):
+        dumped=shard_file(export/"queries",a,b,"pt") if export is not None else None
+        if path.is_file() and (reference is None or proof.is_file()) and (export is None or dumped.is_file()):
             continue
         rows=bench.queries[a:b]
         source=load_tensor(shard_file(cache,a,b,"pt"))
@@ -259,6 +267,7 @@ def score(bench,dest,formal,cache,ng,tq,tg,short,long,w,alpha,batch,reference,ra
         nq,qt=normalized_features(source["features"]),normalized_features(tq[a:b])
         results=[None]*len(rows)
         checks=[None]*len(rows)
+        tops=[None]*len(rows)
         for cat in dict.fromkeys(q.category for q in rows):
             ix=[i for i,q in enumerate(rows) if q.category==cat]
             n,t,order=tables[cat]
@@ -271,10 +280,20 @@ def score(bench,dest,formal,cache,ng,tq,tg,short,long,w,alpha,batch,reference,ra
                 if ranked(left[j])!=native_rows[i]:
                     raise ValueError(f"Native evaluation differs for {rows[i].key}")
                 results[i]=ranked(final[j])
+                if export is not None:
+                    keep=min(100,len(final[j]))
+                    picked=np.argpartition(-final[j],keep-1)[:keep]
+                    picked=picked[np.argsort(-final[j][picked])]
+                    tops[i]=dict(category=cat,index=picked.astype(np.int32),
+                                 score=final[j][picked].astype(np.float32))
                 if reference is not None:
                     checks[i]=[rows[i].key,fingerprint(ranked(parent[j]),results[i])]
                     if checks[i]!=reference[a+i]:
                         raise ValueError(f"Released parent/short validation rankings differ for {rows[i].key}")
+        if export is not None:
+            save_tensor(dumped,dict(ids=[q.key for q in rows],nq=nq,qt=qt,dq=dq[a:b],
+                                    short=short[a:b],top=tops,mix=dict(task_weight=float(w),
+                                                                      short_fraction=float(alpha))))
         write_json(path,results)
         if reference is not None:
             write_json(proof,dict(rows=checks,rankings_sha256=digest_file(path)))
@@ -328,7 +347,8 @@ def run(args,rank,world,device):
                                      or [v[0] for v in reference["rows"]]!=[q.key for q in bench.queries]):
             raise ValueError("Packaged validation references differ from this input split")
         score(bench,dest,formal,cache,ng,tq.cpu(),tg.cpu(),short,long.cpu(),parent["task_weight"],
-              m["short_fraction"],batch,reference["rows"] if reference is not None else None,rank,world)
+              m["short_fraction"],batch,reference["rows"] if reference is not None else None,rank,world,
+              args.export)
         if rank==0:
             records=[]
             for a,b in shards(expected,batch):
@@ -364,6 +384,8 @@ if __name__=="__main__":
     p.add_argument("--workers",type=int,default=4)
     p.add_argument("--pack-only",action="store_true")
     p.add_argument("--clean",action="store_true",help="Rebuild this short-readout scoring stage.")
+    p.add_argument("--export",type=Path,default=None,
+                   help="Also dump per-query side vectors and the top-100 candidate scores of the released readout.")
     p.set_defaults(clean_queries=False)
     args=p.parse_args()
     if args.workers<0 or (args.dataset=="fashioniq" and args.split=="test1"):
