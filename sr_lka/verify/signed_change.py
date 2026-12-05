@@ -28,7 +28,7 @@ from torch.nn import functional as F
 from tqdm import tqdm
 
 from data import load_split
-from runtime import digest_file, distributed, read_json, write_json
+from runtime import digest_file, distributed, read_json, save_tensor, write_json
 from sr_lka.features import load_tensor
 
 
@@ -126,6 +126,12 @@ def run(args, rank, world, device):
     dest = args.runs / "_checks/verify_signed_change" / args.dataset / args.split
     if rank == 0:
         dest.mkdir(parents=True, exist_ok=True)
+        # Per-query records let later rounds compare a local pick against the archived pipeline pick.
+        save_tensor(dest / "records.pt", dict(
+            keys=[r["key"] for r in records], target=[r["target"] for r in records],
+            signed=[torch.tensor(r["scores"]["signed"]) for r in records],
+            exist=[torch.tensor(r["scores"]["exist"]) for r in records],
+            absolute=[torch.tensor(r["scores"]["absolute"]) for r in records]))
         write_json(dest / "summary.json", report)
         print(report, flush=True)
 
