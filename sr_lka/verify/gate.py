@@ -99,13 +99,27 @@ def apply_switch(row, beta, margin):
     return score
 
 
-def evaluate(bench, rows, betas=None, margins=None):
+def apply_flat(row, beta):
+    """Control: lift every member of the reference group by the same amount, ignoring local evidence.
+
+    Matching the blend's rise in global recall without touching either within-group order isolates
+    how much of the blend is "the group is the plausible pool" rather than "the local evidence picks".
+    """
+    group = np.asarray([row["index"][n] for n in row["group"]], dtype=np.int64)
+    score = row["score"].copy()
+    score[group] = score[group] + beta * float(score[group].std())
+    return score
+
+
+def evaluate(bench, rows, betas=None, margins=None, flat=None):
     keys = [q.key for q in bench.queries]
     records = []
     for query in tqdm(bench.queries, desc="Rank galleries", disable=True):
         row = rows[query.key]
         if betas is not None:
             score = apply_blend(row, betas)
+        elif flat is not None:
+            score = apply_flat(row, flat)
         else:
             score = apply_switch(row, margins[0], margins[1])
         records.append(rank_query(query, bench.galleries[row["category"]], score, row["index"]))
@@ -150,6 +164,14 @@ def sweep_switch(bench, rows):
     return grid
 
 
+def sweep_flat(bench, rows):
+    grid = {}
+    for beta in BETAS[1:]:
+        grid[beta] = evaluate(bench, rows, flat=beta)
+        print(f"flat beta={beta:<5}", {k: round(v, 3) for k, v in grid[beta].items()}, flush=True)
+    return grid
+
+
 def run(args):
     bench = load_split(args.data_root, args.dataset, args.split)
     rows = load_parts(args, bench)
@@ -157,13 +179,15 @@ def run(args):
     baseline = evaluate(bench, rows, betas=0.0)
     print("baseline", {k: round(v, 3) for k, v in baseline.items()}, flush=True)
     grid, held = sweep_blend(bench, rows, assignment)
+    flat = sweep_flat(bench, rows)
     switch = sweep_switch(bench, rows) if args.switch else {}
     best = max(BETAS, key=lambda b: grid[b]["Rs@1"])
     dest = args.runs / "_checks/verify_gate" / args.dataset / args.split
     dest.mkdir(parents=True, exist_ok=True)
     write_json(dest / "summary.json", dict(
         dataset=args.dataset, split=args.split, queries=len(bench.queries), baseline=baseline,
-        blend={str(b): v for b, v in grid.items()}, best_beta=best, held_picks=held, switch=switch,
+        blend={str(b): v for b, v in grid.items()}, best_beta=best, held_picks=held,
+        flat={str(b): v for b, v in flat.items()}, switch=switch,
         scores=digest_file(args.runs / "_checks/verify_scores" / args.dataset / args.split / "scores.npz"),
         local=digest_file(args.runs / "_checks/verify_signed_change" / args.dataset / args.split / "records.pt"),
         source=digest_file(Path(__file__))))
