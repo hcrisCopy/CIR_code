@@ -38,7 +38,9 @@ MARGINS = (0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 0.8)
 
 
 def load_parts(args, bench):
-    dense = np.load(args.runs / "_checks/verify_scores" / args.dataset / args.split / "scores.npz")
+    archive = np.load(args.runs / "_checks/verify_scores" / args.dataset / args.split / "scores.npz")
+    # Decompress every matrix once: indexing an NpzFile re-reads the member on each access.
+    dense = {f"scores/{c}": archive[f"scores/{c}"].astype(np.float64) for c in bench.galleries}
     local = load_tensor(args.runs / "_checks/verify_signed_change" / args.dataset / args.split / "records.pt")
     position = {n: i for i, n in enumerate(bench.image_paths)}
     # One category per query in CIRR; the local score vector follows the benchmark group order.
@@ -54,7 +56,7 @@ def load_parts(args, bench):
         if group[target] != query.target or len(values) != len(group):
             raise ValueError(f"Local score vector does not follow the benchmark group order for {query.key}")
         rows[query.key] = dict(category=query.category, index=index, group=group,
-                               score=dense[f"scores/{query.category}"][i].astype(np.float64),
+                               score=dense[f"scores/{query.category}"][i],
                                local=values, target=target)
     return rows
 
