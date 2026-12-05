@@ -88,6 +88,9 @@ def evaluate_shortlist(bench, rows, beta, depth):
         score[order] = score[order] - beta * row["identity"][order]
         records.append(rank_query(query, row["names"], score, row["index"]))
     return summarize(bench.dataset, records)["metrics"]
+
+
+def evaluate(bench, rows, beta, shuffle_seed=None):
     """Rank the complete gallery with the identity prior added; shuffling breaks reference pairing."""
     donors = {}
     if shuffle_seed is not None:
