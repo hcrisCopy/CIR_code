@@ -71,14 +71,19 @@ class EvidenceEncoder(nn.Module):
 
 
 class EditReader(nn.Module):
-    """Module B: read the edit text from two depths into a few semantic factors."""
+    """Module B: read the edit text from two depths into a few semantic factors.
 
-    def __init__(self, hidden=2048, dim=128, factors=4):
+    The cached edit tokens are already projected to 192 dims by the published instruction
+    stage, so the token projections start from that width while the terminal and reference
+    context stay at the backbone width.
+    """
+
+    def __init__(self, token_width=192, hidden=2048, dim=128, factors=4):
         super().__init__()
         self.dim, self.factors = dim, factors
-        self.late = nn.Linear(hidden, dim, bias=False)
-        self.early = nn.Linear(hidden, dim, bias=False)
-        self.value = nn.Linear(hidden, dim, bias=False)
+        self.late = nn.Linear(token_width, dim, bias=False)
+        self.early = nn.Linear(token_width, dim, bias=False)
+        self.value = nn.Linear(token_width, dim, bias=False)
         self.combine = nn.LayerNorm(dim)
         self.context = nn.Linear(2 * hidden, dim)
         self.context_norm = nn.LayerNorm(dim)
@@ -188,14 +193,14 @@ def masked_mean(tokens: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
 class SCVER(nn.Module):
     """One forward interface for modules A-D."""
 
-    def __init__(self, hidden=2048, native=192, dim=128, slots=8, factors=4, eta=0.1,
-                 slot_temperature=0.1, local_temperature=0.1):
+    def __init__(self, hidden=2048, native=192, token_width=192, dim=128, slots=8, factors=4,
+                 eta=0.1, slot_temperature=0.1, local_temperature=0.1):
         super().__init__()
         self.dim, self.factors = dim, factors
         self.slot_temperature = slot_temperature
         self.local_temperature = local_temperature
         self.evidence = EvidenceEncoder(hidden, native, dim, slots)
-        self.reader = EditReader(hidden, dim, factors)
+        self.reader = EditReader(token_width, hidden, dim, factors)
         self.selector = Selector(dim, factors)
         self.competition = Competition(dim, eta)
 

@@ -59,8 +59,8 @@ def check_empty_edit(model):
     qwen = torch.randn(2, 12, 2048)
     native = torch.randn(2, 12, 192)
     mask = torch.ones(2, 12, dtype=torch.bool)
-    late = torch.randn(2, 5, 2048)
-    early = torch.randn(2, 5, 2048)
+    late = torch.randn(2, 5, 192)
+    early = torch.randn(2, 5, 192)
     text_mask = torch.ones(2, 5, dtype=torch.bool)
     text_mask[1] = False
     late[1] = 0
