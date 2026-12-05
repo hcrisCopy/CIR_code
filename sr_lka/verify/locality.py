@@ -32,7 +32,7 @@ from runtime import digest_file, write_json
 from sr_lka.features import load_tensor
 
 
-BETAS = (0.0, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.6, 0.8, 1.0, 1.5)
+BETAS = (-1.5, -1.0, -0.8, -0.6, -0.4, -0.3, -0.2, -0.15, -0.1, -0.05, 0.0, 0.05, 0.1, 0.2, 0.3)
 FOLDS = 5
 
 
@@ -103,7 +103,7 @@ def run(args):
     identity_only = evaluate(bench, rows, 1e9)
     print("identity only", {k: round(v, 3) for k, v in identity_only.items()}, flush=True)
     grid = {}
-    for beta in BETAS[1:]:
+    for beta in BETAS:
         grid[beta] = evaluate(bench, rows, beta)
         print(f"beta={beta:<5}", {k: round(v, 3) for k, v in grid[beta].items()}, flush=True)
     shuffled = {b: evaluate(bench, rows, b, shuffle_seed=42) for b in args.shuffle}
@@ -125,7 +125,7 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", default="cirr", choices=("fashioniq", "cirr"))
     parser.add_argument("--split", default="val", choices=("val",))
     parser.add_argument("--gallery", default="sr_lka_native_location/eval/sr_lka/val/gallery_cache")
-    parser.add_argument("--shuffle", type=float, nargs="*", default=[0.2, 0.5])
+    parser.add_argument("--shuffle", type=float, nargs="*", default=[-0.3])
     parser.add_argument("--runs", type=Path, default=Path("../CIR_data/runs"))
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     run(parser.parse_args())
