@@ -65,7 +65,12 @@ def capture(model, paths, layers, want_final):
 
 
 def image_order(args, bench):
-    """Gallery names in the order both caches will share."""
+    """Gallery names in the order both caches will share.
+
+    Only reference images are ever needed for a word-to-patch alignment, and on
+    FashionIQ that is half the gallery. Extracting the whole training gallery therefore
+    stays optional rather than the default.
+    """
     if args.images_from == "gallery":
         names = [n for values in bench.galleries.values() for n in values]
     else:
@@ -82,6 +87,12 @@ def image_order(args, bench):
                 raise KeyError(f"{len(outside)} DINOv3 cache images have no file path, "
                                f"first: {outside[0]}")
             names = list(native)
+    if args.images_from == "refs":
+        wanted = {q.reference for q in bench.queries}
+        kept = [n for n in names if n in wanted]
+        if not kept:
+            raise ValueError("No reference image of this split is in the chosen order")
+        names = kept
     if len(set(names)) != len(names):
         raise ValueError("The chosen image order contains duplicate names")
     if args.limit:
@@ -104,8 +115,9 @@ def main():
     parser.add_argument("--shard", type=int, default=512, help="Images per shard file")
     parser.add_argument("--layers", type=int, nargs="+", default=list(DEPTHS))
     parser.add_argument("--images-from", default="native",
-                        choices=("native", "native-or-gallery", "gallery"),
-                        help="Share the DINOv3 patch cache's image order when available")
+                        choices=("native", "native-or-gallery", "gallery", "refs"),
+                        help="Share the DINOv3 patch cache's image order when available; "
+                             "refs keeps only the query reference images")
     parser.add_argument("--final", action="store_true",
                         help="Also store the final state; it already exists for train")
     parser.add_argument("--limit", type=int, default=0)
