@@ -104,6 +104,26 @@ def scores_for(query_vector, candidates):
     return values
 
 
+def block_slices(widths):
+    """The three blocks of the concatenated space, in the order the query and gallery share."""
+    edges = [0]
+    for width in widths:
+        edges.append(edges[-1] + width)
+    return [(edges[i], edges[i + 1]) for i in range(len(widths))]
+
+
+def remove_reference(vector, reference, beta, spans):
+    """Match the reference direction inside one or several blocks; the rest of the query is kept."""
+    out = np.array(vector, dtype=np.float32, copy=True)
+    for start, stop in spans:
+        piece = reference[start:stop]
+        norm = float(piece @ piece)
+        if not math.isfinite(norm) or norm <= 0:
+            raise ValueError("Degenerate reference block")
+        out[start:stop] = out[start:stop] - (beta * float(vector[start:stop] @ piece) / norm) * piece
+    return out
+
+
 def subset_rank(query, scores, index):
     """Rank of the target inside its own reference group, matching COMBINER's convention."""
     target = scores[index[query.target]]
@@ -167,7 +187,7 @@ def stage_check(args, bench, by_category, query_vectors):
     return records
 
 
-def stage_orth(args, bench, by_category, query_vectors, baseline):
+def stage_orth(args, bench, by_category, query_vectors, baseline, task_width):
     """Rank the reference group by the query with its own reference direction removed.
 
     Only the subset rank is taken from the orthogonal readout; the global rank stays the released
@@ -180,11 +200,19 @@ def stage_orth(args, bench, by_category, query_vectors, baseline):
             continue
         names, candidates, index = by_category[query.category]
         reference = candidates[index[query.reference]]
-        norm = float(reference @ reference)
-        if not math.isfinite(norm) or norm <= 0:
-            raise ValueError(f"Reference candidate vector is degenerate for {query.key}")
         vector = query_vectors[row]
-        orthogonal = vector - (args.beta * float(vector @ reference) / norm) * reference
+        spans = block_slices((query_vectors.shape[1] - 2048 - task_width, task_width, 2048))
+        if args.mode == "concat":
+            chosen = [(0, vector.shape[0])]
+        elif args.mode == "block":
+            chosen = spans
+        elif args.mode == "native":
+            chosen = spans[:1]
+        elif args.mode == "short":
+            chosen = spans[2:]
+        else:
+            raise ValueError(f"Unknown mode {args.mode!r}")
+        orthogonal = remove_reference(vector, reference, args.beta, chosen)
         if not np.isfinite(orthogonal).all():
             raise ValueError(f"Non-finite orthogonal query for {query.key}")
         record = dict(baseline[row])
@@ -193,7 +221,7 @@ def stage_orth(args, bench, by_category, query_vectors, baseline):
         records.append(record)
     measured = recall(records, args.dataset)
     before = recall(baseline, args.dataset)
-    print(f"beta={args.beta}: global ranking kept, subset readout swapped:")
+    print(f"mode={args.mode} beta={args.beta}: global ranking kept, subset readout swapped:")
     for name in measured:
         print(f"  {name:<18} {before[name]:7.2f} -> {measured[name]:7.2f}  "
               f"({measured[name] - before[name]:+.2f})")
@@ -207,6 +235,7 @@ def main():
     parser.add_argument("--runs", type=Path, default=Path("../CIR_data/runs"))
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     parser.add_argument("--stage", default="check", choices=("check", "orth"))
+    parser.add_argument("--mode", default="block", choices=("concat", "block", "native", "short"))
     parser.add_argument("--beta", type=float, default=1.0,
                         help="How much of the reference direction to remove; 1 is the zero-parameter value")
     args = parser.parse_args()
@@ -215,9 +244,10 @@ def main():
     tables = load_gallery(root)
     keys, stack, mix = load_queries(root)
     by_category, query_vectors = reconstruct(args, bench, keys, stack, mix, tables)
+    task_width = next(iter(tables.values()))[2].shape[1]
     baseline = stage_check(args, bench, by_category, query_vectors)
     if args.stage == "orth":
-        stage_orth(args, bench, by_category, query_vectors, baseline)
+        stage_orth(args, bench, by_category, query_vectors, baseline, task_width)
 
 
 if __name__ == "__main__":
