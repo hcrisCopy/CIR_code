@@ -285,6 +285,8 @@ def run(args, rank, world, device):
     # written beside the published archive instead of over it.
     if args.siblings != "blocked":
         dest = dest.with_name(dest.name + f"-siblings-{args.siblings}")
+    if args.tag:
+        dest = dest.with_name(f"{dest.name}-{args.tag}")
     cfg = {}
     if rank == 0:
         cfg = {k: getattr(args, k) for k in ("dataset", "width", "hidden", "epochs", "lr", "global_batch",
@@ -318,6 +320,7 @@ if __name__ == "__main__":
     parser.add_argument("--global-batch", type=int, default=128)
     parser.add_argument("--temperature", type=float, default=.05)
     parser.add_argument("--train-limit", type=int, default=0)
+    parser.add_argument("--tag", default="", help="Suffix for a parallel run of the same recipe")
     parser.add_argument("--siblings", default="blocked", choices=("blocked", "negative"),
                         help="Whether the other targets of a reference are false negatives "
                              "or the candidates the same-reference metric ranks over")
