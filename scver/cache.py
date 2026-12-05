@@ -43,7 +43,9 @@ class VisualTokens:
         self.index = {name: i for i, name in enumerate(self.names)}
         if len(self.index) != len(self.names):
             raise ValueError("The requested image order contains duplicates")
-        self.blocks, self.block_of, self.local_row = [], [], []
+        self.blocks = []
+        self.block_of = [0] * len(self.names)
+        self.local_row = [0] * len(self.names)
         self.lengths = torch.zeros(len(self.names), dtype=torch.long)
         self.offsets = {}
         if split == "val":
@@ -65,8 +67,7 @@ class VisualTokens:
                 source = lookup[name]
                 if int(length[source]) < 1:
                     raise ValueError(f"{name} has no visual token in {directory}")
-                self.block_of.append(0)
-                self.local_row.append(source)
+                self.local_row[position] = source
                 self.lengths[position] = int(length[source])
             return
         self._load_sharded(runs / "_checks/platonic_scope_patches" / dataset / "train",
