@@ -28,7 +28,7 @@ from tqdm import tqdm
 from data import load_split
 from gallery_cache import shard_file, shards
 from metrics import rank_query, summarize
-from runtime import digest_file, write_json
+from runtime import digest_file, read_json, write_json
 from sr_lka.features import load_tensor
 
 
@@ -93,9 +93,11 @@ def evaluate_shortlist(bench, rows, beta, depth):
 def query_loading(args, bench, gallery):
     """How much of each composed query is the reference image itself, measured on the native branch."""
     position = {n: i for i, n in enumerate(bench.image_paths)}
+    directory = args.runs / "_checks/platonic_raw" / args.dataset / "queries"
+    width = read_json(directory / "config.json")["batch_size"]
     features = {}
-    for start, end in shards(len(bench.queries), 32):
-        part = load_tensor(shard_file(args.runs / "_checks/platonic_raw" / args.dataset / "queries", start, end, "pt"))
+    for start, end in shards(len(bench.queries), width):
+        part = load_tensor(shard_file(directory, start, end, "pt"))
         if part["ids"] != [q.key for q in bench.queries[start:end]]:
             raise ValueError(f"Native query shard identity differs at {start}:{end}")
         block = part["features"][:, :2048].float().numpy()
