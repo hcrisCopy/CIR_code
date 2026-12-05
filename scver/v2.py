@@ -68,12 +68,14 @@ def prep(args, device):
     done = torch.zeros(len(names), dtype=torch.bool)
     for group in visual.blocks_rows():
         ranked = sorted(group, key=lambda row: int(visual.lengths[row]))
-        for start in range(0, len(ranked), args.batch):
-            rows = torch.tensor(ranked[start:start + args.batch], dtype=torch.long)
+        # Accumulate in FP32: a 1800-token sum of BF16/FP16 activations overflows a half.
+        for start in range(0, len(ranked), 8):
+            rows = torch.tensor(ranked[start:start + 8], dtype=torch.long)
             qwen, native, mask = evidence_inputs(visual, dino, grid, rows)
-            weight = mask.to(qwen.dtype)[..., None]
-            qwen_pool[rows] = (qwen * weight).sum(1).div(weight.sum(1)).half()
-            dino_pool[rows] = (native * weight).sum(1).div(weight.sum(1)).half()
+            weight = mask.to(torch.float32)[..., None]
+            total = weight.sum(1).clamp_min(1.0)
+            qwen_pool[rows] = ((qwen.float() * weight).sum(1) / total).half()
+            dino_pool[rows] = ((native.float() * weight).sum(1) / total).half()
             done[rows] = True
     if not done.all():
         raise ValueError(f"{int((~done).sum())} images received no pooled vector")
