@@ -246,6 +246,40 @@ python report.py --run-dir ../CIR_data/runs/cirr/sr_lka_native_location/eval/sr_
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 ```
 
+## 诊断入口（不训练，只用已有缓存）
+
+三个脚本，产物都在 `../CIR_data/runs/_checks/`。都不改评测口径（`metrics.PROTOCOL`）。
+
+```bash
+# 组内自适应融合 + 恒定抬升对照（CIRR）
+python -m sr_lka.verify.gate --dataset cirr --switch
+
+# 参考图恒等项：有符号扫描 / 短名单重排 / 逐查询自适应 / 恒等邻域重排（两库）
+python -m sr_lka.verify.locality --dataset cirr
+python -m sr_lka.verify.locality --dataset fashioniq
+
+# 错例分层：同参考图兄弟图 vs 别的参考图、目标可达名次、分数差（两库）
+python -m sr_lka.verify.failure_profile --dataset cirr
+python -m sr_lka.verify.failure_profile --dataset fashioniq
+```
+
+三条已经定下来的结论（细节见 `../CIR_research/record/2026.12.05_身份污染与候选池泄露.md`）：
+
+1. **别用候选池**。CIRR 的标注保证答案在"与参考图同组的 6 张"里，把这 6 张整体等量抬分，R@1 从 51.4 涨到 75.2、Rs@1 一动不动。任何"整组抬升 / 整组换分"的规则（z 融合、歧义切换）涨的都是这个，不是检索能力，FashionIQ 上也没有对应结构。
+2. **可用的是逐查询身份去污染**：`s - gamma * <q_native, x_r> * <x_c, x_r>`，γ=0.2 时 CIRR R@1 51.40→52.55、R@5 持平、Rs@1 76.70→78.69、Avg 79.40→80.39。FashionIQ 无效（无组结构），不能当两库通用方法。
+3. **两库错例性质相反**：CIRR 97.7% 的目标在前 50 名内（纯排序问题，但错例里 75.5% 是被别的参考图的图压住）；FashionIQ 20.7% 的目标在前 50 名外（召回问题，Dress 最差 25.6%），top-K 重排碰不到这部分。
+
+## 组合器模块（仅 CIRR，槽位缓存已完成）
+
+现有链路的"方法"是一个池化向量加三个拟合标量，没有组合模块。COMBINER 用的是属性原型（SAA 聚合）+ 槽位门控融合。这条线把冻结主干第 14 层的 token 按共享属性码本聚成 32 个槽，组合在槽层面做。
+
+```bash
+python -m sr_lka.combiner.slots --dataset cirr --split train --slots 32
+python -m sr_lka.combiner.slots --dataset cirr --split val   --slots 32
+```
+
+产物：`../CIR_data/runs/_checks/combiner_slots/cirr/{codebook.pt,train/slots.pt,val/slots.pt}`。当前只到槽位缓存，组合器与训练还没接；FashionIQ 训练集缺 7/14 层视觉 patch，暂不支持。
+
 ## COMBINER 官方代码复现
 
 以下命令均在 **`TIP26-COMBINER/`** 下执行，数据和结果放在同级的 `../CIR_data/`。[作者仓库](https://github.com/iLearn-Lab/TIP26-COMBINER)
