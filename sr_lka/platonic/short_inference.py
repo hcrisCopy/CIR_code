@@ -384,9 +384,11 @@ if __name__=="__main__":
     p.add_argument("--workers",type=int,default=4)
     p.add_argument("--pack-only",action="store_true")
     p.add_argument("--clean",action="store_true",help="Rebuild this short-readout scoring stage.")
+    p.add_argument("--clean-queries",action="store_true",
+                   help="Re-encode the cached native query vectors. The published cache records the GPU "
+                        "model name and torch version, so moving the cache to another card asks for this.")
     p.add_argument("--export",type=Path,default=None,
                    help="Also dump per-query side vectors and the top-100 candidate scores of the released readout.")
-    p.set_defaults(clean_queries=False)
     args=p.parse_args()
     if args.workers<0 or (args.dataset=="fashioniq" and args.split=="test1"):
         p.error("Blind test1 is available for CIRR; workers must be nonnegative")
