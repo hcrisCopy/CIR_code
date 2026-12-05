@@ -73,7 +73,21 @@ def build(bench, scores, gallery):
     return rows
 
 
-def evaluate(bench, rows, beta, shuffle_seed=None):
+def evaluate_shortlist(bench, rows, beta, depth):
+    """Keep the coarse order, then re-score only the first `depth` candidates with the identity term.
+
+    The coarse ranking decides which images are reachable at all; the identity correction only
+    reorders candidates the composed score already retrieved, so recall at large cutoffs cannot be
+    destroyed by a prior that mainly separates near-duplicates of the reference.
+    """
+    records = []
+    for query, row in zip(bench.queries, rows, strict=True):
+        score = row["score"]
+        order = np.argsort(-score, kind="stable")[:depth]
+        score = score.copy()
+        score[order] = score[order] - beta * row["identity"][order]
+        records.append(rank_query(query, row["names"], score, row["index"]))
+    return summarize(bench.dataset, records)["metrics"]
     """Rank the complete gallery with the identity prior added; shuffling breaks reference pairing."""
     donors = {}
     if shuffle_seed is not None:
@@ -111,6 +125,11 @@ def run(args):
     for beta in BETAS:
         grid[beta] = evaluate(bench, rows, beta)
         print(f"beta={beta:<5}", {k: round(v, 3) for k, v in grid[beta].items()}, flush=True)
+    staged = {}
+    for depth in args.depths:
+        for beta in args.stage_betas:
+            staged[f"{depth}/{beta}"] = evaluate_shortlist(bench, rows, beta, depth)
+            print(f"shortlist depth={depth} beta={beta}", {k: round(v, 3) for k, v in staged[f"{depth}/{beta}"].items()}, flush=True)
     shuffled = {b: evaluate(bench, rows, b, shuffle_seed=42) for b in args.shuffle}
     for b, value in shuffled.items():
         print(f"shuffled beta={b}", {k: round(v, 3) for k, v in value.items()}, flush=True)
@@ -119,7 +138,7 @@ def run(args):
     write_json(dest / "summary.json", dict(
         dataset=args.dataset, split=args.split, queries=len(bench.queries), baseline=baseline,
         identity_only=identity_only, grid={str(b): v for b, v in grid.items()},
-        shuffled={str(b): v for b, v in shuffled.items()},
+        shuffled={str(b): v for b, v in shuffled.items()}, shortlist=staged,
         scores=digest_file(args.runs / "_checks/verify_scores" / args.dataset / args.split / "scores.npz"),
         gallery=args.gallery, source=digest_file(Path(__file__))))
     print("saved", dest, flush=True)
@@ -131,6 +150,8 @@ if __name__ == "__main__":
     parser.add_argument("--split", default="val", choices=("val",))
     parser.add_argument("--gallery", default="sr_lka_native_location/eval/sr_lka/val/gallery_cache")
     parser.add_argument("--shuffle", type=float, nargs="*", default=[-0.3])
+    parser.add_argument("--depths", type=int, nargs="*", default=[8, 16, 32, 64])
+    parser.add_argument("--stage-betas", type=float, nargs="*", default=[0.1, 0.15, 0.2, 0.3, 0.5])
     parser.add_argument("--runs", type=Path, default=Path("../CIR_data/runs"))
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     run(parser.parse_args())
