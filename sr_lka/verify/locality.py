@@ -77,13 +77,18 @@ def evaluate(bench, rows, beta, shuffle_seed=None):
     """Rank the complete gallery with the identity prior added; shuffling breaks reference pairing."""
     donors = {}
     if shuffle_seed is not None:
-        keys = sorted({q.reference for q in bench.queries})
+        # Permute references inside a category only; galleries of different categories differ in length.
         rng = np.random.default_rng(shuffle_seed)
-        donor_of = dict(zip(keys, rng.permutation(keys), strict=True))
+        by_category = {}
+        for query in bench.queries:
+            by_category.setdefault(query.category, set()).add(query.reference)
         first = {}
         for query, row in zip(bench.queries, rows, strict=True):
             first.setdefault(query.reference, row["identity"])
-        donors = {reference: first[donor] for reference, donor in donor_of.items()}
+        for category, references in sorted(by_category.items()):
+            keys = sorted(references)
+            for reference, donor in zip(keys, rng.permutation(keys), strict=True):
+                donors[reference] = first[donor]
     records = []
     for query, row in zip(bench.queries, rows, strict=True):
         score = row["score"]
