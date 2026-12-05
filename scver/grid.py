@@ -24,7 +24,11 @@ PATCH = 16
 MERGE = 2
 FACTOR = PATCH * MERGE
 MIN_PIXELS = 4096
-MAX_PIXELS = 1_310_720
+# The checkpoint's preprocessor_config records size.longest_edge = 1310720, but the visual
+# tokens in the cache were produced with an area cap of exactly 1800 token cells. This value
+# reproduces all 2297 cached CIRR validation counts and all 8619 FashionIQ ones; 1310720 does
+# not (267 of 2297 differ). Keep the verified value, do not read the recorded one.
+MAX_PIXELS = 1_843_200
 NATIVE_GRID = 14
 
 

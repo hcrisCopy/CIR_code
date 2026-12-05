@@ -26,10 +26,13 @@ def cached(rows_root: Path, dataset: str, split: str):
     native = read_json(rows_root / "_checks/platonic_native_patches" / dataset / "train"
                        / "complete.json")["ids"]
     directory = rows_root / "_checks/platonic_scope_patches" / dataset / "train"
-    pieces, names = [], []
-    for path in tqdm(sorted(directory.glob("*.lengths.pt")), desc="Read cached lengths"):
-        count = torch.load(path, map_location="cpu", weights_only=True)
-        pieces.append(count)
+    shards = sorted(directory.glob("*.lengths.pt"))
+    if not shards:
+        raise FileNotFoundError(f"No visual token cache for {dataset}/train in {directory}; "
+                                f"extract it with sr_lka.platonic.scope_patches before checking")
+    pieces = []
+    for path in tqdm(shards, desc="Read cached lengths"):
+        pieces.append(torch.load(path, map_location="cpu", weights_only=True))
     lengths = torch.cat(pieces)
     names = list(native)
     if lengths.numel() != len(names):
