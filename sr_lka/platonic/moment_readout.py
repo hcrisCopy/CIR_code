@@ -232,7 +232,7 @@ def run(args, rank, world):
     folder = args.runs / "_checks/platonic_moment_readout" / args.dataset
     if args.train_limit:
         folder = folder / f"first-{args.train_limit}"
-    args.patch_root = args.patch_root or args.runs / "../assets/dino/patches"
+    args.patch_root = args.patch_root or args.runs / "_checks/platonic_native_patches"
     config = {}
     if rank == 0:
         config = {k: v for k, v in vars(args).items() if k not in ("clean", "runs", "model_path", "data_root", "patch_root", "dino_root")}

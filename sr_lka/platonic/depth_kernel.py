@@ -387,7 +387,7 @@ def run(args):
 
 def _load_dino(args, index, count):
     """DINOv3 CLS of the same gallery, the independent encoder in the convergence test."""
-    path = args.runs / "../assets/dino/regions" / args.dataset / args.split / "features.pt"
+    path = args.runs / "_checks/platonic_dino" / args.dataset / args.split / "features.pt"
     if not path.exists():
         if args.allow_missing_dino:
             return None

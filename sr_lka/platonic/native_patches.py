@@ -180,7 +180,7 @@ if __name__ == "__main__":
     parser.add_argument("--split", nargs="+", choices=("train", "val"), default=("train", "val"))
     parser.add_argument("--model-path", type=Path, default=Path("../DINO/dinov3-vitl16-pretrain-lvd1689m"))
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
-    parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/runs/../assets/dino/patches"))
+    parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/runs/_checks/platonic_native_patches"))
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--limit-images", type=int, default=0)

@@ -33,7 +33,7 @@ from scver.model import SCVER
 
 def gallery_order(runs: Path, dataset: str) -> list[str]:
     """The training gallery order shared by the token cache and the native patch cache."""
-    return read_json(runs / "../assets/dino/patches" / dataset / "train"
+    return read_json(runs / "_checks/platonic_native_patches" / dataset / "train"
                      / "complete.json")["ids"]
 
 
@@ -53,7 +53,7 @@ class Inputs:
         self.visual = VisualTokens(args.runs, args.dataset, "train", self.names)
         self.native = DinoPatches(args.runs, args.dataset, "train", self.names)
         self.grid = GridIndex(args.runs, args.dataset, "train", self.bench, self.names)
-        directory = args.runs / "../assets/qwen/edit_tokens" / args.dataset / "train"
+        directory = args.runs / "_checks/platonic_task_edit_tokens" / args.dataset / "train"
         self.tokens = load_task_edit_tokens(directory, [q.key for q in self.bench.queries],
                                             device=device)
         self.masks = legal_masks(self.bench, self.names, self.bench.queries, args.siblings)

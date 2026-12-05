@@ -32,7 +32,7 @@ from sr_lka.train_dual_view import fit_phase
 
 
 def token_path(args, split):
-    return args.runs / "../assets/qwen/edit_tokens" / args.dataset / split
+    return args.runs / "_checks/platonic_task_edit_tokens" / args.dataset / split
 
 
 def load_inputs(args, split, device):
@@ -222,7 +222,7 @@ def validate(args, dest, rank, world, device):
     data, task, tokens = load_inputs(args, "val", device)
     bench, base = data.bench, native_stage(args)
     formal, cfg, context = prepare_native(args, bench, base, rank, world, device)
-    native_dir = args.runs / "../assets/qwen/native_queries" / args.dataset / "queries"
+    native_dir = args.runs / "_checks/platonic_raw" / args.dataset / "queries"
     query_cache(args, bench, cfg, base / "adapter.pt", native_dir, rank, world, device)
     width = load_tensor(base / "adapter.pt")["model_args"]["rank"]
     original = official_gallery(bench, formal.parent / "gallery_cache", cfg, 2048 + width + 1)

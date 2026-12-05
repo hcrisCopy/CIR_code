@@ -31,9 +31,9 @@ TEMP = .05
 
 
 def paths(args, ds, split):
-    root = args.runs / "../assets/qwen/prompt_agreement"
+    root = args.runs / "_checks/platonic_prompt_agreement"
     scope = f"references-{args.references}" if split == "train" else "val"
-    long = args.runs / "../assets/qwen/task_intent" / ds / ("train-2048-references" if split == "train" else "val")
+    long = args.runs / "_checks/platonic_target_intent" / ds / ("train-2048-references" if split == "train" else "val")
     return long, root / "short_queries" / ds / scope, root / "pilot" / ds / f"references-{args.references}"
 
 
@@ -334,7 +334,7 @@ def validate(args, bench, lq, sq, folder, calibration, rank, world, device):
 @torch.inference_mode()
 def run(args, rank, world, device):
     split = "train" if args.stage == "pilot" else "val"
-    root = args.runs / "../assets/qwen/prompt_agreement"
+    root = args.runs / "_checks/platonic_prompt_agreement"
     long, short, training = paths(args, args.dataset, split)
     gates = {}
     if split == "val":

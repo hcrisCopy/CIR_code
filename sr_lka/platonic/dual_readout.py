@@ -190,7 +190,7 @@ def validate(args, dest, parent, rank, world, device):
     published = read_json(parent/"summary.json")
     if not published["native_parity"] or published["scope"] != scope_signature(bench) or published["protocol"] != PROTOCOL:
         raise ValueError("Task-head results must cover the original full validation protocol")
-    native_cache = args.runs/"../assets/qwen/native_queries"/args.dataset/"queries"
+    native_cache = args.runs/"_checks/platonic_raw"/args.dataset/"queries"
     adapter = native_stage(args)/"adapter.pt"
     query_cache(args,bench,cfg,adapter,native_cache,rank,world,device)
     width = load_tensor(adapter)["model_args"]["rank"]

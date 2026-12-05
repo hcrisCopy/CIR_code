@@ -167,7 +167,7 @@ def assignment_coordinates(features, frame, side, device):
 
 def stage_queries(args, bench, official, stage, output, frame, head, rank, world, device):
     batch = official["batch_size"]
-    archive = args.runs / "../assets/qwen/native_queries" / args.dataset / "queries"
+    archive = args.runs / "_checks/platonic_raw" / args.dataset / "queries"
     if args.cached_edits:
         query_cache(SimpleNamespace(**vars(args), clean_queries=False), bench, official,
                     stage / "adapter.pt", archive, rank, world, device)

@@ -173,7 +173,7 @@ def cache_signature(args, split):
 
 def run(args, rank, world):
     args.view_root = args.view_root or args.runs / "_checks/platonic_instruction_first"
-    args.patch_root = args.patch_root or args.runs / "../assets/dino/patches"
+    args.patch_root = args.patch_root or args.runs / "_checks/platonic_native_patches"
     dest = args.runs / "_checks/platonic_instruction_readout" / args.dataset
     if args.train_cache_limit:
         dest = dest / f"first-{args.train_cache_limit}"

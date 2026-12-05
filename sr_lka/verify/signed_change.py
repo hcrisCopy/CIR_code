@@ -141,12 +141,12 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", default="cirr", choices=("cirr",))
     parser.add_argument("--split", default="val", choices=("val",))
     parser.add_argument("--layer", type=int, default=14, choices=(7, 14))
-    parser.add_argument("--cache", default="../assets/qwen/visual_patches/cirr/val/layer-14.pt")
+    parser.add_argument("--cache", default="_checks/platonic_val_patches/cirr/val/layer-14.pt")
     parser.add_argument("--limit", type=int, default=0, help="0 scores every query.")
     parser.add_argument("--runs", type=Path, default=Path("../CIR_data/runs"))
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     cli = parser.parse_args()
     if cli.layer == 7:
-        cli.cache = "../assets/qwen/visual_patches/cirr/val/layer-7.pt"
+        cli.cache = "_checks/platonic_val_patches/cirr/val/layer-7.pt"
     with distributed() as runtime:
         run(cli, *runtime)

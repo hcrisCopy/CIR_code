@@ -60,7 +60,7 @@ def package(args, run, rank):
                 or report["split"]!="val" or report["dataset"]!=args.dataset or not report["parent_parity"]
                 or report["protocol"]!=PROTOCOL or report["queries"]!=dual.VAL_ROWS[args.dataset]):
             raise ValueError("Published train-only prompt calibration, parent weights or validation identity changed")
-        pilot = args.runs/"../assets/qwen/prompt_agreement/short_queries"/args.dataset
+        pilot = args.runs/"_checks/platonic_prompt_agreement/short_queries"/args.dataset
         val_cache = pilot/"val"
         short_cfg = read_json(val_cache/"config.json")
         validation_stamp = read_json(source/"val/config.json")
@@ -130,7 +130,7 @@ def native(args, run, weights, parent, bench, rank, world, device):
         raise ValueError("Official native images or native model differ from the packaged readout")
     batch = cfg["batch_size"]
     cache = run/"cache/native_queries"/bench.split
-    previous = (args.runs/"../assets/qwen/native_queries"/args.dataset/"queries" if bench.split=="val"
+    previous = (args.runs/"_checks/platonic_raw"/args.dataset/"queries" if bench.split=="val"
                 else dual.run_root(args,args.dataset)/"cache/test1/native_queries")
     assignment = args.runs/args.dataset/"sr_lka_edit_assignment/eval/sr_lka/test1/all"
     shared = assignment/"query_features"
@@ -182,7 +182,7 @@ def dino(args, bench, image, settings, rank, world, device):
 def short_queries(args, run, m, bench, rank, world):
     keys = [q.key for q in bench.queries]
     ids = list(range(len(keys)))
-    old = args.runs/"../assets/qwen/prompt_agreement/short_queries"/args.dataset/"val"
+    old = args.runs/"_checks/platonic_prompt_agreement/short_queries"/args.dataset/"val"
     script = args.model_path/"scripts/qwen3_vl_embedding.py"
     if digest_file(script)!=m["wrapper"]:
         raise ValueError("Official Qwen wrapper differs from the calibrated prompt encoder")

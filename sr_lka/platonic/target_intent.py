@@ -44,7 +44,7 @@ def selected_indices(bench, count):
 
 
 def cache_dir(args, split):
-    return args.runs / "../assets/qwen/task_intent" / args.dataset / (
+    return args.runs / "_checks/platonic_target_intent" / args.dataset / (
         f"train-{args.train_references}-references" if split == "train" else split)
 
 
@@ -214,7 +214,7 @@ def evaluate(args, folder, maps, device, official, reference):
     names = list(bench.image_paths)
     idx = {s: i for i, s in enumerate(names)}
     run = native_stage(args).parents[1] / "eval/sr_lka/val/all"
-    raw = args.runs / "../assets/qwen/native_queries" / ds
+    raw = args.runs / "_checks/platonic_raw" / ds
     published = read_json(run / "metrics.json")
     fixed_ranks = read_json(reference / "ranks_ridge.json")
     if (published["protocol"] != PROTOCOL or published["partial"] or published["scope_sha256"] != scope_signature(bench)
@@ -272,7 +272,7 @@ def evaluate(args, folder, maps, device, official, reference):
 
 def fit_and_score(args, device):
     stage = native_stage(args)
-    raw = args.runs / "../assets/qwen/native_queries" / args.dataset
+    raw = args.runs / "_checks/platonic_raw" / args.dataset
     maps_dir = args.runs / "_checks/platonic_full_gallery" / args.dataset
     reference = raw / "fixed_ridge"
     metric = stage.parents[1] / "eval/sr_lka/val/all/metrics.json"

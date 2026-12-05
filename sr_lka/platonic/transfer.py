@@ -42,7 +42,7 @@ def native_stage(args):
 
 
 def dino_cache(args, split):
-    root = getattr(args, "dino_root", None) or args.runs / "../assets/dino/regions"
+    root = getattr(args, "dino_root", None) or args.runs / "_checks/platonic_dino"
     return root / args.dataset / split / "features.pt"
 
 

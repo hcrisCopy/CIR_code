@@ -24,7 +24,7 @@ STEPS = (0., .125, .25, .5, 1.)
 
 
 def patch_bank(args, bench, names):
-    path = args.runs / "../assets/dino/patches" / args.dataset / bench.split
+    path = args.runs / "_checks/platonic_native_patches" / args.dataset / bench.split
     cfg = read_json(path / "config.json")
     if (cfg["dataset"] != bench.dataset or cfg["split"] != bench.split or cfg["limit_images"]
             or cfg["inputs"] != inputs_signature(args, bench)):

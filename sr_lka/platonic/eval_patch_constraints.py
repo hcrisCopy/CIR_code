@@ -26,7 +26,7 @@ def prepare_test_patches(args, bench, rank, world, device):
     from transformers import AutoImageProcessor, AutoModel
     from sr_lka.platonic import native_patches as native
 
-    root = args.runs / "../assets/dino/patches" / args.dataset
+    root = args.runs / "_checks/platonic_native_patches" / args.dataset
     cfg = read_json(root/"train/config.json")
     basis = load_tensor(root/"basis/projection.pt")
     sha = digest_file(root/"basis/projection.pt")

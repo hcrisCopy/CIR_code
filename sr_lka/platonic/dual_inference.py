@@ -37,7 +37,7 @@ def historical_terminals(args):
     # Optional provenance shipped with the weights. A clean deployment can always encode test inputs independently.
     records = {}
     for dataset,n in VAL_ROWS.items():
-        d = args.runs/"../assets/qwen/edit_tokens"/dataset/"val"
+        d = args.runs/"_checks/platonic_task_edit_tokens"/dataset/"val"
         if not (d/"complete.json").is_file() or not (d/"config.json").is_file():
             continue
         receipt, cfg = read_json(d/"complete.json"), read_json(d/"config.json")
@@ -144,7 +144,7 @@ def terminal_evidence(args, bench, native, manifest, rank, world, device):
 
 
 def native_queries(args, bench, formal, cfg, weights, rank, world, device):
-    cached = args.runs/"../assets/qwen/native_queries"/args.dataset/"queries"
+    cached = args.runs/"_checks/platonic_raw"/args.dataset/"queries"
     if bench.split == "val" and (cached/"config.json").is_file() and (
             read_json(cached/"config.json")["adapter"] != cfg["adapter_sha256"]):
         cached = run_root(args,args.dataset)/"cache/val/native_queries"

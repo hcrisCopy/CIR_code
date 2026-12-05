@@ -167,7 +167,7 @@ def run(args, rank, world, device):
     if (info['partial'] or info['protocol'] != PROTOCOL or info['scope_sha256'] != scope_signature(bench)
             or info['queries'] != len(bench.queries) or official['mode'] != 'sr_lka' or official['split'] != 'val'):
         raise ValueError('Unexpected scope or protocol of the raw-image evaluation')
-    output = args.runs / '../assets/qwen/native_queries' / args.dataset
+    output = args.runs / '_checks/platonic_raw' / args.dataset
     query_cache(args, bench, official, stage / 'adapter.pt', output / 'queries', rank, world, device)
     return bench, official, metric_file, stage / 'adapter.pt', output, device
 
