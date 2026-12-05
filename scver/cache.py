@@ -40,6 +40,9 @@ class VisualTokens:
 
     def __init__(self, runs: Path, dataset: str, split: str, names: list[str], layer=VISUAL_LAYER):
         self.layer, self.names = layer, list(names)
+        # Depth 28 is stored under the `final` payload name by scope_patches; both the training
+        # shards and the packed validation table use that suffix.
+        self.payload = "final" if layer == 28 else f"layer-{layer}"
         self.index = {name: i for i, name in enumerate(self.names)}
         if len(self.index) != len(self.names):
             raise ValueError("The requested image order contains duplicates")
@@ -56,7 +59,7 @@ class VisualTokens:
             if missing:
                 raise KeyError(f"{len(missing)} requested images absent from {directory}, "
                                f"first {missing[0]}")
-            tokens = load_tensor(directory / f"layer-{layer}.pt")
+            tokens = load_tensor(directory / f"{self.payload}.pt")
             length = load_tensor(directory / "lengths.pt")
             if len(cached) != len(length):
                 raise ValueError(f"{directory}: {len(cached)} names but {len(length)} lengths")
@@ -77,7 +80,7 @@ class VisualTokens:
         native = read_json(native_directory / "complete.json")["ids"]
         if len(native) != len(self.names) or set(native) != set(self.names):
             raise ValueError("The training token cache and the requested image order differ")
-        shards = sorted(token_directory.glob(f"*.layer-{self.layer}.pt"))
+        shards = sorted(token_directory.glob(f"*.{self.payload}.pt"))
         if not shards:
             raise FileNotFoundError(f"No layer-{self.layer} training shards in {token_directory}; "
                                     f"extract them with sr_lka.platonic.scope_patches")

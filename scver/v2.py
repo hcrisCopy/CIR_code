@@ -60,7 +60,7 @@ def prep(args, device):
     """Cache the two fixed pooled matrices. One pass over the raw caches, reused by every epoch."""
     bench = load_split(args.data_root, args.dataset, args.split, show_progress=True)
     names = names_for(args.runs, args.dataset, args.split)
-    visual = VisualTokens(args.runs, args.dataset, args.split, names)
+    visual = VisualTokens(args.runs, args.dataset, args.split, names, layer=args.layer)
     dino = DinoPatches(args.runs, args.dataset, args.split, names)
     grid = GridIndex(args.runs, args.dataset, args.split, bench, names)
     qwen_pool = torch.zeros((len(names), 2048), dtype=torch.float16)
@@ -84,7 +84,8 @@ def prep(args, device):
     destination = token_path(args.runs, args.dataset, args.split)
     destination.mkdir(parents=True, exist_ok=True)
     save_tensor(destination / POOL, dict(names=names, qwen=qwen_pool, dino=dino_pool,
-                                         qwen_dim=2048, dino_dim=int(dino_pool.shape[-1])))
+                                         qwen_dim=2048, dino_dim=int(dino_pool.shape[-1]),
+                                         layer=args.layer))
     print(f"wrote {destination/POOL} {tuple(qwen_pool.shape)} {tuple(dino_pool.shape)}", flush=True)
 
 
@@ -149,7 +150,8 @@ def train(args, device):
     write_json(destination / "config.json", dict(
         dataset=args.dataset, inject=bool(args.inject), seed=args.seed, lr=args.lr,
         weight_decay=args.weight_decay, epochs=args.epochs, batch=args.batch, warmup=args.warmup,
-        tau=args.tau, limit=args.limit or 0, protocol=PROTOCOL, pool=POOL))
+        tau=args.tau, limit=args.limit or 0, protocol=PROTOCOL, pool=POOL,
+        layer=args.layer))
     history = []
     for epoch in range(args.epochs):
         model.train()
@@ -254,6 +256,8 @@ def main():
     parser.add_argument("--tau", type=float, default=.04)
     parser.add_argument("--warmup", type=float, default=.05)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--layer", type=int, default=14, choices=(14, 28),
+                        help="Which visual depth the pooled base comes from")
     parser.add_argument("--limit", type=int, default=0)
     args = parser.parse_args()
     args.inject = args.inject == "on"
