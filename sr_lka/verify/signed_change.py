@@ -63,6 +63,7 @@ def word_spans(directory, keys):
 
 def centred(value):
     """Remove the shared residual-stream offset, then use unit vectors so norms cannot dominate."""
+    value = value.float()
     value = value - value.mean(0, keepdim=True)
     return F.normalize(value, p=2, dim=-1)
 
