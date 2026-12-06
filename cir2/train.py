@@ -156,8 +156,8 @@ def run(args):
     device = torch.device("cuda", 0)
     if not torch.cuda.is_available():
         raise RuntimeError("this entry trains, a CUDA device is required")
-    if args.max_pixels < 64 * 32 ** 2:
-        raise ValueError("--max-pixels is too small to keep a usable image")
+    if args.max_pixels < 256:
+        raise ValueError("--max-pixels counts 32x32 image tokens; 256 is the floor")
     qwen_model.MAX_PIXELS = int(args.max_pixels) * 32 ** 2
 
     bench = load_split(args.data_root, args.dataset, "train")
