@@ -62,7 +62,8 @@ class TailLoRA(CIRModel):
                 return tuple(value.detach() if torch.is_tensor(value) else value for value in output)
             return output.detach() if torch.is_tensor(output) else output
 
-        language.layers[start - 1].register_forward_hook(cut)
+        if start > 0:
+            language.layers[start - 1].register_forward_hook(cut)
 
     def trainable_parameters(self):
         return [p for p in self.parameters() if p.requires_grad]
