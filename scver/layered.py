@@ -271,10 +271,12 @@ def stage_crossfit(args, bench, by_category, query_vectors, baseline, task_width
             if best is None or value > best[1]:
                 best = (beta, value)
         chosen[fold] = best[0]
-    records = []
+    records = list(baseline)
     for fold in range(args.folds):
-        records.extend(orth_records(args, bench, by_category, query_vectors, baseline, task_width,
-                                    chosen[fold], take=assignment == fold))
+        part = orth_records(args, bench, by_category, query_vectors, baseline, task_width,
+                            chosen[fold], take=assignment == fold)
+        for row in np.flatnonzero(assignment == fold).tolist():
+            records[row] = part[row]
     measured = recall(records, args.dataset)
     before = recall(baseline, args.dataset)
     print("cross-fitted removal strength per fold:", chosen)
