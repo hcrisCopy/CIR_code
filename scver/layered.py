@@ -97,6 +97,21 @@ def query_space(nq, qt, dq, task_weight, short_fraction, width):
                            (short_fraction * task_weight) * dq), axis=1)
 
 
+def category_rows(bench):
+    groups = {}
+    for row, query in enumerate(bench.queries):
+        groups.setdefault(query.category, []).append(row)
+    return groups
+
+
+def score_matrix(vectors, candidates):
+    """One GEMM per category instead of one matmul per query: the candidate matrix is 59 MB."""
+    values = vectors @ candidates.T
+    if not np.isfinite(values).all():
+        raise ValueError("Non-finite reconstructed scores")
+    return values
+
+
 def scores_for(query_vector, candidates):
     values = query_vector @ candidates.T
     if values.ndim != 1 or not np.isfinite(values).all():
@@ -168,13 +183,13 @@ def reconstruct(args, bench, keys, stack, mix, tables):
 
 def stage_check(args, bench, by_category, query_vectors):
     archive = args.runs / args.dataset / RUN / "eval/short_readout" / args.split / "all"
-    records = []
+    records = [None] * len(bench.queries)
     mismatched = []
-    for row, query in enumerate(bench.queries):
-        names, candidates, index = by_category[query.category]
-        scores = scores_for(query_vectors[row], candidates)
-        record = rank_query(query, names, scores, index)
-        records.append(record)
+    for category, rows in category_rows(bench).items():
+        names, candidates, index = by_category[category]
+        values = score_matrix(query_vectors[rows], candidates)
+        for offset, row in enumerate(rows):
+            records[row] = rank_query(bench.queries[row], names, values[offset], index)
     for path in sorted((archive / "rankings").glob("*.json")):
         stored = read_json(path)
         start = int(path.stem.split("-")[0])
@@ -201,15 +216,18 @@ def stage_decontam(args, bench, by_category, query_vectors, stack, baseline, tas
     This one moves the global ranking, so it is the only remaining zero-training lever on R@1.
     """
     native_width = stack["nq"].shape[1]
-    records = []
-    for row, query in enumerate(bench.queries):
-        names, candidates, index = by_category[query.category]
+    records = [None] * len(bench.queries)
+    for category, rows in category_rows(bench).items():
+        names, candidates, index = by_category[category]
         native = candidates[:, :native_width]
         block = native[:, :2048] if space == "native" else candidates[:, -2048:]
-        reference = index[query.reference]
-        weight = float(stack["nq"][row] @ native[reference])
-        scores = scores_for(query_vectors[row], candidates) - gamma * weight * (block @ block[reference])
-        records.append(rank_query(query, names, scores, index))
+        reference = np.array([index[bench.queries[row].reference] for row in rows])
+        weights = np.array([float(stack["nq"][row] @ native[ref])
+                            for row, ref in zip(rows, reference)], dtype=np.float32)
+        values = score_matrix(query_vectors[rows], candidates)
+        values = values - gamma * weights[:, None] * (block @ block[reference].T).T
+        for offset, row in enumerate(rows):
+            records[row] = rank_query(bench.queries[row], names, values[offset], index)
     measured = recall(records, args.dataset)
     before = recall(baseline, args.dataset)
     print(f"decontam gamma={gamma:g} space={space}:")
@@ -226,32 +244,8 @@ def stage_orth(args, bench, by_category, query_vectors, baseline, task_width):
     Only the subset rank is taken from the orthogonal readout; the global rank stays the released
     one, so R@1/R@5/R@10/R@50 cannot move and the change is attributable to the group decision.
     """
-    records = []
-    for row, query in enumerate(bench.queries):
-        if query.category != "cirr":
-            records.append(baseline[row])
-            continue
-        names, candidates, index = by_category[query.category]
-        reference = candidates[index[query.reference]]
-        vector = query_vectors[row]
-        spans = block_slices((query_vectors.shape[1] - 2048 - task_width, task_width, 2048))
-        if args.mode == "concat":
-            chosen = [(0, vector.shape[0])]
-        elif args.mode == "block":
-            chosen = spans
-        elif args.mode == "native":
-            chosen = spans[:1]
-        elif args.mode == "short":
-            chosen = spans[2:]
-        else:
-            raise ValueError(f"Unknown mode {args.mode!r}")
-        orthogonal = remove_reference(vector, reference, args.beta, chosen)
-        if not np.isfinite(orthogonal).all():
-            raise ValueError(f"Non-finite orthogonal query for {query.key}")
-        record = dict(baseline[row])
-        record["subset_rank"] = rank_query(query, names, scores_for(orthogonal, candidates),
-                                           index)["subset_rank"]
-        records.append(record)
+    records = orth_records(args, bench, by_category, query_vectors, baseline, task_width, args.beta,
+                           take=np.ones(len(bench.queries), dtype=bool))
     measured = recall(records, args.dataset)
     before = recall(baseline, args.dataset)
     print(f"mode={args.mode} beta={args.beta}: global ranking kept, subset readout swapped:")
@@ -340,18 +334,22 @@ def orth_records(args, bench, by_category, query_vectors, baseline, task_width, 
     """Orthogonal subset ranks for the selected rows; others keep the released numbers."""
     chosen = removal_spans(args, query_vectors.shape[1], task_width)
     records = list(baseline)
-    for row, query in enumerate(bench.queries):
-        if query.category != "cirr":
+    for category, rows in category_rows(bench).items():
+        if category != "cirr":
             continue
-        if (subset is not None and not subset[row]) or (take is not None and not take[row]):
+        names, candidates, index = by_category[category]
+        keep = [row for row in rows
+                if (subset is None or subset[row]) and (take is None or take[row])]
+        if not keep:
             continue
-        names, candidates, index = by_category[query.category]
-        reference = candidates[index[query.reference]]
-        orthogonal = remove_reference(query_vectors[row], reference, beta, chosen)
-        record = dict(baseline[row])
-        record["subset_rank"] = rank_query(query, names, scores_for(orthogonal, candidates),
-                                           index)["subset_rank"]
-        records[row] = record
+        vectors = np.stack([remove_reference(query_vectors[row], candidates[index[bench.queries[row].reference]],
+                                            beta, chosen) for row in keep])
+        values = score_matrix(vectors, candidates)
+        for offset, row in enumerate(keep):
+            record = dict(baseline[row])
+            record["subset_rank"] = rank_query(bench.queries[row], names, values[offset],
+                                               index)["subset_rank"]
+            records[row] = record
     return records
 
 
