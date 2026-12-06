@@ -86,4 +86,60 @@ if __name__ == "__main__":
     check_detach()
     check_contrastive()
     check_false_negative_note()
+    check_factors()
     print("all checks passed")
+
+
+def check_factors():
+    import torch.nn.functional as F
+
+    from cir2.factors import FactorComposer, FactorDecoder
+
+    torch.manual_seed(0)
+    hidden, factors, batch, tokens = 8, 4, 3, 5
+    module = FactorComposer(hidden=hidden, factors=factors)
+    image = torch.randn(batch, tokens, hidden)
+    mask = torch.ones(batch, tokens, dtype=torch.bool)
+    mask[1, 3:] = False
+    mask[2, 1:] = False
+
+    z = module.image_factors(image, mask)
+    assert z.shape == (batch, factors, hidden), z.shape
+    assert (z.norm(dim=-1) - 1).abs().max() < 1e-4, "factor states must be unit norm"
+    # Padding must not influence a row at all.
+    masked = image.clone()
+    masked[1, 3:] = 1e3
+    assert torch.allclose(module.image_factors(masked, mask), z, atol=1e-5)
+
+    text = torch.randn(batch, 4, hidden)
+    text_mask = torch.ones(batch, 4, dtype=torch.bool)
+    h = module.text_factors(text, text_mask)
+    state, gate = module.compose(z, h)
+    assert state.shape == (batch, factors, hidden)
+    assert gate.shape == (batch, factors) and gate.min() >= 0 and gate.max() <= 1
+
+    # The gate is zero-initialised, so the composed state must start at the reference itself.
+    assert torch.allclose(state, z, atol=1e-5), "g=0 must reproduce the reference factors"
+
+    candidates = F.normalize(torch.randn(6, factors, hidden), dim=-1)
+    scores = module.score(state, candidates)
+    assert scores.shape == (batch, 6), scores.shape
+    assert scores.abs().max() <= 1.0 + 1e-4, "per-factor cosine average must stay within [-1,1]"
+
+    # Identical candidate factors must score 1 for a query whose state equals them.
+    same = module.score(z, z)
+    assert (same.diagonal() - 1).abs().max() < 1e-4, same.diagonal()
+
+    module.zero_grad()
+    scores.sum().backward()
+    assert module.image_query.grad is not None and module.image_query.grad.abs().sum() > 0
+    assert module.gate.weight.grad is not None and module.gate.weight.grad.abs().sum() > 0
+    print(f"factor composer ok: {module.count():,} trainable parameters")
+
+    decoder = FactorDecoder(hidden=hidden, factors=factors)
+    predicted = decoder(state)
+    assert predicted.shape == (batch, 49, hidden), predicted.shape
+    loss = 1 - F.cosine_similarity(predicted, torch.randn_like(predicted), dim=-1).mean()
+    loss.backward()
+    assert decoder.grid.grad is not None and decoder.grid.grad.abs().sum() > 0
+    print("factor decoder ok")
