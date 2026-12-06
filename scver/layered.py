@@ -194,6 +194,32 @@ def stage_check(args, bench, by_category, query_vectors):
     return records
 
 
+def stage_decontam(args, bench, by_category, query_vectors, stack, baseline, task_width, gamma,
+                   space):
+    """s - gamma * <nq, n_ref> * <x_c, x_ref>: the per-query identity term the diagnostics found.
+
+    This one moves the global ranking, so it is the only remaining zero-training lever on R@1.
+    """
+    native_width = stack["nq"].shape[1]
+    records = []
+    for row, query in enumerate(bench.queries):
+        names, candidates, index = by_category[query.category]
+        native = candidates[:, :native_width]
+        block = native[:, :2048] if space == "native" else candidates[:, -2048:]
+        reference = index[query.reference]
+        weight = float(stack["nq"][row] @ native[reference])
+        scores = scores_for(query_vectors[row], candidates) - gamma * weight * (block @ block[reference])
+        records.append(rank_query(query, names, scores, index))
+    measured = recall(records, args.dataset)
+    before = recall(baseline, args.dataset)
+    print(f"decontam gamma={gamma:g} space={space}:")
+    for name in ("R@1", "R@5", "R@10", "R@50", "Rs@1", "mean(R@5,Rs@1)"):
+        if name in measured:
+            print(f"  {name:<18} {before[name]:7.2f} -> {measured[name]:7.2f}  "
+                  f"({measured[name] - before[name]:+.2f})")
+    return records
+
+
 def stage_orth(args, bench, by_category, query_vectors, baseline, task_width):
     """Rank the reference group by the query with its own reference direction removed.
 
@@ -335,7 +361,12 @@ def main():
     parser.add_argument("--split", default="val", choices=("val",))
     parser.add_argument("--runs", type=Path, default=Path("../CIR_data/runs"))
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
-    parser.add_argument("--stage", default="check", choices=("check", "orth", "crossfit"))
+    parser.add_argument("--stage", default="check",
+                        choices=("check", "orth", "crossfit", "decontam", "combined"))
+    parser.add_argument("--gamma", type=float, default=0.2,
+                        help="Strength of the per-query identity term; 0 keeps the released score")
+    parser.add_argument("--space", default="image", choices=("image", "native"),
+                        help="Block the identity term compares candidates in")
     parser.add_argument("--mode", default="block", choices=("concat", "block", "native", "short"))
     parser.add_argument("--folds", type=int, default=3)
     parser.add_argument("--beta", type=float, default=1.0,
@@ -352,6 +383,22 @@ def main():
         stage_orth(args, bench, by_category, query_vectors, baseline, task_width)
     elif args.stage == "crossfit":
         stage_crossfit(args, bench, by_category, query_vectors, baseline, task_width)
+    elif args.stage == "decontam":
+        stage_decontam(args, bench, by_category, query_vectors, stack, baseline, task_width,
+                       args.gamma, args.space)
+    elif args.stage == "combined":
+        moved = stage_decontam(args, bench, by_category, query_vectors, stack, baseline,
+                               task_width, args.gamma, args.space)
+        records = orth_records(args, bench, by_category, query_vectors, moved, task_width, args.beta,
+                               take=np.ones(len(bench.queries), dtype=bool))
+        measured = recall(records, args.dataset)
+        before = recall(baseline, args.dataset)
+        print(f"combined: decontam gamma={args.gamma:g} on the global rank, "
+              f"orth {args.mode} beta={args.beta:g} on the group rank")
+        for name in ("R@1", "R@5", "Rs@1", "Rs@2", "mean(R@5,Rs@1)"):
+            if name in measured:
+                print(f"  {name:<18} {before[name]:7.2f} -> {measured[name]:7.2f}  "
+                      f"({measured[name] - before[name]:+.2f})")
 
 
 if __name__ == "__main__":
