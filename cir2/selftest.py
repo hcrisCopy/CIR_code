@@ -87,6 +87,7 @@ if __name__ == "__main__":
     check_contrastive()
     check_false_negative_note()
     check_factors()
+    check_ema()
     print("all checks passed")
 
 
@@ -143,3 +144,33 @@ def check_factors():
     loss.backward()
     assert decoder.grid.grad is not None and decoder.grid.grad.abs().sum() > 0
     print("factor decoder ok")
+
+
+def check_ema():
+    from cir2.train import ema_update
+
+    class Tiny(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.live = torch.nn.Parameter(torch.zeros(3))
+            self.frozen = torch.nn.Parameter(torch.ones(2))
+
+    online, target = Tiny(), Tiny()
+    target.load_state_dict(online.state_dict())
+    target.frozen.requires_grad_(False)
+    target.live.requires_grad_(False)
+    online.live.requires_grad_(True)
+    online.frozen.requires_grad_(False)
+    with torch.no_grad():
+        online.live.fill_(1.0)
+    ema_update(online, target, 0.9)
+    # Only the trainable tensor moves, and it moves by exactly (1 - decay) of the gap.
+    assert torch.allclose(target.live, torch.full((3,), 0.1), atol=1e-6), target.live
+    assert torch.allclose(target.frozen, torch.ones(2)), "frozen tensor must not be touched"
+    try:
+        ema_update(online, target, 1.0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("decay of 1 must be rejected")
+    print("ema update ok: only trainable tensors move, frozen base untouched")

@@ -107,6 +107,16 @@ class NegativeQueue:
         self.filled = min(self.size, self.filled + batch.shape[0])
 
 
+@torch.no_grad()
+def ema_update(online, target, decay):
+    """Momentum copy of the trainable half only; the frozen base is shared by construction."""
+    if not 0.0 < decay < 1.0:
+        raise ValueError("momentum decay must be in (0, 1)")
+    for live, frozen in zip(online.parameters(), target.parameters()):
+        if live.requires_grad:
+            frozen.mul_(decay).add_(live.detach(), alpha=1.0 - decay)
+
+
 def chunks(total, size):
     for start in range(0, total, size):
         yield start, min(start + size, total)
@@ -184,6 +194,16 @@ def run(args):
     warmup = max(1, int(total * args.warmup_ratio))
     start_epoch, start_step, history = 0, 0, []
     queue = NegativeQueue(args.queue, model.hidden_size, device)
+    momentum = None
+    if args.momentum > 0:
+        # The queue only makes sense with keys that live in one slowly moving space. Without this
+        # momentum copy the stored vectors are stale by hundreds of updates and act as harm.
+        momentum = TailLoRA(args.model_path, blocks=args.blocks, rank=args.rank,
+                            alpha=args.alpha).to(device)
+        momentum.load_state_dict(model.state_dict())
+        momentum.requires_grad_(False)
+        momentum.eval()
+        print(f"momentum encoder enabled, decay={args.momentum}", flush=True)
     if state_path.is_file() and not args.clean:
         saved = torch.load(state_path, map_location="cpu", weights_only=False)
         model.load_state_dict(saved["model"])
@@ -217,7 +237,12 @@ def run(args):
                 group["lr"] = args.lr * scale
             query_vectors = model.encode_query([bench.image_paths[q.reference] for q in rows],
                                                [q.caption for q in rows])
-            target_vectors = model.encode_gallery([bench.image_paths[q.target] for q in rows])
+            if momentum is None:
+                target_vectors = model.encode_gallery([bench.image_paths[q.target] for q in rows])
+            else:
+                with torch.inference_mode():
+                    target_vectors = momentum.encode_gallery(
+                        [bench.image_paths[q.target] for q in rows])
             loss = contrastive(query_vectors, target_vectors, queue, args.temperature)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"non-finite loss at epoch {epoch} step {step}")
@@ -225,6 +250,8 @@ def run(args):
             loss.backward()
             torch.nn.utils.clip_grad_norm_(trainable, 1.0)
             optimizer.step()
+            if momentum is not None:
+                ema_update(model, momentum, args.momentum)
             queue.push(target_vectors)
             history.append(float(loss.detach()))
             writer.writerow([epoch * steps_per_epoch + step, epoch, f"{float(loss.detach()):.5f}",
@@ -249,6 +276,7 @@ def run(args):
     write_json(destination / "summary.json",
                dict(blocks=args.blocks, rank=args.rank, batch=args.batch, queue=args.queue,
                     epochs=args.epochs, max_pixels=args.max_pixels, lr=args.lr,
+                    momentum=args.momentum,
                     metrics=best, steps=len(history)))
     log.close()
 
@@ -272,6 +300,8 @@ def main():
     parser.add_argument("--alpha", type=int, default=16)
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--queue", type=int, default=0, help="extra negatives kept from recent steps")
+    parser.add_argument("--momentum", type=float, default=0.0,
+                        help="EMA decay for the key encoder; required for a queue to be meaningful")
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--temperature", type=float, default=0.05)
