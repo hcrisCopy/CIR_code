@@ -274,8 +274,7 @@ def stage_crossfit(args, bench, by_category, query_vectors, baseline, task_width
     records = []
     for fold in range(args.folds):
         records.extend(orth_records(args, bench, by_category, query_vectors, baseline, task_width,
-                                    chosen[fold], subset=assignment != fold,
-                                    take=assignment == fold))
+                                    chosen[fold], take=assignment == fold))
     measured = recall(records, args.dataset)
     before = recall(baseline, args.dataset)
     print("cross-fitted removal strength per fold:", chosen)
