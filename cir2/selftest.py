@@ -86,7 +86,7 @@ def check_factors():
 
     torch.manual_seed(0)
     hidden, factors, batch, tokens = 8, 4, 3, 5
-    module = FactorComposer(hidden=hidden, factors=factors)
+    module = FactorComposer(hidden=hidden, factors=factors, width=4)
     image = torch.randn(batch, tokens, hidden)
     mask = torch.ones(batch, tokens, dtype=torch.bool)
     mask[1, 3:] = False
@@ -132,7 +132,7 @@ def check_factors():
     assert module.gate.weight.grad is not None and module.gate.weight.grad.abs().sum() > 0
     print(f"factor composer ok: {module.count():,} trainable parameters")
 
-    decoder = FactorDecoder(hidden=hidden, factors=factors)
+    decoder = FactorDecoder(hidden=hidden, factors=factors, bins=49, width=4)
     # Detached input: the composer graph was already freed by the check above, and the decoder's own
     # gradient is what this check is about.
     predicted = decoder(state.detach())

@@ -37,6 +37,12 @@ from runtime import write_json
 BINS = 49
 
 
+def number(parts, name):
+    """Log a loss term that may be absent in this arm without touching its graph."""
+    value = parts.get(name)
+    return 0.0 if value is None else float(value.detach())
+
+
 def factor_losses(composer, decoder, reference, target, args):
     """All losses of the factor readout, from the terms of two forward passes."""
     z_ref = composer.image_factors(reference["visual"], reference["visual_mask"])
@@ -117,9 +123,10 @@ def run(args):
     encoder = TermEncoder(args.model_path, blocks=args.blocks, rank=args.rank,
                           alpha=args.alpha).to(device)
     encoder.train()
-    composer = FactorComposer(hidden=encoder.hidden_size, factors=args.factors).to(device)
-    decoder = FactorDecoder(hidden=encoder.hidden_size, factors=args.factors).to(device) \
-        if args.lambda_ti else None
+    composer = FactorComposer(hidden=encoder.hidden_size, factors=args.factors,
+                              width=args.width).to(device)
+    decoder = FactorDecoder(hidden=encoder.hidden_size, factors=args.factors, bins=BINS,
+                            width=args.width).to(device) if args.lambda_ti else None
     modules = [encoder, composer] + ([decoder] if decoder is not None else [])
     trainable = [p for module in modules for p in module.parameters() if p.requires_grad]
     if not trainable:
@@ -186,9 +193,9 @@ def run(args):
             history.append(float(loss.detach()))
             writer.writerow([epoch * steps_per_epoch + step, epoch, f"{float(loss.detach()):.5f}",
                              f"{float(parts['retrieval'].detach()):.5f}",
-                             f"{float(parts.get('imagine', torch.zeros(()))):.5f}",
-                             f"{float(parts.get('gate', torch.zeros(()))):.5f}",
-                             f"{float(parts.get('orth', torch.zeros(()))):.5f}",
+                             f"{number(parts, 'imagine'):.5f}",
+                             f"{number(parts, 'gate'):.5f}",
+                             f"{number(parts, 'orth'):.5f}",
                              f"{time.time() - started:.1f}"])
             if step % 25 == 0:
                 print(f"epoch {epoch} step {step}/{steps_per_epoch} "
@@ -211,8 +218,12 @@ def run(args):
                    dict(metrics=best, queries=metrics["queries"]))
         print(f"epoch {epoch} end | val {args.category}: "
               f"{ {k: round(v, 2) for k, v in best.items()} }", flush=True)
+    trainable_total = sum(p.numel() for p in trainable)
     write_json(destination / "summary.json",
                dict(arm="factor", blocks=args.blocks, rank=args.rank, factors=args.factors,
+                    width=args.width, trainable=trainable_total,
+                    readout=composer.count(),
+                    decoder=sum(p.numel() for p in decoder.parameters()) if decoder else 0,
                     batch=args.batch, epochs=args.epochs, max_pixels=args.max_pixels,
                     lr=args.lr, head_lr=args.head_lr, lambda_ti=args.lambda_ti,
                     lambda_gate=args.lambda_gate, lambda_orth=args.lambda_orth,
@@ -239,6 +250,8 @@ def main():
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--alpha", type=int, default=16)
     parser.add_argument("--factors", type=int, default=16)
+    parser.add_argument("--width", type=int, default=256,
+                        help="bottleneck width inside every 2048->2048 map of the readout")
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--lr", type=float, default=2e-5)

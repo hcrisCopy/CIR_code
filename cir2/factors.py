@@ -20,6 +20,10 @@ Why this shape rather than a fused global vector:
   on the state rather than on the score, so no second scale is introduced.
 * No dataset-specific branch: the scoring function takes (reference, text, candidate) and returns a
   number. CIRR's subset metric is a subset of the same ranking, not a different readout.
+
+Every 2048→2048 map is factorised as 2048→`width`→2048. The bottleneck is what keeps the readout at
+a few million parameters instead of tens of millions, and it also stops a single linear map from
+memorising the token basis.
 """
 
 import math
@@ -48,17 +52,30 @@ def masked_softmax(logits, mask, dim):
     return weight * mask[:, None, :].to(weight.dtype)
 
 
+class Bottleneck(nn.Module):
+    """2048→width→2048 with a LayerNorm on the output, used by every map in this file."""
+
+    def __init__(self, hidden, width):
+        super().__init__()
+        self.down = nn.Linear(hidden, width, bias=False)
+        self.up = nn.Linear(width, hidden, bias=False)
+        self.norm = nn.LayerNorm(hidden)
+
+    def forward(self, value):
+        return self.norm(self.up(self.down(value.float())))
+
+
 class FactorComposer(nn.Module):
-    def __init__(self, hidden=2048, factors=16):
+    def __init__(self, hidden=2048, factors=16, width=256):
         super().__init__()
         self.hidden, self.factors = hidden, factors
         self.image_query = nn.Parameter(torch.randn(factors, hidden) / math.sqrt(hidden))
         self.text_query = nn.Parameter(torch.randn(factors, hidden) / math.sqrt(hidden))
-        self.image_value = nn.Linear(hidden, hidden, bias=False)
-        self.text_value = nn.Linear(hidden, hidden, bias=False)
-        self.image_norm = nn.LayerNorm(hidden)
-        self.text_norm = nn.LayerNorm(hidden)
-        self.edit_state = nn.Linear(2 * hidden, hidden)
+        self.image_map = Bottleneck(hidden, width)
+        self.text_map = Bottleneck(hidden, width)
+        self.edit_state = nn.Sequential(nn.Linear(2 * hidden, width, bias=False),
+                                        nn.GELU(),
+                                        nn.Linear(width, hidden, bias=False))
         self.gate = nn.Linear(3 * hidden, 1)
         nn.init.zeros_(self.gate.weight)
         nn.init.zeros_(self.gate.bias)
@@ -68,7 +85,7 @@ class FactorComposer(nn.Module):
         """[B,N,D] tokens and [B,N] mask -> [B,F,D] unit-norm factor states."""
         if tokens.shape[-1] != self.hidden:
             raise ValueError(f"expected {self.hidden} hidden units, got {tokens.shape[-1]}")
-        value = self.image_norm(self.image_value(tokens.float()))
+        value = self.image_map(tokens)
         logits = torch.einsum("fd,bnd->bfn", self.image_query, value) * self.scale
         attention = masked_softmax(logits, mask, dim=2)
         return F.normalize(torch.einsum("bfn,bnd->bfd", attention, value), dim=-1)
@@ -76,7 +93,7 @@ class FactorComposer(nn.Module):
     def text_factors(self, tokens, mask):
         if tokens.shape[-1] != self.hidden:
             raise ValueError(f"expected {self.hidden} hidden units, got {tokens.shape[-1]}")
-        value = self.text_norm(self.text_value(tokens.float()))
+        value = self.text_map(tokens)
         logits = torch.einsum("fd,bld->bfl", self.text_query, value) * self.scale
         attention = masked_softmax(logits, mask, dim=2)
         return F.normalize(torch.einsum("bfl,bld->bfd", attention, value), dim=-1)
@@ -85,8 +102,8 @@ class FactorComposer(nn.Module):
         """Keep/edit gate over the reference's own factors.
 
         Returns the normalised target state, the gate and the ungated edit proposal. The proposal is
-        returned because the orthogonality term needs both halves separately: the kept part and the
-        edited part must not describe the same direction.
+        returned because the orthogonality term needs both halves separately: the kept direction and
+        the edited direction must not describe the same axis.
         """
         pair = torch.cat((edit_factors, reference_factors), dim=-1)
         proposal = torch.tanh(self.edit_state(pair))
@@ -109,25 +126,27 @@ class FactorComposer(nn.Module):
 
 
 class FactorDecoder(nn.Module):
-    """Auxiliary: reconstruct the target's patch features from the composed factors.
+    """Auxiliary: reconstruct the target's coarse cells from the composed factors.
 
     This is the only term that forces `e_f` to encode what the target looks like, instead of only
-    which attributes the text mentions.
+    which attributes the text mentions. The decoder attends from a fixed set of cell queries over the
+    F factors, so its cost is linear in the factor count rather than a full transformer over 2048.
     """
 
-    def __init__(self, hidden=2048, factors=16, layers=1):
+    def __init__(self, hidden=2048, factors=16, bins=49, width=256):
         super().__init__()
-        self.factors, self.hidden = factors, hidden
-        self.grid = nn.Parameter(torch.randn(49, hidden) / math.sqrt(hidden))
-        block = nn.TransformerEncoderLayer(d_model=hidden, nhead=8, dim_feedforward=hidden * 2,
-                                           batch_first=True, norm_first=True,
-                                           dropout=0.0, activation="gelu")
-        self.encoder = nn.TransformerEncoder(block, num_layers=layers)
-        self.head = nn.Linear(hidden, hidden, bias=False)
+        self.factors, self.hidden, self.bins = factors, hidden, bins
+        self.grid = nn.Parameter(torch.randn(bins, width) / math.sqrt(width))
+        self.key = nn.Linear(hidden, width, bias=False)
+        self.value = nn.Linear(hidden, width, bias=False)
+        self.out = nn.Linear(width, hidden, bias=False)
+        self.scale = 1.0 / math.sqrt(width)
 
     def forward(self, state):
-        """[B,F,D] -> [B,49,D] predicted coarse target features."""
+        """[B,F,D] -> [B,bins,D] predicted coarse target features."""
         if state.shape[1] != self.factors:
             raise ValueError("state has the wrong factor count")
-        tokens = torch.cat((state, self.grid[None].expand(state.shape[0], -1, -1)), dim=1)
-        return self.head(self.encoder(tokens)[:, self.factors:])
+        attention = torch.einsum("kd,bfd->bkf", self.grid, self.key(state.float())) * self.scale
+        attention = attention.softmax(-1)
+        cells = torch.einsum("bkf,bfd->bkd", attention, self.value(state.float()))
+        return self.out(cells)
