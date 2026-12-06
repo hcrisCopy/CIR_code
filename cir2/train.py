@@ -206,7 +206,9 @@ def run(args):
         print(f"momentum encoder enabled, decay={args.momentum}", flush=True)
     if state_path.is_file() and not args.clean:
         saved = torch.load(state_path, map_location="cpu", weights_only=False)
-        model.load_state_dict(saved["model"])
+        # Adapter-only checkpoints: the frozen 2B is never written, so a save is megabytes, not
+        # gigabytes, and a mismatch in adapter keys is reported instead of silently ignored.
+        model.load_adapter_state(saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
         queue.values.copy_(saved["queue_values"].to(device))
         queue.filled, queue.pointer = saved["queue_filled"], saved["queue_pointer"]
@@ -285,7 +287,7 @@ def run(args):
 
 
 def save(path, model, optimizer, queue, epoch, step, history):
-    torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
+    torch.save(dict(model=model.adapter_state(), optimizer=optimizer.state_dict(),
                     queue_values=queue.values.cpu(), queue_filled=queue.filled,
                     queue_pointer=queue.pointer, epoch=epoch, step=step, history=history), path)
 

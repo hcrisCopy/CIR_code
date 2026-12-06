@@ -151,7 +151,7 @@ def run(args):
     start_epoch, start_step, history = 0, 0, []
     if state_path.is_file() and not args.clean:
         saved = torch.load(state_path, map_location="cpu", weights_only=False)
-        encoder.load_state_dict(saved["encoder"])
+        encoder.load_adapter_state(saved["encoder"])
         composer.load_state_dict(saved["composer"])
         if decoder is not None and saved.get("decoder") is not None:
             decoder.load_state_dict(saved["decoder"])
@@ -233,7 +233,7 @@ def run(args):
 
 
 def save(path, encoder, composer, decoder, optimizer, epoch, step, history):
-    torch.save(dict(encoder=encoder.state_dict(), composer=composer.state_dict(),
+    torch.save(dict(encoder=encoder.adapter_state(), composer=composer.state_dict(),
                     decoder=decoder.state_dict() if decoder is not None else None,
                     optimizer=optimizer.state_dict(), epoch=epoch, step=step, history=history),
                path)
