@@ -79,19 +79,6 @@ def check_false_negative_note():
     print("duplicate-in-queue case behaves as expected (this is the known false-negative bias)")
 
 
-if __name__ == "__main__":
-    check_chunks()
-    check_queue_growth()
-    check_queue_oversized()
-    check_detach()
-    check_contrastive()
-    check_false_negative_note()
-    check_factors()
-    check_ema()
-    check_pool_bins()
-    print("all checks passed")
-
-
 def check_factors():
     import torch.nn.functional as F
 
@@ -201,3 +188,16 @@ def check_pool_bins():
     assert torch.allclose(pool_to_bins(perturbed, mask, 49), bins, atol=1e-5), \
         "padding must not reach any bin"
     print("pool_to_bins ok: fixed bins, padding never leaks")
+
+
+if __name__ == "__main__":
+    check_chunks()
+    check_queue_growth()
+    check_queue_oversized()
+    check_detach()
+    check_contrastive()
+    check_false_negative_note()
+    check_factors()
+    check_ema()
+    check_pool_bins()
+    print("all checks passed")
