@@ -144,7 +144,7 @@ def contrastive(queries, targets, queue, temperature):
 
 
 @torch.inference_mode()
-def evaluate(model, bench, queries, names, batch, device, temperature):
+def evaluate(model, bench, queries, names, batch, device, temperature, dataset):
     index = {name: position for position, name in enumerate(names)}
     gallery = []
     for start, stop in chunks(len(names), batch):
@@ -160,7 +160,7 @@ def evaluate(model, bench, queries, names, batch, device, temperature):
         scores = vectors @ gallery.T
         for offset, query in enumerate(rows):
             records.append(rank_query(query, names, scores[offset].float().cpu(), index))
-    return summarize("fashioniq", records)
+    return summarize(dataset, records)
 
 
 def run(args):
@@ -269,7 +269,8 @@ def run(args):
         model.eval()
         val = load_split(args.data_root, args.dataset, "val")
         val_queries, val_names = category_split(val, args.category)
-        metrics = evaluate(model, val, val_queries, val_names, args.batch, device, args.temperature)
+        metrics = evaluate(model, val, val_queries, val_names, args.batch, device,
+                           args.temperature, args.dataset)
         model.train()
         best = metrics["metrics"]
         write_json(destination / f"eval_epoch{epoch}.json", dict(metrics=best, queries=metrics["queries"]))

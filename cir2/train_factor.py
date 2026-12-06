@@ -81,7 +81,7 @@ def factor_losses(composer, decoder, reference, target, args):
 
 
 @torch.inference_mode()
-def evaluate(encoder, composer, bench, queries, names, batch, device):
+def evaluate(encoder, composer, bench, queries, names, batch, device, dataset):
     """Rank each query against the whole category gallery by the same factor score."""
     index = {name: position for position, name in enumerate(names)}
     gallery = []
@@ -104,7 +104,7 @@ def evaluate(encoder, composer, bench, queries, names, batch, device):
         scores = composer.score(state, gallery)
         for offset, query in enumerate(rows):
             records.append(rank_query(query, names, scores[offset].float().cpu(), index))
-    return summarize("fashioniq", records)
+    return summarize(dataset, records)
 
 
 def run(args):
@@ -210,7 +210,8 @@ def run(args):
         composer.eval()
         val = load_split(args.data_root, args.dataset, "val")
         val_queries, val_names = category_split(val, args.category)
-        metrics = evaluate(encoder, composer, val, val_queries, val_names, args.batch, device)
+        metrics = evaluate(encoder, composer, val, val_queries, val_names, args.batch, device,
+                           args.dataset)
         encoder.train()
         composer.train()
         best = metrics["metrics"]
