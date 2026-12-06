@@ -30,12 +30,22 @@ from torch.nn import functional as F
 
 
 def masked_softmax(logits, mask, dim):
-    if logits.shape[:-1] != mask.shape:
+    """Softmax over the token axis, with one mask row shared by every factor row.
+
+    logits is [B, F, N] and mask is [B, N]. The check is explicit rather than broadcast-based: a
+    silent mismatch here would zero the wrong axis and still look plausible.
+    """
+    if logits.ndim != 3 or mask.ndim != 2:
+        raise ValueError(f"expected logits [B,F,N] and mask [B,N], got "
+                         f"{tuple(logits.shape)} and {tuple(mask.shape)}")
+    if logits.shape[0] != mask.shape[0] or logits.shape[-1] != mask.shape[1]:
         raise ValueError(f"mask {tuple(mask.shape)} does not match logits {tuple(logits.shape)}")
-    filled = logits.masked_fill(~mask.unsqueeze(1), torch.finfo(logits.dtype).min)
+    if dim != 2:
+        raise ValueError("factor attention is masked on the token axis only")
+    filled = logits.masked_fill(~mask[:, None, :], torch.finfo(logits.dtype).min)
     weight = filled.softmax(dim)
     # A row without any valid position must be exactly zero, never uniform.
-    return weight * mask.unsqueeze(1).to(weight.dtype)
+    return weight * mask[:, None, :].to(weight.dtype)
 
 
 class FactorComposer(nn.Module):
