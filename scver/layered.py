@@ -124,6 +124,13 @@ def remove_reference(vector, reference, beta, spans):
     return out
 
 
+def cheap_subset_rank(query, vector, candidates, index):
+    """Group rank from the sibling scores only; enough to compare removal strengths."""
+    target = float(vector @ candidates[index[query.target]])
+    group = [index[name] for name in query.group if name != query.reference]
+    return 1 + int((candidates[group] @ vector > target).sum())
+
+
 def subset_rank(query, scores, index):
     """Rank of the target inside its own reference group, matching COMBINER's convention."""
     target = scores[index[query.target]]
@@ -259,9 +266,7 @@ def stage_crossfit(args, bench, by_category, query_vectors, baseline, task_width
         inner = assignment != fold
         best = None
         for beta in grid:
-            records = orth_records(args, bench, by_category, query_vectors, baseline, task_width,
-                                   beta, subset=inner)
-            value = masked_recall(records, inner)
+            value = cheap_recall(args, bench, by_category, query_vectors, task_width, beta, inner)
             scored[(fold, beta)] = value
             if best is None or value > best[1]:
                 best = (beta, value)
@@ -280,12 +285,33 @@ def stage_crossfit(args, bench, by_category, query_vectors, baseline, task_width
     return records
 
 
+def removal_spans(args, width, task_width):
+    spans = block_slices((width - 2048 - task_width, task_width, 2048))
+    return {"concat": [(0, width)], "block": spans, "native": spans[:1],
+            "short": spans[2:]}[args.mode]
+
+
+def cheap_recall(args, bench, by_category, query_vectors, task_width, beta, mask):
+    """Rs@1 over the masked rows using sibling-only scores; seconds instead of an hour."""
+    chosen = removal_spans(args, query_vectors.shape[1], task_width)
+    hit, total = 0, 0
+    for row, query in enumerate(bench.queries):
+        if query.category != "cirr" or not mask[row]:
+            continue
+        names, candidates, index = by_category[query.category]
+        vector = remove_reference(query_vectors[row], candidates[index[query.reference]],
+                                  beta, chosen)
+        hit += cheap_subset_rank(query, vector, candidates, index) <= 1
+        total += 1
+    if not total:
+        raise ValueError("Empty fold")
+    return 100.0 * hit / total
+
+
 def orth_records(args, bench, by_category, query_vectors, baseline, task_width, beta,
                  subset=None, take=None):
     """Orthogonal subset ranks for the selected rows; others keep the released numbers."""
-    spans = block_slices((query_vectors.shape[1] - 2048 - task_width, task_width, 2048))
-    chosen = {"concat": [(0, query_vectors.shape[1])], "block": spans,
-              "native": spans[:1], "short": spans[2:]}[args.mode]
+    chosen = removal_spans(args, query_vectors.shape[1], task_width)
     records = list(baseline)
     for row, query in enumerate(bench.queries):
         if query.category != "cirr":
