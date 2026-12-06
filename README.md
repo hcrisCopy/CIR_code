@@ -285,6 +285,40 @@ python -m sr_lka.verify.failure_profile --dataset fashioniq
 2. **可用的是逐查询身份去污染**：`s - gamma * <q_native, x_r> * <x_c, x_r>`，γ=0.2 时 CIRR R@1 51.40→52.55、R@5 持平、Rs@1 76.70→78.69、Avg 79.40→80.39。FashionIQ 无效（无组结构），不能当两库通用方法。
 3. **两库错例性质相反**：CIRR 97.7% 的目标在前 50 名内（纯排序问题，但错例里 75.5% 是被别的参考图的图压住）；FashionIQ 20.7% 的目标在前 50 名外（召回问题，Dress 最差 25.6%），top-K 重排碰不到这部分。
 
+## 双判决读出（在已发布短读出之上，零训练）
+
+归档的 `rankings` 只有目标的全局名次和 top1，**没有候选分数矩阵**，所以任何"在父排序之上重排"都无从下手。`short_inference --export` 把查询侧三路向量与图库矩阵一并落盘，父排序于是可以精确写成一次内积：
+
+```
+s(c) = ⟨[(1−w)·nq, w·qt, αw·dq], [n_c, t_c, x_c]⟩      w = task_weight, α = short_fraction
+```
+
+有了这个式子，全库判决和组内判决可以各用各的读法：
+
+- **全库**：`s − γ⟨nq,n_r⟩⟨x_c,x_r⟩`，压掉"与参考图自身最像"的那部分（参考图不可能是答案）。
+- **组内**：`q⊥ = q − β⟨q,c_r⟩c_r/‖c_r‖²`，6 张同组图里身份项退化为常数，只留变化量。
+
+```bash
+# 1) 导出父排序（CIRR 若原生查询缓存已丢，加 --clean-queries --accept-reference-drift；
+#    FashionIQ 的缓存完好，不要加，否则会失去 exact_validation_rows 的对账）
+python -m sr_lka.platonic.short_inference --dataset cirr --split val --clean \
+  --export ../CIR_data/runs/scver/parent_export/cirr
+python -m sr_lka.platonic.short_inference --dataset fashioniq --split val --clean \
+  --export ../CIR_data/runs/scver/parent_export/fashioniq
+
+# 2) 还原校验：全局名次必须与归档逐条一致，指标必须逐项相等，否则后面的数都不算
+python -m scver.layered --dataset cirr --stage check
+
+# 3) 参数扫描与交叉拟合（三折按参考图分组，两个判决各自独立选参，只报外折）
+python -m scver.layered --dataset cirr --stage decontam --gamma 0.5
+python -m scver.layered --dataset cirr --stage orth --mode native --beta 1.0
+python -m scver.layered --dataset cirr --stage crossfit2 --select rk
+```
+
+CIRR val 结果（4181 条，整库 2297）：父排序锚点 `51.33 / 82.09 / 76.61 / 79.35`，交叉拟合后 `52.26 / 82.13 / 80.53 / 81.33`（R@1 / R@5 / Rs@1 / Avg）。全程零训练、主干冻结。细节与机制读数见 `../CIR_research/record/2026.12.06_父排序还原与双判决读出.md`。
+
+两个实现约束：`layered` 必须按类别批量做矩阵乘（逐查询会把 59MB 候选矩阵重读 4181 次，一轮二十多分钟）；备份 `_checks` 下的符号链接要用 `cp -rL`。
+
 ## 组合器模块（仅 CIRR，槽位缓存已完成）
 
 现有链路的"方法"是一个池化向量加三个拟合标量，没有组合模块。COMBINER 用的是属性原型（SAA 聚合）+ 槽位门控融合。这条线把冻结主干第 14 层的 token 按共享属性码本聚成 32 个槽，组合在槽层面做。
