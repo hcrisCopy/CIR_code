@@ -38,13 +38,30 @@ from runtime import write_json
 BINS = 16
 
 
+def training_pool(bench, category):
+    """Queries and gallery to train on. `all` keeps every category, with its own negatives only.
+
+    A dress query must never be scored against shirt images: those are trivially separable and the
+    loss would be paid on a decision the metric never asks for. So the category is returned as an id
+    and used to mask cross-category columns.
+    """
+    if category != "all":
+        queries, names = category_split(bench, category)
+        return queries, names, None
+    queries = list(bench.queries)
+    names = list(bench.image_paths)
+    order = {name: position for position, name in enumerate(sorted(bench.galleries))}
+    ids = torch.tensor([order[q.category] for q in queries], dtype=torch.long)
+    return queries, names, ids
+
+
 def number(parts, name):
     """Log a loss term that may be absent in this arm without touching its graph."""
     value = parts.get(name)
     return 0.0 if value is None else float(value.detach())
 
 
-def factor_losses(composer, decoder, reference, target, args):
+def factor_losses(composer, decoder, reference, target, args, same=None):
     """All losses of the factor readout, from the terms of two forward passes."""
     z_ref = composer.image_factors(reference["visual"], reference["visual_mask"])
     z_cand = composer.image_factors(target["visual"], target["visual_mask"])
@@ -63,6 +80,10 @@ def factor_losses(composer, decoder, reference, target, args):
         scores = query @ target["pooled"].T
     if scores.shape[0] != scores.shape[1]:
         raise ValueError("in-batch score matrix must be square")
+    if same is not None:
+        # Rows whose whole batch shares their category keep every column; mixed batches drop the
+        # cross-category ones, which are not negatives the metric ever ranks.
+        scores = scores.masked_fill(~same, torch.finfo(scores.dtype).min)
     retrieval = F.cross_entropy(scores / args.temperature,
                                 torch.arange(scores.shape[0], device=scores.device))
     parts = {"retrieval": retrieval}
@@ -127,6 +148,22 @@ def evaluate(encoder, composer, bench, queries, names, batch, device, dataset, s
     return summarize(dataset, records)
 
 
+def evaluate_every_category(encoder, composer, bench, args, device):
+    """One pass per category: each query is ranked inside its own gallery, then macro-averaged."""
+    per, macro = {}, None
+    for category in sorted(bench.galleries):
+        queries = [q for q in bench.queries if q.category == category]
+        result = evaluate(encoder, composer, bench, queries, list(bench.galleries[category]),
+                          args.batch, device, args.dataset, args.score)
+        per[category] = result["metrics"]
+        print(f"  {category:8s} { {k: round(v, 2) for k, v in result['metrics'].items()} }",
+              flush=True)
+    keys = next(iter(per.values())).keys()
+    macro = {key: sum(per[c][key] for c in per) / len(per) for key in keys}
+    print(f"  {'macro':8s} { {k: round(v, 2) for k, v in macro.items()} }", flush=True)
+    return per, macro
+
+
 def run(args):
     device = torch.device("cuda", 0)
     if not torch.cuda.is_available():
@@ -136,7 +173,7 @@ def run(args):
     qwen_model.MAX_PIXELS = int(args.max_pixels) * 32 ** 2
 
     bench = load_split(args.data_root, args.dataset, "train")
-    queries, names = category_split(bench, args.category)
+    queries, names, category_ids = training_pool(bench, args.category)
     check_budget(bench, names, args.batch, qwen_model.MAX_PIXELS,
                  f"{args.dataset}/{args.category}")
     if args.limit:
@@ -189,6 +226,7 @@ def run(args):
     for epoch in range(start_epoch, args.epochs):
         order = torch.randperm(len(queries), generator=torch.Generator().manual_seed(42 + epoch)).tolist()
         ordered = [queries[i] for i in order]
+        ordered_ids = [int(category_ids[i]) for i in order] if category_ids is not None else None
         started = time.time()
         for step in range(start_step if epoch == start_epoch else 0, steps_per_epoch):
             rows = ordered[step * args.batch:(step + 1) * args.batch]
@@ -205,7 +243,12 @@ def run(args):
             reference = encoder.encode_terms([bench.image_paths[q.reference] for q in rows],
                                              [q.caption for q in rows])
             target = encoder.encode_terms([bench.image_paths[q.target] for q in rows])
-            loss, parts, extra = factor_losses(composer, decoder, reference, target, args)
+            same = None
+            if ordered_ids is not None:
+                block = torch.tensor(ordered_ids[step * args.batch:(step + 1) * args.batch],
+                                     device=device)
+                same = block[:, None].eq(block[None, :])
+            loss, parts, extra = factor_losses(composer, decoder, reference, target, args, same)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"non-finite loss at epoch {epoch} step {step}")
             optimizer.zero_grad(set_to_none=True)
@@ -231,14 +274,21 @@ def run(args):
         encoder.eval()
         composer.eval()
         val = load_split(args.data_root, args.dataset, "val")
-        val_queries, val_names = category_split(val, args.category)
-        metrics = evaluate(encoder, composer, val, val_queries, val_names, args.batch, device,
-                           args.dataset, args.score)
         encoder.train()
         composer.train()
-        best = metrics["metrics"]
-        write_json(destination / f"eval_epoch{epoch}.json",
-                   dict(metrics=best, queries=metrics["queries"]))
+        if args.category == "all":
+            per, macro = evaluate_every_category(encoder, composer, val, args, device)
+            best = macro
+            write_json(destination / f"eval_epoch{epoch}.json", dict(metrics=macro, per_category=per))
+        else:
+            val_queries, val_names, _ = training_pool(val, args.category)
+            metrics = evaluate(encoder, composer, val, val_queries, val_names, args.batch, device,
+                               args.dataset, args.score)
+            best = metrics["metrics"]
+            write_json(destination / f"eval_epoch{epoch}.json",
+                       dict(metrics=best, queries=metrics["queries"]))
+        encoder.train()
+        composer.train()
         print(f"epoch {epoch} end | val {args.category}: "
               f"{ {k: round(v, 2) for k, v in best.items()} }", flush=True)
     trainable_total = sum(p.numel() for p in trainable)
