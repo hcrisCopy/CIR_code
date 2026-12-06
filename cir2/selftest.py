@@ -133,7 +133,9 @@ def check_factors():
     print(f"factor composer ok: {module.count():,} trainable parameters")
 
     decoder = FactorDecoder(hidden=hidden, factors=factors)
-    predicted = decoder(state)
+    # Detached input: the composer graph was already freed by the check above, and the decoder's own
+    # gradient is what this check is about.
+    predicted = decoder(state.detach())
     assert predicted.shape == (batch, 49, hidden), predicted.shape
     loss = 1 - F.cosine_similarity(predicted, torch.randn_like(predicted), dim=-1).mean()
     loss.backward()
