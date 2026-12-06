@@ -32,12 +32,13 @@ def check_budget(bench, names, batch, max_pixels, label):
         with Image.open(bench.image_paths[name]) as image:
             counts.append(image_token_count(image.size, max_pixels))
     mean = statistics.fmean(counts)
-    peak = batch * max(counts)
-    units = batch * mean
-    print(f"[budget] {label}: tokens per image mean={mean:.0f} max={max(counts)}; "
+    worst = max(counts)
+    # Padding makes a batch cost its longest row, not its average, so the check uses the peak.
+    units = batch * worst
+    print(f"[budget] {label}: tokens per image mean={mean:.0f} max={worst}; "
           f"batch {batch} -> {units:.0f} token-units", flush=True)
     if units > TOKEN_BUDGET:
-        suggestion = max(2, int(TOKEN_BUDGET // mean))
+        suggestion = max(2, int(TOKEN_BUDGET // worst))
         raise ValueError(f"batch {batch} needs {units:.0f} token-units on {label} but the card "
                          f"handles about {TOKEN_BUDGET}; use --batch {suggestion} or lower "
-                         f"--max-pixels (peak row would be {peak} tokens)")
+                         f"--max-pixels (padding makes the longest row set the cost)")
