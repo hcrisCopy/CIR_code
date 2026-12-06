@@ -33,22 +33,31 @@ class TermEncoder(TailLoRA):
 
 
 def pool_to_bins(tokens, mask, bins):
-    """Average each sequence into a fixed number of consecutive bins.
+    """Resample each sequence into a fixed number of consecutive bins.
 
     Qwen emits visual tokens in raster order, so consecutive bins are coarse spatial cells. This
     gives the factor decoder a fixed-size reconstruction target without adding any parameter.
+
+    Extreme aspect ratios produce very short sequences (a panorama can carry 8 tokens), so the
+    function must handle ``bins > length``: those rows reuse the nearest token instead of averaging.
+    Raising here would kill a whole run over one narrow image.
     """
     if tokens.shape[0] != mask.shape[0]:
         raise ValueError("tokens and mask disagree on batch size")
     out = []
     for row in range(tokens.shape[0]):
         values = tokens[row][mask[row]]
-        if values.shape[0] < bins:
-            raise ValueError(f"row {row} has {values.shape[0]} tokens, fewer than {bins} bins")
-        index = torch.arange(values.shape[0], device=values.device) * bins // values.shape[0]
-        total = values.new_zeros(bins, values.shape[1])
-        count = values.new_zeros(bins)
-        total.index_add_(0, index, values)
-        count.index_add_(0, index, torch.ones_like(index, dtype=values.dtype))
-        out.append(total / count.clamp_min(1)[:, None])
+        if values.shape[0] < 1:
+            raise ValueError(f"row {row} has no visual token at all")
+        length = values.shape[0]
+        if length >= bins:
+            index = torch.arange(length, device=values.device) * bins // length
+            total = values.new_zeros(bins, values.shape[1])
+            count = values.new_zeros(bins)
+            total.index_add_(0, index, values)
+            count.index_add_(0, index, torch.ones_like(index, dtype=values.dtype))
+            out.append(total / count.clamp_min(1)[:, None])
+        else:
+            nearest = torch.arange(bins, device=values.device) * length // bins
+            out.append(values[nearest])
     return torch.stack(out)

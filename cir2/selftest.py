@@ -189,7 +189,12 @@ def check_pool_bins():
     perturbed[0, 60:] = 1e3
     assert torch.allclose(pool_to_bins(perturbed, mask, 49), bins, atol=1e-5), \
         "padding must not reach any bin"
-    print("pool_to_bins ok: fixed bins, padding never leaks")
+    # A narrow image can carry fewer tokens than bins; those rows must still produce `bins` cells.
+    short = torch.randn(1, 12, 4)
+    short_mask = torch.ones(1, 12, dtype=torch.bool)
+    short_mask[0, 8:] = False
+    assert pool_to_bins(short, short_mask, 16).shape == (1, 16, 4), "short rows must be resampled"
+    print("pool_to_bins ok: fixed bins, padding never leaks, short rows resampled")
 
 
 if __name__ == "__main__":
