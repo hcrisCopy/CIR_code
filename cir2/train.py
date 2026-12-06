@@ -39,8 +39,8 @@ class TailLoRA(CIRModel):
 
     def __init__(self, model_path, blocks=8, rank=8, alpha=16):
         super().__init__(model_path, mode="base")
-        if not 1 <= blocks < self.depth:
-            raise ValueError(f"blocks must be in [1, {self.depth - 1}]")
+        if not 1 <= blocks <= self.depth:
+            raise ValueError(f"blocks must be in [1, {self.depth}]")
         start = self.depth - blocks
         language = self.backbone.language_model
         targets = [f"layers.{index}.{projection}"
