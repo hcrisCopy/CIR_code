@@ -262,6 +262,41 @@ python report.py --run-dir ../CIR_data/runs/cirr/sr_lka_native_location/eval/sr_
   --global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3
 ```
 
+### 6. 端到端轻 LoRA（`cir2/`，当前主线）
+
+上面 1–5 是冻结主干那条线（现在是对账用的参照系）。`cir2/` 是当前主线：**尾部若干层 attention 加 LoRA，前段 detach 以省掉反向与激活**，单卡可训；读出模块与 LoRA 同一次反向，不分阶段。
+
+```bash
+cd CIR_code && conda activate cir
+python -m cir2.selftest    # 纯 CPU，40 秒
+
+# 池化基线（尾部 14 层、1.6M 参数）
+python -m cir2.train --dataset fashioniq --category dress --run b14_e3 \
+  --blocks 14 --batch 16 --epochs 3 --max-pixels 1024 --queue 0 --save-every 0
+
+# 残差位移（direction 零初始化，起点精确等于上面的基线）
+python -m cir2.train_factor --dataset fashioniq --category dress --run f_r3 \
+  --blocks 14 --batch 16 --epochs 3 --max-pixels 1024 --score residual --width 512 \
+  --lambda-gate 0.1 --lambda-orth 0.05 --lambda-ti 1.0 --save-every 0
+```
+
+`--category all` 三类联合训练，评测按类各自排名后取宏平均（跨类候选在损失里屏蔽）。产物在 `../CIR_data/runs/cir2/{数据集}_{类别}/{run}/`。
+
+FashionIQ **dress 单类**实测（R@10 / R@50）：
+
+| 配置 | 层 | 参数量 | R@10 | R@50 |
+|---|---|---:|---:|---:|
+| 冻结 + 朴素读出 | — | 0 | 29.85 | 51.76 |
+| 池化，3 epoch | 14 | 1.6M | 48.19 | 71.54 |
+| 池化，6 epoch | 14 | 1.6M | 49.83 | 72.48 |
+| 池化，3 epoch | 28 | 3.2M | 49.58 | 72.29 |
+| 残差位移，3 epoch | 14 | 6.4M | 48.54 | 71.94 |
+| 因子读出替换池化 | 14 | 9.0M | 25.53 | 52.60 |
+
+三条已经测死的路：负例规模（31 → 527 只差 0.55）、从零重建表示（−23 点，更宽更差）、继续加 LoRA 层（14 → 28 无增益）。细节和六个复现坑见[实验交接](../CIR_research/record/SR-LKA实验交接.md)的「2026-12-06 深夜」一节。
+
+`--max-pixels` 的单位是 32×32 的图像块数，且 `cir2/budget.py` 会按**峰值行**估算显存并直接拒绝过大的 batch：FashionIQ 图像中位 143k 像素，CIRR 中位 347k、最大 21M，同一个 `batch 16 + 1024` 在前者是 12 G、在后者约需 80 G。
+
 ## 诊断入口（不训练，只用已有缓存）
 
 三个脚本，产物都在 `../CIR_data/runs/_checks/`。都不改评测口径（`metrics.PROTOCOL`）。
