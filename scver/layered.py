@@ -209,25 +209,33 @@ def stage_check(args, bench, by_category, query_vectors):
     return records
 
 
-def stage_decontam(args, bench, by_category, query_vectors, stack, baseline, task_width, gamma,
-                   space):
-    """s - gamma * <nq, n_ref> * <x_c, x_ref>: the per-query identity term the diagnostics found.
-
-    This one moves the global ranking, so it is the only remaining zero-training lever on R@1.
-    """
+def decontam_records(args, bench, by_category, query_vectors, stack, baseline, task_width, gamma,
+                     space, take=None):
+    """s - gamma * <nq, n_ref> * <x_c, x_ref>, batched per category."""
     native_width = stack["nq"].shape[1]
-    records = [None] * len(bench.queries)
+    records = list(baseline)
     for category, rows in category_rows(bench).items():
         names, candidates, index = by_category[category]
         native = candidates[:, :native_width]
         block = native[:, :2048] if space == "native" else candidates[:, -2048:]
-        reference = np.array([index[bench.queries[row].reference] for row in rows])
+        keep = [row for row in rows if take is None or take[row]]
+        if not keep:
+            continue
+        reference = np.array([index[bench.queries[row].reference] for row in keep])
         weights = np.array([float(stack["nq"][row] @ native[ref])
-                            for row, ref in zip(rows, reference)], dtype=np.float32)
-        values = score_matrix(query_vectors[rows], candidates)
+                            for row, ref in zip(keep, reference)], dtype=np.float32)
+        values = score_matrix(query_vectors[keep], candidates)
         values = values - gamma * weights[:, None] * (block @ block[reference].T).T
-        for offset, row in enumerate(rows):
+        for offset, row in enumerate(keep):
             records[row] = rank_query(bench.queries[row], names, values[offset], index)
+    return records
+
+
+def stage_decontam(args, bench, by_category, query_vectors, stack, baseline, task_width, gamma,
+                   space):
+    """Print the effect of the identity term, which is the only zero-training lever on R@1."""
+    records = decontam_records(args, bench, by_category, query_vectors, stack, baseline, task_width,
+                               gamma, space)
     measured = recall(records, args.dataset)
     before = recall(baseline, args.dataset)
     print(f"decontam gamma={gamma:g} space={space}:")
@@ -353,6 +361,47 @@ def orth_records(args, bench, by_category, query_vectors, baseline, task_width, 
     return records
 
 
+def stage_crossfit2(args, bench, by_category, query_vectors, stack, baseline, task_width):
+    """Pick the identity strength by inner-fold R@1, then the group strength by inner-fold Rs@1."""
+    assignment = folds_by_reference(bench, args.folds)
+    gammas = [step / 10 for step in range(0, 9)]
+    betas = [0.3 + step * 0.05 for step in range(11)]
+    chosen = {}
+    for fold in range(args.folds):
+        inner = assignment != fold
+        best = None
+        for gamma in gammas:
+            records = decontam_records(args, bench, by_category, query_vectors, stack, baseline,
+                                       task_width, gamma, args.space, take=inner)
+            value = masked_recall(records, inner, "global_rank", 1)
+            if best is None or value > best[1]:
+                best = (gamma, value)
+        gamma = best[0]
+        share = None
+        for beta in betas:
+            value = cheap_recall(args, bench, by_category, query_vectors, task_width, beta, inner)
+            if share is None or value > share[1]:
+                share = (beta, value)
+        chosen[fold] = (gamma, share[0])
+    records = list(baseline)
+    for fold in range(args.folds):
+        gamma, beta = chosen[fold]
+        part = decontam_records(args, bench, by_category, query_vectors, stack, baseline, task_width,
+                                gamma, args.space, take=assignment == fold)
+        part = orth_records(args, bench, by_category, query_vectors, part, task_width, beta,
+                            take=assignment == fold)
+        for row in np.flatnonzero(assignment == fold).tolist():
+            records[row] = part[row]
+    measured = recall(records, args.dataset)
+    before = recall(baseline, args.dataset)
+    print("cross-fitted (gamma, beta) per fold:", chosen)
+    for name in ("R@1", "R@5", "R@10", "R@50", "Rs@1", "Rs@2", "mean(R@5,Rs@1)"):
+        if name in measured:
+            print(f"  {name:<18} {before[name]:7.2f} -> {measured[name]:7.2f}  "
+                  f"({measured[name] - before[name]:+.2f})")
+    return records
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", default="cirr", choices=("cirr",))
@@ -360,7 +409,8 @@ def main():
     parser.add_argument("--runs", type=Path, default=Path("../CIR_data/runs"))
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     parser.add_argument("--stage", default="check",
-                        choices=("check", "orth", "crossfit", "decontam", "combined"))
+                        choices=("check", "orth", "crossfit", "decontam", "combined",
+                                 "crossfit2"))
     parser.add_argument("--gamma", type=float, default=0.2,
                         help="Strength of the per-query identity term; 0 keeps the released score")
     parser.add_argument("--space", default="image", choices=("image", "native"),
@@ -381,6 +431,8 @@ def main():
         stage_orth(args, bench, by_category, query_vectors, baseline, task_width)
     elif args.stage == "crossfit":
         stage_crossfit(args, bench, by_category, query_vectors, baseline, task_width)
+    elif args.stage == "crossfit2":
+        stage_crossfit2(args, bench, by_category, query_vectors, stack, baseline, task_width)
     elif args.stage == "decontam":
         stage_decontam(args, bench, by_category, query_vectors, stack, baseline, task_width,
                        args.gamma, args.space)
