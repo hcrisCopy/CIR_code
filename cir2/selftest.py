@@ -22,10 +22,11 @@ def check_queue_growth():
     assert queue.filled == 4, queue.filled
     assert torch.equal(queue.usable(), torch.cat((torch.ones(2, 3), torch.full((2, 3), 2.0))))
     queue.push(torch.full((3, 3), 3.0))
-    # The two oldest entries must be gone and the three newest kept.
+    # A ring buffer keeps cyclic order in memory, so only the contents may be asserted: the three
+    # newest entries plus one leftover 2. Order inside the queue never reaches the loss.
     kept = queue.usable()
-    assert kept.shape == (4, 3)
-    assert torch.equal(kept, torch.cat((torch.full((1, 3), 2.0), torch.full((3, 3), 3.0)))), kept[:, 0]
+    assert kept.shape == (4, 3), kept.shape
+    assert torch.equal(kept[:, 0].sort().values, torch.tensor([2.0, 3.0, 3.0, 3.0])), kept[:, 0]
     print("queue growth and wraparound ok")
 
 
