@@ -373,7 +373,13 @@ def stage_crossfit2(args, bench, by_category, query_vectors, stack, baseline, ta
         for gamma in gammas:
             records = decontam_records(args, bench, by_category, query_vectors, stack, baseline,
                                        task_width, gamma, args.space, take=inner)
-            value = masked_recall(records, inner, "global_rank", 1)
+            if args.select == "r1":
+                value = masked_recall(records, inner, "global_rank", 1)
+            else:
+                # Balanced choice: the identity term trades R@1 against R@5, and the reported
+                # average uses both, so neither alone is the right inner-fold criterion.
+                value = 0.5 * (masked_recall(records, inner, "global_rank", 1)
+                               + masked_recall(records, inner, "global_rank", 5))
             if best is None or value > best[1]:
                 best = (gamma, value)
         gamma = best[0]
@@ -417,6 +423,8 @@ def main():
                         help="Block the identity term compares candidates in")
     parser.add_argument("--mode", default="block", choices=("concat", "block", "native", "short"))
     parser.add_argument("--folds", type=int, default=3)
+    parser.add_argument("--select", default="rk", choices=("rk", "r1"),
+                        help="Inner-fold criterion for the identity strength")
     parser.add_argument("--beta", type=float, default=1.0,
                         help="How much of the reference direction to remove; 1 is the zero-parameter value")
     args = parser.parse_args()
