@@ -28,6 +28,7 @@ import torch.nn.functional as F
 import model as qwen_model
 from cir2.factors import FactorComposer, FactorDecoder
 from cir2.terms import TermEncoder, pool_to_bins
+from cir2.budget import check_budget
 from cir2.train import category_split, chunks
 from data import load_split
 from metrics import rank_query, summarize
@@ -136,6 +137,8 @@ def run(args):
 
     bench = load_split(args.data_root, args.dataset, "train")
     queries, names = category_split(bench, args.category)
+    check_budget(bench, names, args.batch, qwen_model.MAX_PIXELS,
+                 f"{args.dataset}/{args.category}")
     if args.limit:
         queries = queries[:args.limit]
 

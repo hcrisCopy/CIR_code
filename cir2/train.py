@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from peft import LoraConfig, inject_adapter_in_model
 
 import model as qwen_model
+from cir2.budget import check_budget
 from data import load_split
 from model import CIRModel
 from metrics import rank_query, summarize
@@ -173,6 +174,8 @@ def run(args):
 
     bench = load_split(args.data_root, args.dataset, "train")
     queries, names = category_split(bench, args.category)
+    check_budget(bench, names, args.batch, qwen_model.MAX_PIXELS,
+                 f"{args.dataset}/{args.category}")
     if args.limit:
         queries = queries[:args.limit]
     if args.queue >= len(queries):
