@@ -272,6 +272,8 @@ def main():
         parser.error("--batch must be at least 2")
     if args.factors < 1:
         parser.error("--factors must be positive")
+    if not 16 <= args.width <= 2048:
+        parser.error("--width must be in [16, 2048]; wider than the hidden size is meaningless")
     run(args)
 
 
