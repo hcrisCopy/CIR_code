@@ -34,7 +34,7 @@ from metrics import rank_query, summarize
 from runtime import write_json
 
 
-BINS = 49
+BINS = 16
 
 
 def number(parts, name):
@@ -49,7 +49,17 @@ def factor_losses(composer, decoder, reference, target, args):
     z_cand = composer.image_factors(target["visual"], target["visual_mask"])
     edit = composer.text_factors(reference["edit"], reference["edit_mask"])
     state, gate, proposal = composer.compose(z_ref, edit)
-    scores = composer.score(state, z_cand)
+    if args.score == "factor":
+        scores = composer.score(state, z_cand)
+    else:
+        # Residual on the pretrained joint embedding. Re-composing the query from factor states
+        # loses about 23 points at equal budget, because the frozen model's joint [EOS] vector has
+        # already composed image and text through 28 attention layers. So the factors are only
+        # allowed to say *how to move*, never to rebuild the representation.
+        moved = (gate[..., None] * (proposal - z_ref)).sum(1)
+        delta = composer.edit_direction(moved)
+        query = torch.nn.functional.normalize(reference["pooled"] + delta, dim=-1)
+        scores = query @ target["pooled"].T
     if scores.shape[0] != scores.shape[1]:
         raise ValueError("in-batch score matrix must be square")
     retrieval = F.cross_entropy(scores / args.temperature,
@@ -81,29 +91,38 @@ def factor_losses(composer, decoder, reference, target, args):
 
 
 @torch.inference_mode()
-def evaluate(encoder, composer, bench, queries, names, batch, device, dataset):
-    """Rank each query against the whole category gallery by the same factor score."""
+def evaluate(encoder, composer, bench, queries, names, batch, device, dataset, score):
+    """Rank each query against the whole category gallery with the same score used in training."""
     index = {name: position for position, name in enumerate(names)}
     gallery = []
     for start, stop in chunks(len(names), batch):
         terms = encoder.encode_terms([bench.image_paths[name] for name in names[start:stop]])
-        gallery.append(composer.image_factors(terms["visual"].to(device),
-                                              terms["visual_mask"].to(device)))
+        if score == "factor":
+            gallery.append(composer.image_factors(terms["visual"], terms["visual_mask"]))
+        else:
+            gallery.append(terms["pooled"])
     gallery = torch.cat(gallery)
-    if gallery.shape != (len(names), composer.factors, composer.hidden):
-        raise ValueError(f"factor gallery {tuple(gallery.shape)} does not match {len(names)} images")
+    expected = (len(names), composer.factors, composer.hidden) if score == "factor" \
+        else (len(names), composer.hidden)
+    if gallery.shape != expected:
+        raise ValueError(f"gallery {tuple(gallery.shape)} does not match {len(names)} images")
     records = []
     for start, stop in chunks(len(queries), batch):
         rows = queries[start:stop]
         terms = encoder.encode_terms([bench.image_paths[q.reference] for q in rows],
                                      [q.caption for q in rows])
-        edit = composer.text_factors(terms["edit"].to(device), terms["edit_mask"].to(device))
-        reference = composer.image_factors(terms["visual"].to(device),
-                                          terms["visual_mask"].to(device))
-        state, _, _ = composer.compose(reference, edit)
-        scores = composer.score(state, gallery)
-        for offset, query in enumerate(rows):
-            records.append(rank_query(query, names, scores[offset].float().cpu(), index))
+        edit = composer.text_factors(terms["edit"], terms["edit_mask"])
+        reference = composer.image_factors(terms["visual"], terms["visual_mask"])
+        state, gate, proposal = composer.compose(reference, edit)
+        if score == "factor":
+            values = composer.score(state, gallery)
+        else:
+            moved = (gate[..., None] * (proposal - reference)).sum(1)
+            query = torch.nn.functional.normalize(terms["pooled"] + composer.edit_direction(moved),
+                                                  dim=-1)
+            values = query @ gallery.T
+        for offset, query_row in enumerate(rows):
+            records.append(rank_query(query_row, names, values[offset].float().cpu(), index))
     return summarize(dataset, records)
 
 
@@ -211,7 +230,7 @@ def run(args):
         val = load_split(args.data_root, args.dataset, "val")
         val_queries, val_names = category_split(val, args.category)
         metrics = evaluate(encoder, composer, val, val_queries, val_names, args.batch, device,
-                           args.dataset)
+                           args.dataset, args.score)
         encoder.train()
         composer.train()
         best = metrics["metrics"]
@@ -222,7 +241,7 @@ def run(args):
     trainable_total = sum(p.numel() for p in trainable)
     write_json(destination / "summary.json",
                dict(arm="factor", blocks=args.blocks, rank=args.rank, factors=args.factors,
-                    width=args.width, trainable=trainable_total,
+                    width=args.width, score=args.score, trainable=trainable_total,
                     readout=composer.count(),
                     decoder=sum(p.numel() for p in decoder.parameters()) if decoder else 0,
                     batch=args.batch, epochs=args.epochs, max_pixels=args.max_pixels,
@@ -251,6 +270,8 @@ def main():
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--alpha", type=int, default=16)
     parser.add_argument("--factors", type=int, default=16)
+    parser.add_argument("--score", default="factor", choices=("factor", "residual"),
+                        help="factor: score by per-factor states; residual: correct the pooled query")
     parser.add_argument("--width", type=int, default=256,
                         help="bottleneck width inside every 2048->2048 map of the readout")
     parser.add_argument("--batch", type=int, default=16)

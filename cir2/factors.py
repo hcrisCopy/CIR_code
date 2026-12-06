@@ -76,6 +76,8 @@ class FactorComposer(nn.Module):
         self.edit_state = nn.Sequential(nn.Linear(2 * hidden, width, bias=False),
                                         nn.GELU(),
                                         nn.Linear(width, hidden, bias=False))
+        self.direction = nn.Linear(hidden, hidden, bias=False)
+        nn.init.zeros_(self.direction.weight)
         self.gate = nn.Linear(3 * hidden, 1)
         nn.init.zeros_(self.gate.weight)
         nn.init.zeros_(self.gate.bias)
@@ -111,6 +113,11 @@ class FactorComposer(nn.Module):
         gate = gate.squeeze(-1)
         state = (1.0 - gate)[..., None] * reference_factors + gate[..., None] * proposal
         return F.normalize(state, dim=-1), gate, proposal
+
+    def edit_direction(self, moved):
+        """Summed per-factor change [B,D] -> a query displacement. Zero-initialised, so training
+        starts exactly at the pretrained joint embedding and can only add to it."""
+        return self.direction(moved)
 
     def score(self, state, candidate_factors):
         """state [B,F,D] against candidate_factors [C,F,D] -> [B,C], summed over factors."""
