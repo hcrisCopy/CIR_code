@@ -240,9 +240,11 @@ def run(args):
             if momentum is None:
                 target_vectors = model.encode_gallery([bench.image_paths[q.target] for q in rows])
             else:
-                with torch.inference_mode():
+                # no_grad, not inference_mode: these tensors are saved for the backward pass of
+                # the query side, which inference tensors refuse.
+                with torch.no_grad():
                     target_vectors = momentum.encode_gallery(
-                        [bench.image_paths[q.target] for q in rows])
+                        [bench.image_paths[q.target] for q in rows]).clone()
             loss = contrastive(query_vectors, target_vectors, queue, args.temperature)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"non-finite loss at epoch {epoch} step {step}")
