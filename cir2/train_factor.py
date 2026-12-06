@@ -29,30 +29,13 @@ import model as qwen_model
 from cir2.factors import FactorComposer, FactorDecoder
 from cir2.terms import TermEncoder, pool_to_bins
 from cir2.budget import check_budget
-from cir2.train import category_split, chunks
+from cir2.train import category_split, chunks, training_pool
 from data import load_split
 from metrics import rank_query, summarize
 from runtime import write_json
 
 
 BINS = 16
-
-
-def training_pool(bench, category):
-    """Queries and gallery to train on. `all` keeps every category, with its own negatives only.
-
-    A dress query must never be scored against shirt images: those are trivially separable and the
-    loss would be paid on a decision the metric never asks for. So the category is returned as an id
-    and used to mask cross-category columns.
-    """
-    if category != "all":
-        queries, names = category_split(bench, category)
-        return queries, names, None
-    queries = list(bench.queries)
-    names = list(bench.image_paths)
-    order = {name: position for position, name in enumerate(sorted(bench.galleries))}
-    ids = torch.tensor([order[q.category] for q in queries], dtype=torch.long)
-    return queries, names, ids
 
 
 def number(parts, name):

@@ -123,6 +123,23 @@ def chunks(total, size):
         yield start, min(start + size, total)
 
 
+def training_pool(bench, category):
+    """Queries and gallery to train on. `all` keeps every category, with its own negatives only.
+
+    A dress query must never be scored against shirt images: those are trivially separable and the
+    loss would be paid on a decision the metric never asks for. So the category is returned as an id
+    and used to mask cross-category columns.
+    """
+    if category != "all":
+        queries, names = category_split(bench, category)
+        return queries, names, None
+    queries = list(bench.queries)
+    names = list(bench.image_paths)
+    order = {name: position for position, name in enumerate(sorted(bench.galleries))}
+    ids = torch.tensor([order[q.category] for q in queries], dtype=torch.long)
+    return queries, names, ids
+
+
 def category_split(bench, category):
     queries = [q for q in bench.queries if q.category == category]
     if not queries:
@@ -133,11 +150,16 @@ def category_split(bench, category):
     return queries, names
 
 
-def contrastive(queries, targets, queue, temperature):
+def contrastive(queries, targets, queue, temperature, same=None):
     """Positives are the diagonal of the batch block; the queue contributes negatives only."""
     negatives = queue.usable()
     logits = queries @ torch.cat((targets, negatives), dim=0).T if negatives.shape[0] \
         else queries @ targets.T
+    if same is not None:
+        # Queue entries carry no category, so they stay usable only when the batch is single-category.
+        if negatives.shape[0]:
+            same = torch.cat((same, same.new_ones(same.shape[0], negatives.shape[0])))
+        logits = logits.masked_fill(~same, torch.finfo(logits.dtype).min)
     logits = logits / temperature
     if logits.shape[1] < queries.shape[0]:
         raise ValueError("fewer columns than positives")
@@ -145,6 +167,21 @@ def contrastive(queries, targets, queue, temperature):
 
 
 @torch.inference_mode()
+def evaluate_every_category(model, bench, args, device):
+    """Rank each category inside its own gallery, then macro-average, as the papers report."""
+    per = {}
+    for category in sorted(bench.galleries):
+        queries = [q for q in bench.queries if q.category == category]
+        result = evaluate(model, bench, queries, list(bench.galleries[category]), args.batch, device,
+                          args.temperature, args.dataset)
+        per[category] = result["metrics"]
+        print(f"  {category:8s} { {k: round(v, 2) for k, v in result['metrics'].items()} }",
+              flush=True)
+    macro = {key: sum(per[c][key] for c in per) / len(per) for key in next(iter(per.values()))}
+    print(f"  {'macro':8s} { {k: round(v, 2) for k, v in macro.items()} }", flush=True)
+    return per, macro
+
+
 def evaluate(model, bench, queries, names, batch, device, temperature, dataset):
     index = {name: position for position, name in enumerate(names)}
     gallery = []
@@ -173,7 +210,7 @@ def run(args):
     qwen_model.MAX_PIXELS = int(args.max_pixels) * 32 ** 2
 
     bench = load_split(args.data_root, args.dataset, "train")
-    queries, names = category_split(bench, args.category)
+    queries, names, category_ids = training_pool(bench, args.category)
     check_budget(bench, names, args.batch, qwen_model.MAX_PIXELS,
                  f"{args.dataset}/{args.category}")
     if args.limit:
@@ -227,6 +264,7 @@ def run(args):
     for epoch in range(start_epoch, args.epochs):
         order = torch.randperm(len(queries), generator=torch.Generator().manual_seed(42 + epoch)).tolist()
         ordered = [queries[i] for i in order]
+        ordered_ids = [int(category_ids[i]) for i in order] if category_ids is not None else None
         started = time.time()
         for step in range(start_step if epoch == start_epoch else 0, steps_per_epoch):
             rows = ordered[step * args.batch:(step + 1) * args.batch]
@@ -250,7 +288,12 @@ def run(args):
                 with torch.no_grad():
                     target_vectors = momentum.encode_gallery(
                         [bench.image_paths[q.target] for q in rows]).clone()
-            loss = contrastive(query_vectors, target_vectors, queue, args.temperature)
+            same = None
+            if ordered_ids is not None:
+                block = torch.tensor(ordered_ids[step * args.batch:(step + 1) * args.batch],
+                                     device=device)
+                same = block[:, None].eq(block[None, :])
+            loss = contrastive(query_vectors, target_vectors, queue, args.temperature, same)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"non-finite loss at epoch {epoch} step {step}")
             optimizer.zero_grad(set_to_none=True)
@@ -273,12 +316,18 @@ def run(args):
         log.flush()
         model.eval()
         val = load_split(args.data_root, args.dataset, "val")
-        val_queries, val_names = category_split(val, args.category)
-        metrics = evaluate(model, val, val_queries, val_names, args.batch, device,
-                           args.temperature, args.dataset)
         model.train()
-        best = metrics["metrics"]
-        write_json(destination / f"eval_epoch{epoch}.json", dict(metrics=best, queries=metrics["queries"]))
+        if args.category == "all":
+            per, best = evaluate_every_category(model, val, args, device)
+            write_json(destination / f"eval_epoch{epoch}.json", dict(metrics=best, per_category=per))
+        else:
+            val_queries, val_names, _ = training_pool(val, args.category)
+            metrics = evaluate(model, val, val_queries, val_names, args.batch, device,
+                               args.temperature, args.dataset)
+            best = metrics["metrics"]
+            write_json(destination / f"eval_epoch{epoch}.json",
+                       dict(metrics=best, queries=metrics["queries"]))
+        model.train()
         print(f"epoch {epoch} end | val {args.category}: "
               f"{ {k: round(v, 2) for k, v in best.items()} }", flush=True)
     write_json(destination / "summary.json",
