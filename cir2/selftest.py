@@ -88,6 +88,7 @@ if __name__ == "__main__":
     check_false_negative_note()
     check_factors()
     check_ema()
+    check_pool_bins()
     print("all checks passed")
 
 
@@ -115,12 +116,19 @@ def check_factors():
     text = torch.randn(batch, 4, hidden)
     text_mask = torch.ones(batch, 4, dtype=torch.bool)
     h = module.text_factors(text, text_mask)
-    state, gate = module.compose(z, h)
+    state, gate, proposal = module.compose(z, h)
     assert state.shape == (batch, factors, hidden)
     assert gate.shape == (batch, factors) and gate.min() >= 0 and gate.max() <= 1
+    assert proposal.shape == (batch, factors, hidden)
 
-    # The gate is zero-initialised, so the composed state must start at the reference itself.
-    assert torch.allclose(state, z, atol=1e-5), "g=0 must reproduce the reference factors"
+    # With the gate driven to zero the composed state must be the reference's own factors.
+    with torch.no_grad():
+        module.gate.bias.fill_(-30.0)
+    closed, closed_gate, _ = module.compose(z, h)
+    assert closed_gate.max() < 1e-5, closed_gate.max()
+    assert torch.allclose(closed, z, atol=1e-5), "g=0 must reproduce the reference factors"
+    with torch.no_grad():
+        module.gate.bias.zero_()
 
     candidates = F.normalize(torch.randn(6, factors, hidden), dim=-1)
     scores = module.score(state, candidates)
@@ -174,3 +182,22 @@ def check_ema():
     else:
         raise AssertionError("decay of 1 must be rejected")
     print("ema update ok: only trainable tensors move, frozen base untouched")
+
+
+def check_pool_bins():
+    from cir2.terms import pool_to_bins
+
+    torch.manual_seed(0)
+    tokens = torch.randn(2, 70, 4)
+    mask = torch.ones(2, 70, dtype=torch.bool)
+    mask[0, 60:] = False           # different valid lengths must not leak
+    mask[1, 49:] = False
+    bins = pool_to_bins(tokens, mask, 49)
+    assert bins.shape == (2, 49, 4), bins.shape
+    # Every bin must be a mean of real tokens, so it must lie inside the token range.
+    assert bins.min() >= tokens.min() - 1e-6 and bins.max() <= tokens.max() + 1e-6
+    perturbed = tokens.clone()
+    perturbed[0, 60:] = 1e3
+    assert torch.allclose(pool_to_bins(perturbed, mask, 49), bins, atol=1e-5), \
+        "padding must not reach any bin"
+    print("pool_to_bins ok: fixed bins, padding never leaks")

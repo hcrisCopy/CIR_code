@@ -72,13 +72,18 @@ class FactorComposer(nn.Module):
         return F.normalize(torch.einsum("bfl,bld->bfd", attention, value), dim=-1)
 
     def compose(self, reference_factors, edit_factors):
-        """Keep/edit gate over the reference's own factors; returns the target state and the gate."""
+        """Keep/edit gate over the reference's own factors.
+
+        Returns the normalised target state, the gate and the ungated edit proposal. The proposal is
+        returned because the orthogonality term needs both halves separately: the kept part and the
+        edited part must not describe the same direction.
+        """
         pair = torch.cat((edit_factors, reference_factors), dim=-1)
-        candidate = torch.tanh(self.edit_state(pair))
+        proposal = torch.tanh(self.edit_state(pair))
         gate = torch.sigmoid(self.gate(torch.cat((pair, edit_factors * reference_factors), dim=-1)))
         gate = gate.squeeze(-1)
-        state = (1.0 - gate)[..., None] * reference_factors + gate[..., None] * candidate
-        return F.normalize(state, dim=-1), gate
+        state = (1.0 - gate)[..., None] * reference_factors + gate[..., None] * proposal
+        return F.normalize(state, dim=-1), gate, proposal
 
     def score(self, state, candidate_factors):
         """state [B,F,D] against candidate_factors [C,F,D] -> [B,C], summed over factors."""
