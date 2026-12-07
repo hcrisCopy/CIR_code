@@ -21,8 +21,9 @@ from runtime import (arguments, distributed, experiment_dir, read_json, run_conf
 from visualize_retrieval import write_retrieval_examples
 
 
-LABELS = {"base": "Qwen3-VL-Embedding-2B", "lora": "Qwen3-VL-Embedding-2B + LoRA",
-          "plain_lora": "Plain LoRA + InfoNCE", "full": "Ours (Qwen3-VL-Embedding-2B)", **SR_LKA_LABELS}
+# Only the two modes whose code still lives in this repository. The SR-LKA and visual-edit
+# checkpoints are gone; passing them would fail on a missing package, so they are not offered.
+LABELS = {"base": "Qwen3-VL-Embedding-2B", "plain_lora": "Plain LoRA + InfoNCE"}
 
 
 def frozen_gallery_root(experiment, split, identity, clean, rank, world):
