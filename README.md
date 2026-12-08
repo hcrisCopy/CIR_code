@@ -1,6 +1,6 @@
 # CIR · 评测基线
 
-本仓库只保留**评测**：官方 CIRR / FashionIQ 协议、两个主干的评测入口、CIRR 官网提交文件生成。历史方法的训练代码已全部移除（可从未删除的 git 历史取回）。新方法在 COMBINER 官方仓库上做，见第 3 节。
+评测链路走官方 CIRR / FashionIQ 协议。本文方法（冻结 CLIP + 冻结 DINOv3，粗排 + 部件级精排）见第 3 节；历史方法的训练代码已移除，可从 git 历史取回。
 
 目录约定：命令都在 `CIR_code/` 下执行；模型权重放 `../Qwen/`，数据和实验产物放 `../CIR_data/`。
 
@@ -111,6 +111,91 @@ PY
 ```
 
 期望：`cirr train 28225 / 16939`、`cirr val 4181 / 2297`、`fashioniq train 18000 / 45429`、`fashioniq val 6016 / 8619`。
+
+## 本文方法：冻结 CLIP + 冻结 DINOv3
+
+一句话：**粗排**用一张图一个向量把前 K 张捞出来；**精排**只对这 K 张，按 DINOv3 切出的部件核对"这句话指的那块改了没有"。视觉塔全不动，图库特征全部离线算好，训练只跑文本塔和三个小头。
+
+### 下载模型
+
+```bash
+hf download openai/clip-vit-large-patch14-336 --local-dir ../CLIP/clip-vit-large-patch14-336
+hf download facebook/dinov3-vitl16-pretrain-lvd1689m --local-dir ../DINO/dinov3-vitl16-pretrain-lvd1689m
+```
+
+DINOv3 是自定义商用许可，代码要开源就换 DINOv2（`facebook/dinov2-large`），代价只体现在部件边界精度上。
+
+### 第 1 步：抽特征（离线一次）
+
+抽两样东西，都落在 `../CIR_data/assets/`，按 `<dataset>/<stage>/<split>/` 分目录：
+
+| stage | 内容 | 大小 | 用途 |
+|---|---|---|---|
+| `global` | CLIP 整图向量 768 + DINOv3 CLS 1024 | 3.5 KB/图 | 粗排全库内积、挖短名单、近重复检查 |
+| `part` | 8 个部件 token（8×768，CLIP 空间）+ 8 个部件描述子（8×1024，DINOv3 空间） | 28 KB/图 | 精排的部件匹配与部件路由 |
+
+**不落原始 patch 特征**（CLIP 576×768、DINOv3 441×1024，约 0.9 MB/图，30 倍空间）。它们在抽取脚本里用一次就丢。
+
+```bash
+# 训练集先抽 global 全量；part 等第 2 步出了短名单再抽
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- extract.py \
+  --dataset fashioniq --split train --stage global
+
+# 验证集 / 测试集两个 stage 都要全量（精排会碰到任意候选）
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- extract.py \
+  --dataset fashioniq --split val --stage global
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- extract.py \
+  --dataset fashioniq --split val --stage part
+```
+
+`--dataset cirr` 时把 `--split` 换成 `train` / `val` / `test1`。中断后重跑同一条命令即可续上（按 512 张一块记完成标记）；改了抽取参数会直接报错，要求 `--clean`。
+
+### 第 2 步：挖训练短名单
+
+训练时不做在线检索。每条查询用 `unit(参考图) + unit(文本)` 这个代理查询，从同类别图库里挖 16 个难负例，存成 JSON；第 1 步的 `part` 只抽这些 id。
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- shortlist.py \
+  --dataset fashioniq --negatives 16
+```
+
+产物 `../CIR_data/shortlists/fashioniq/train.json`（含 `ids` 字段）。接着只抽这些图的 part：
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- extract.py \
+  --dataset fashioniq --split train --stage part \
+  --ids-from ../CIR_data/shortlists/fashioniq/train.json
+```
+
+### 第 3 步：训练
+
+只训文本塔 + 三个小头（组合器、幅度头、部件精化），视觉塔和图库全部冻结。两个损失：短名单上的 listwise 交叉熵、全库上的粗排 InfoNCE。
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- train_method.py \
+  --dataset fashioniq --run ours --trainable text --epochs 10 --batch-size 16
+```
+
+产物 `../CIR_data/runs/fashioniq/ours/train/last.pt` 与 `loss.png`。中断重跑会从 `last.pt` 续；`--trainable heads` 只训小头（最省的消融基线）。
+
+### 第 4 步：评测
+
+```bash
+# FashionIQ 验证集
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate_method.py \
+  --dataset fashioniq --split val --run ours --topk 100 --rerank-weight 1.0
+
+# CIRR test1（产物就是官网提交文件）
+python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate_method.py \
+  --dataset cirr --split test1 --run ours --topk 100 --rerank-weight 1.0
+```
+
+产物：
+
+- FashionIQ：`../CIR_data/runs/fashioniq/ours/eval/ours/val/all/metrics.json`
+- CIRR：`../CIR_data/runs/cirr/ours/eval/ours/test1/all/` 下的 `recall.json` 与 `recall_subset.json`，按第 1 节评测入口的说明提交官网取分。
+
+消融只改参数：`--topk 1` 等于关掉精排（只剩粗排），`--rerank-weight 0` 等于精排不加权，`--trainable heads` 是冻结文本塔。三个数放在一起就是"粗排 / +幅度 / +精排"的阶梯。
 
 ## COMBINER 官方代码复现
 
