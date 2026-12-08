@@ -5,6 +5,10 @@ validation queries scored with fresh negatives. The gap is the answer. A module 
 1.0 on 30 training queries and 0.55 on holdout has learned nothing transferable, and more
 training will not fix that.
 
+Top-1 is reported next to AUC because it is the quantity the retriever actually needs, and
+its indifference point is 1/(1+negatives) rather than 0.5. The loss is a single listwise
+cross-entropy, so a healthy run starts at log(1+negatives) and only goes down.
+
 Negatives come from the shortlist when it exists for the split, otherwise they are mined with
 the same proxy query the shortlist builder uses (unit(reference) + unit(text)).
 
@@ -27,7 +31,7 @@ import assets  # noqa: E402
 from backbone import ClipTower  # noqa: E402
 from common import auc  # noqa: E402
 from data import load_split  # noqa: E402
-from reader import CoReader, itm_loss  # noqa: E402
+from reader import CoReader, listwise_loss  # noqa: E402
 
 
 def parse_args():
@@ -45,10 +49,19 @@ def parse_args():
     parser.add_argument("--negatives", type=int, default=8)
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--warmup", type=int, default=100,
+                        help="Linear warm-up steps; 3e-4 without it destabilises the head.")
+    parser.add_argument("--dropout", type=float, default=0.0,
+                        help="0 for the memorisation test; raise it for real training.")
     parser.add_argument("--eval-every", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
+
+
+def top1(table):
+    """Share of queries whose best-scoring candidate is the target (column 0)."""
+    return float((table.argmax(-1) == 0).float().mean())
 
 
 class PatchBank:
@@ -86,8 +99,10 @@ def mine(queries, pooled, galleries, position, vectors, row, count):
 
 def prepare(args, split, count, tower, device):
     """Queries, captions and negatives for one split."""
-    bench = load_split(args.data_root, args.dataset, split, 0, True)
-    queries = [query for query in bench.queries if query.target is not None][:count]
+    # Let load_split do the truncation: it round-robins across FashionIQ categories, while
+    # slicing the returned list here would silently keep only the first category.
+    bench = load_split(args.data_root, args.dataset, split, count, True)
+    queries = [query for query in bench.queries if query.target is not None]
     with torch.inference_mode():
         encoded = tower.encode_text([query.caption for query in queries], device)
     words = [tensor.cpu() for tensor in encoded[0]]
@@ -169,8 +184,16 @@ def main():
 
     train_bank = PatchBank(args.assets_root, args.dataset, "train")
     holdout_bank = PatchBank(args.assets_root, args.dataset, "val") if holdout else None
-    reader = CoReader().to(device)
-    optimizer = torch.optim.AdamW(reader.parameters(), lr=args.lr, weight_decay=0.01)
+    reader = CoReader(dropout=args.dropout).to(device)
+    # Decay only matrices. The learnable queries and every bias / norm scale are excluded:
+    # decaying the queries pulls them to zero, which quietly disables the mechanism.
+    decay = [p for n, p in reader.named_parameters() if n != "query" and p.ndim > 1]
+    no_decay = [p for n, p in reader.named_parameters() if n == "query" or p.ndim <= 1]
+    optimizer = torch.optim.AdamW([{"params": decay, "weight_decay": 0.05},
+                                   {"params": no_decay, "weight_decay": 0.0}], lr=args.lr)
+    warmup = max(1, min(args.warmup, max(1, args.steps // 10)))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lambda step: min(1.0, (step + 1) / warmup))
 
     history, best = [], 0.0
     pointer = 0
@@ -183,26 +206,34 @@ def main():
                                  for item in block]).to(device)
         word, mask = collate(words, masks, indices)
         score = reader(reference, candidate, word.to(device), mask.to(device))
-        loss = itm_loss(score)
+        loss = listwise_loss(score)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(reader.parameters(), 1.0)
         optimizer.step()
+        scheduler.step()
         if (step + 1) % 20 == 0:
             print(f"step {step + 1} | loss {loss.item():.4f}", flush=True)
         if (step + 1) % args.eval_every == 0 or step == args.steps - 1:
-            train_auc = register(
-                scores_for(reader, train_bank, words, masks, items, args.batch_size, device),
-                args.negatives)
-            held = None
+            train_table = scores_for(reader, train_bank, words, masks, items,
+                                     args.batch_size, device)
+            train_auc = register(train_table, args.negatives)
+            train_top1 = top1(train_table)
+            held = held_top1 = None
             if holdout:
-                held = register(scores_for(reader, holdout_bank, holdout[1], holdout[2],
-                                           holdout[0], args.batch_size, device), args.negatives)
+                holdout_table = scores_for(reader, holdout_bank, holdout[1], holdout[2],
+                                           holdout[0], args.batch_size, device)
+                held = register(holdout_table, args.negatives)
+                held_top1 = top1(holdout_table)
             best = max(best, train_auc if held is None else held)
             history.append({"step": step + 1, "loss": round(loss.item(), 4),
-                            "train_auc": round(train_auc, 4),
-                            "holdout_auc": None if held is None else round(held, 4)})
-            print(f"step {step + 1} | train AUC {train_auc:.4f}"
-                  + (f" | holdout AUC {held:.4f}" if held is not None else ""), flush=True)
+                            "train_auc": round(train_auc, 4), "train_top1": round(train_top1, 4),
+                            "holdout_auc": None if held is None else round(held, 4),
+                            "holdout_top1": None if held_top1 is None else round(held_top1, 4)})
+            print(f"step {step + 1} | loss {loss.item():.4f} | train AUC {train_auc:.4f} "
+                  f"top1 {train_top1:.3f}"
+                  + (f" | holdout AUC {held:.4f} top1 {held_top1:.3f}"
+                     if held is not None else ""), flush=True)
 
     output = Path(args.output_root) / "overfit_reader" / args.dataset
     output.mkdir(parents=True, exist_ok=True)
