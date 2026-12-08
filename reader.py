@@ -76,8 +76,11 @@ class CoReader(nn.Module):
         return score.reshape(batch, count)
 
 
-def itm_loss(scores, labels, temperature=1.0):
-    """Binary match / no-match on the first column, plus a listwise term over the rest."""
+def itm_loss(scores, temperature=1.0):
+    """Binary match / no-match per column, plus a listwise term over the candidates.
+
+    Column 0 is the target by construction, so no labels are needed.
+    """
     binary = F.binary_cross_entropy_with_logits(scores[:, 0] / temperature,
                                                 torch.ones(scores.shape[0], device=scores.device))
     binary = binary + F.binary_cross_entropy_with_logits(
