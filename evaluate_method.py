@@ -214,7 +214,7 @@ def main():
     run_dir = experiment_dir(args)
     if args.tag in {"", ".", ".."} or Path(args.tag).name != args.tag:
         raise ValueError("--tag must be a single directory name")
-    label = args.tag if args.baseline == "none" else f"clip_baseline-{args.baseline}"
+    label = args.tag if args.baseline == "none" else f"zs-{args.baseline}"
     if args.baseline != "none" and args.baseline_scale != 1.0:
         # Sweeping the additive weight must not overwrite the alpha=1 result.
         label = f"{label}-s{args.baseline_scale:g}"
