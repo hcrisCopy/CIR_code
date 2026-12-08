@@ -1,18 +1,22 @@
 """Probe the part-level change signal before any training happens.
 
-Three questions, one cheap pass over the assets:
+Four questions, one cheap pass over the assets:
 
-  1. discrimination - can "how much each part moved" separate the target from other gallery
-     images of the same category? Reported as AUC per statistic.
-  2. low rank       - do edits fall into a few recurring propagation patterns? PCA over the
-     target-side change vectors, reported as cumulative explained variance.
-  3. what it looks like - the mean assignment matrix and the per-part change profile for
-     targets vs distractors, as PNGs.
+  1. discrimination - can "which parts kept a counterpart, and how far did they move"
+     separate the target from other gallery images of the same category? AUC is reported
+     for three normalisations, because the absolute dustbin mass carries a large per-pair
+     offset (one pair of different garments has every part unmatched).
+  2. hard distractors - the same AUC when distractors are the *most similar* gallery images
+     (by CLIP whole-image cosine) instead of random ones. This is the decision that matters.
+  3. localisation - per-part AUC, so a signal concentrated on two parts is visible.
+  4. low rank - PCA over the target-side change vectors, with the loadings printed, because
+     low rank can mean "recurring propagation patterns" or just "everything scales together".
 
-Nothing here trains or loads a backbone: it reads `global` and `part` assets and prints/writes
-to ../CIR_data/analysis/probe_edit/<dataset>/<split>/.
+Nothing here trains or loads a backbone: it reads `global` and `part` assets and writes to
+../CIR_data/analysis/probe_edit/<dataset>/<split>/.
 
   python analysis/probe_edit.py --dataset cirr --split val --queries 200 --distractors 8
+  python analysis/probe_edit.py --dataset fashioniq --split val --mining similar
 """
 
 import argparse
@@ -41,7 +45,9 @@ def parse_args():
     parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/analysis"))
     parser.add_argument("--queries", type=int, default=200, help="How many queries to probe.")
     parser.add_argument("--distractors", type=int, default=8,
-                        help="Random same-category images per query, besides the target.")
+                        help="Same-category images per query, besides the target.")
+    parser.add_argument("--mining", choices=["random", "similar"], default="random",
+                        help="similar picks the closest gallery images by CLIP cosine.")
     parser.add_argument("--assignment", choices=["dustbin", "hard"], default="dustbin")
     parser.add_argument("--bin-cost", type=float, default=0.6)
     parser.add_argument("--seed", type=int, default=42)
@@ -49,22 +55,39 @@ def parse_args():
 
 
 class Reader:
-    def __init__(self, args):
+    """Part descriptors plus (optionally) the CLIP whole-image vectors, for mining."""
+
+    def __init__(self, args, with_global=False):
         directory = assets.split_dir(args.assets_root, args.dataset, "part", args.split)
         self.ids = assets.read_index(directory)
         self.row = assets.row_of(self.ids)
         self.desc = assets.open_rows(directory, "desc", len(self.ids))
+        self.global_matrix, self.global_row = None, None
+        if with_global:
+            global_dir = assets.split_dir(args.assets_root, args.dataset, "global", args.split)
+            self.global_ids = assets.read_index(global_dir)
+            self.global_row = assets.row_of(self.global_ids)
+            self.global_matrix = torch.from_numpy(
+                assets.open_rows(global_dir, "global", len(self.global_ids))[...].astype("float32"))
 
     def __call__(self, names):
         rows = [self.row[name] for name in names]
         tensor = torch.from_numpy(np.stack([self.desc[r] for r in rows]).astype("float32"))
         return F.normalize(tensor, dim=-1)
 
+    def vectors(self, names):
+        rows = [self.global_row[name] for name in names]
+        return F.normalize(self.global_matrix[rows])
+
+    def nearest(self, reference, candidates, count):
+        score = self.vectors(candidates) @ self.vectors([reference])[0]
+        order = torch.argsort(score, descending=True).cpu().numpy()
+        return [candidates[i] for i in order[:count]]
+
 
 def auc(scores, labels):
     """Rank-based AUC; ties are rare on continuous scores so they are left alone."""
-    positive = scores[labels]
-    negative = scores[~labels]
+    positive, negative = scores[labels], scores[~labels]
     if len(positive) == 0 or len(negative) == 0:
         raise ValueError("AUC needs both classes.")
     merged = np.concatenate([positive, negative])
@@ -73,19 +96,26 @@ def auc(scores, labels):
                  / (len(positive) * len(negative)))
 
 
-def explain(variance, total):
-    cumulative = np.cumsum(variance) / max(total, 1e-9)
-    return [round(float(x), 3) for x in cumulative]
+def normalise(values, mode):
+    """values [N,K] -> the same shape, with the per-pair offset removed."""
+    if mode == "none":
+        return values
+    if mode == "relative":
+        return values / values.mean(-1, keepdims=True).clip(1e-6)
+    if mode == "zscore":
+        centre = values.mean(-1, keepdims=True)
+        scale = values.std(-1, keepdims=True).clip(1e-6)
+        return (values - centre) / scale
+    raise ValueError(f"Unknown normalisation {mode!r}")
 
 
 def main():
     args = parse_args()
     rng = np.random.default_rng(args.seed)
     bench = load_split(args.data_root, args.dataset, args.split, 0, True)
-    reader = Reader(args)
+    reader = Reader(args, with_global=args.mining == "similar")
 
-    labels, keep, moved, spread, assign_sum = [], [], [], [], []
-    target_change = []
+    labels, dust_rows, delta_rows, assign_sum = [], [], [], []
     picked = 0
     for query in bench.queries:
         if picked >= args.queries:
@@ -96,62 +126,84 @@ def main():
         pool = [n for n in gallery if n not in (query.reference, query.target)]
         if len(pool) < args.distractors:
             continue
-        others = [pool[i] for i in rng.choice(len(pool), args.distractors, replace=False)]
+        if args.mining == "similar":
+            others = reader.nearest(query.reference, pool, args.distractors)
+        else:
+            others = [pool[i] for i in rng.choice(len(pool), args.distractors, replace=False)]
         ref = reader([query.reference])
         candidates = reader([query.target, *others])
         cost = 1.0 - torch.einsum("kd,bmd->bkm", ref[0], candidates)
         pi = assignment(cost, args.assignment, bin_cost=args.bin_cost)
         delta, dust = change_stats(cost, pi, args.bin_cost)
 
-        keep.append((1.0 - dust.mean(-1)).numpy())
-        moved.append(delta.mean(-1).numpy())
-        spread.append(dust.std(-1).numpy())
+        dust_rows.append(dust.numpy())
+        delta_rows.append(delta.numpy())
         assign_sum.append(pi.mean(0).numpy())
-        target_change.append(delta[0].numpy())
         labels.append(np.array([1] + [0] * len(others)))
         picked += 1
 
     labels = np.concatenate(labels).astype(bool)
-    statistics = {
-        "keep": np.concatenate(keep),        # higher is better: parts survived
-        "moved": -np.concatenate(moved),     # lower change is better for a distractor
-        "spread": np.concatenate(spread),    # concentration of the dustbin mass
-    }
-    report = {name: round(auc(values, labels), 4) for name, values in statistics.items()}
+    dust = np.concatenate(dust_rows)
+    delta = np.concatenate(delta_rows)
 
-    matrix = np.stack(target_change)
+    report = {"auc": {}, "auc_per_part": {}, "normalisations": {}}
+    for mode in ("none", "relative", "zscore"):
+        keep = 1.0 - normalise(dust, mode).mean(-1)
+        moved = -normalise(delta, mode).mean(-1)
+        report["normalisations"][mode] = {"keep": round(auc(keep, labels), 4),
+                                          "moved": round(auc(moved, labels), 4)}
+    # The headline numbers are the relative ones: that is what the method actually uses.
+    headline = report["normalisations"]["relative"]
+    report["auc"] = headline
+    report["auc_per_part"] = {
+        "dust": [round(auc(-dust[:, k], labels), 4) for k in range(dust.shape[1])],
+        "delta": [round(auc(-delta[:, k], labels), 4) for k in range(delta.shape[1])],
+    }
+
+    matrix = np.stack([row for row in delta_rows])
     centred = matrix - matrix.mean(0, keepdims=True)
-    _, singular, _ = np.linalg.svd(centred, full_matrices=False)
+    _, singular, vt = np.linalg.svd(centred, full_matrices=False)
     variance = singular ** 2
-    rank = {"cumulative_explained": explain(variance, variance.sum()),
-            "pairs": int(len(matrix))}
+    report["change_rank"] = {
+        "cumulative_explained": [round(float(x), 3) for x in np.cumsum(variance) / variance.sum()],
+        "loadings": [[round(float(x), 3) for x in vt[k]] for k in range(min(3, len(vt)))],
+        "pairs": int(len(matrix)),
+    }
+    report["mining"] = args.mining
+    report["queries"] = picked
 
     output = Path(args.output_root) / "probe_edit" / args.dataset / args.split
     output.mkdir(parents=True, exist_ok=True)
-    with (output / "report.json").open("w", encoding="utf-8") as handle:
-        json.dump({"dataset": args.dataset, "split": args.split, "queries": picked,
-                   "distractors": args.distractors, "assignment": args.assignment,
-                   "bin_cost": args.bin_cost, "auc": report, "change_rank": rank},
-                  handle, ensure_ascii=False, indent=2)
-    print(json.dumps({"auc": report, **rank}, indent=2), flush=True)
+    name = "report.json" if args.mining == "random" else f"report_{args.mining}.json"
+    with (output / name).open("w", encoding="utf-8") as handle:
+        json.dump(report, handle, ensure_ascii=False, indent=2)
+    print(json.dumps(report, indent=2), flush=True)
 
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    mean_assign = np.mean(assign_sum, axis=0)
-    figure, axis = plt.subplots(1, 2, figsize=(9, 3.4))
-    axis[0].imshow(mean_assign, cmap="viridis")
-    axis[0].set_title("mean assignment (target)")
+    figure, axis = plt.subplots(1, 3, figsize=(13, 3.2))
+    axis[0].imshow(np.mean(assign_sum, axis=0), cmap="viridis")
+    axis[0].set_title(f"mean assignment ({args.mining})")
     axis[0].set_xlabel("candidate part (last col = dustbin)")
     axis[0].set_ylabel("reference part")
-    axis[1].plot(np.arange(1, len(matrix.mean(0)) + 1), matrix.mean(0), marker="o")
-    axis[1].set_title("mean change per part (target)")
+    axis[1].bar(np.arange(1, len(report["auc_per_part"]["delta"]) + 1),
+                report["auc_per_part"]["delta"])
+    axis[1].axhline(0.5, color="grey", lw=1)
+    axis[1].set_title("per-part AUC (delta)")
     axis[1].set_xlabel("part")
-    axis[1].set_ylabel("delta")
     axis[1].grid(alpha=0.3)
+    for k, loading in enumerate(report["change_rank"]["loadings"]):
+        axis[2].plot(np.arange(1, len(loading) + 1), loading, marker="o", label=f"PC{k + 1}")
+    axis[2].axhline(0, color="grey", lw=1)
+    axis[2].set_title("change PCA loadings")
+    axis[2].set_xlabel("part")
+    axis[2].legend()
+    axis[2].grid(alpha=0.3)
     figure.tight_layout()
-    figure.savefig(output / "probe.png", dpi=140)
+    figure.savefig(output / ("probe.png" if args.mining == "random" else f"probe_{args.mining}.png"),
+                   dpi=140)
     print(f"Written: {output}", flush=True)
 
 
