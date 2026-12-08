@@ -33,22 +33,15 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from PIL import Image
+import torch.nn.functional as F
 from tqdm import tqdm
 
 import assets
+from backbone import ClipTower, DinoTower
 from data import load_split
 from runtime import distributed, synchronize
-
-CLIP_GRID = 24                 # 336 / 14
-CLIP_TOKENS = CLIP_GRID ** 2   # 576
-DINO_GRID = 21                 # 336 / 16
-DINO_TOKENS = DINO_GRID ** 2   # 441
-PARTS = 8
-MID_DEPTH = 18                 # 0.75 * 24 layers, see README section 3
-RESOLUTION = 336               # both backbones; the token counts above depend on it
-MIN_PART = 4                   # smallest part in patches
+from spec import CLIP_GRID, CLIP_TOKENS, DINO_GRID, DINO_TOKENS, MID_DEPTH, MIN_PART, PARTS
 
 
 def config_of(args, count, raw_config=None):
@@ -90,91 +83,6 @@ def choose_ids(bench, args):
     if args.limit:
         order = order[:args.limit]
     return order
-
-
-def check_clip_layout(path):
-    """Refuse an open_clip checkpoint instead of failing deep inside transformers."""
-    config = Path(path) / "config.json"
-    if not config.is_file():
-        if (Path(path) / "open_clip_pytorch_model.bin").is_file():
-            raise ValueError(
-                f"{path} is an open_clip checkpoint. This pipeline reads per-token text hidden "
-                "states, which open_clip does not expose, so it needs transformers-format weights. "
-                "Download e.g. openai/clip-vit-large-patch14-336 into ../CIR_data/pretrained/.")
-        raise FileNotFoundError(f"No config.json in {path}; is --clip-path a transformers CLIP?")
-    with config.open(encoding="utf-8") as handle:
-        payload = json.load(handle)
-    if payload.get("model_type", "clip") != "clip":
-        raise ValueError(f"{config} is not a CLIP config (model_type={payload.get('model_type')!r}).")
-
-
-def load_models(args, device, rank):
-    from transformers import AutoImageProcessor, AutoModel, CLIPImageProcessor, CLIPModel
-
-    check_clip_layout(args.clip_path)
-    clip = CLIPModel.from_pretrained(args.clip_path).to(device).eval()
-    clip_processor = CLIPImageProcessor.from_pretrained(args.clip_path)
-    # Pin both towers to the same square resolution so the token counts above stay valid
-    # even if the downloaded processor defaults to 224.
-    clip_processor.size = {"height": RESOLUTION, "width": RESOLUTION}
-    dino = AutoModel.from_pretrained(args.dino_path).to(device).eval()
-    dino_processor = AutoImageProcessor.from_pretrained(args.dino_path)
-    dino_processor.size = {"height": RESOLUTION, "width": RESOLUTION}
-    if getattr(dino_processor, "crop_size", None) is not None:
-        dino_processor.crop_size = {"height": RESOLUTION, "width": RESOLUTION}
-
-    registers = int(getattr(dino.config, "num_register_tokens", 0))
-    prefix = 1 + registers
-    if dino.config.hidden_size != 1024:
-        raise ValueError(f"Expected a DINOv3 ViT-L backbone (hidden 1024), got {dino.config.hidden_size}.")
-    if clip.config.projection_dim != 768:
-        raise ValueError(f"Expected CLIP projection_dim 768, got {clip.config.projection_dim}.")
-    if rank == 0:
-        print(f"Backbones | CLIP {clip.config.vision_config.hidden_size}d -> "
-              f"{clip.config.projection_dim}d | DINOv3 {dino.config.hidden_size}d, "
-              f"1 CLS + {registers} registers | {RESOLUTION}px", flush=True)
-    return clip, clip_processor, dino, dino_processor, prefix
-
-
-@torch.inference_mode()
-def encode_block(paths, clip, clip_processor, dino, dino_processor, prefix, device, need_parts):
-    """One block of images through both backbones. Patch tensors are None without need_parts.
-
-    need_parts=False skips the CLIP patch projection and every hidden-state read, which is
-    most of the cost of the global stage.
-    """
-    images = [Image.open(p).convert("RGB") for p in paths]
-    clip_pixels = clip_processor(images=images, return_tensors="pt")["pixel_values"].to(device)
-    dino_pixels = dino_processor(images=images, return_tensors="pt")["pixel_values"].to(device)
-    del images
-
-    vision = clip.vision_model(pixel_values=clip_pixels, output_hidden_states=True)
-    hidden = vision.last_hidden_state
-    if hidden.shape[1] != CLIP_TOKENS + 1:
-        raise ValueError(f"CLIP produced {hidden.shape[1]} tokens, expected {CLIP_TOKENS + 1}. "
-                         "Check the resolution of --clip-path.")
-    pooled = F.normalize(clip.visual_projection(hidden[:, 0, :]).float(), dim=-1).cpu()
-
-    out = dino(pixel_values=dino_pixels, output_hidden_states=need_parts, return_dict=True)
-    cls = F.normalize(out.last_hidden_state[:, 0, :].float(), dim=-1).cpu()
-    if not need_parts:
-        return pooled, cls, None, None, None
-
-    cpatch = F.normalize(clip.visual_projection(hidden[:, 1:, :]).float(), dim=-1).cpu()
-    last = out.last_hidden_state[:, prefix:, :]
-    if last.shape[1] != DINO_TOKENS:
-        raise ValueError(f"DINOv3 gave {last.shape[1]} patch tokens, expected {DINO_TOKENS}. "
-                         "Check --dino-path resolution and the register count.")
-    layers = out.hidden_states
-    if len(layers) <= MID_DEPTH:
-        raise ValueError(f"DINOv3 returned {len(layers)} hidden states, cannot read depth {MID_DEPTH}.")
-    mid = layers[MID_DEPTH][:, prefix:, :]
-    if mid.shape[1] != DINO_TOKENS:
-        raise ValueError(f"DINOv3 depth {MID_DEPTH} gave {mid.shape[1]} patch tokens, "
-                         f"expected {DINO_TOKENS}.")
-    return (pooled, cls, cpatch,
-            F.normalize(mid.float(), dim=-1).cpu(),
-            F.normalize(last.float(), dim=-1).cpu())
 
 
 def bisect(feature):
@@ -285,14 +193,21 @@ def run_backbone_stage(args, rank, world, device):
 
     tables = {name: assets.open_rows(directory, name, len(ids), mode="r+")
               for name in assets.shapes_for(args.stage)}
-    clip, clip_processor, dino, dino_processor, prefix = load_models(args, device, rank)
+    clip = ClipTower(args.clip_path, need_text=False, need_vision=True).to(device).eval()
+    dino = DinoTower(args.dino_path).to(device).eval()
+    if rank == 0:
+        print(f"Backbones | CLIP {clip.format} -> {clip.dim}d | DINOv3 {dino.dim}d, "
+              f"1 CLS + {dino.registers} registers | CLIP {CLIP_TOKENS} patches, "
+              f"DINOv3 {DINO_TOKENS} patches", flush=True)
 
+    @torch.inference_mode()
     def handle(start, end):
         for offset in range(start, end, args.batch_size):
             names = ids[offset:min(offset + args.batch_size, end)]
-            pooled, cls, cpatch, mid, last = encode_block(
-                [bench.image_paths[name] for name in names], clip, clip_processor, dino,
-                dino_processor, prefix, device, need_parts=args.stage == "raw")
+            images = [Image.open(bench.image_paths[name]).convert("RGB") for name in names]
+            pooled, cpatch = clip.encode_images(images, device)
+            cls, mid, last = dino.encode(images, device, need_parts=args.stage == "raw")
+            del images
             rows = slice(offset, offset + len(names))
             tables["global"][rows] = pooled.numpy().astype(np.float16)
             tables["cls"][rows] = cls.numpy().astype(np.float16)
@@ -360,7 +275,7 @@ def main():
     parser.add_argument("--stage", required=True, choices=["global", "raw", "part"])
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     parser.add_argument("--assets-root", type=Path, default=assets.DEFAULT_ASSETS)
-    parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/clip-vit-large-patch14-336"))
+    parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
     parser.add_argument("--dino-path", type=Path, default=Path("../CIR_data/pretrained/dinov3-vitl16-pretrain-lvd1689m"))
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--block", type=int, default=512, help="Images per resumable block.")

@@ -17,26 +17,19 @@ import torch.nn.functional as F
 from tqdm import tqdm
 
 import assets
+from backbone import ClipTower
 from data import load_split
 from runtime import distributed, synchronize
 
 
 def proxy_queries(reference, captions, clip_path, device):
     """CLIP4Cir's own assumption: the query lives near reference + text."""
-    from transformers import CLIPTextModelWithProjection, CLIPTokenizer
-
-    encoder = CLIPTextModelWithProjection.from_pretrained(str(clip_path)).to(device).eval()
-    tokenizer = CLIPTokenizer.from_pretrained(str(clip_path))
+    tower = ClipTower(clip_path, need_text=True, need_vision=False).to(device).eval()
     queries = []
     with torch.inference_mode():
         for start in tqdm(range(0, len(captions), 512), desc="Proxy queries", unit="batch"):
             batch = captions[start:start + 512]
-            tokens = tokenizer(batch, padding=True, truncation=True, max_length=77,
-                               return_tensors="pt").to(device)
-            hidden = encoder(**tokens).last_hidden_state
-            word = F.normalize(encoder.text_projection(hidden), dim=-1)
-            index = tokens["attention_mask"].sum(-1) - 1
-            pooled = word[torch.arange(word.shape[0], device=device), index]
+            _, _, pooled = tower.encode_text(batch, device)
             queries.append(F.normalize(reference[start:start + len(batch)] + pooled, dim=-1).cpu())
     return torch.cat(queries)
 
@@ -112,7 +105,7 @@ def main():
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     parser.add_argument("--assets-root", type=Path, default=assets.DEFAULT_ASSETS)
     parser.add_argument("--shortlist-root", type=Path, default=Path("../CIR_data/shortlists"))
-    parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/clip-vit-large-patch14-336"))
+    parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
     parser.add_argument("--negatives", type=int, default=16)
     parser.add_argument("--limit", type=int, default=0, help="First N queries only (debug).")
     args = parser.parse_args()

@@ -18,16 +18,19 @@ from pathlib import Path
 
 import numpy as np
 
+from spec import CLIP_TOKENS, DINO_TOKENS, PARTS
+
 DEFAULT_ASSETS = Path("../CIR_data/assets")
 
 # Row shapes per stage. Kept here so extraction and both consumers agree.
 GLOBAL_SHAPES = {"global": (768,), "cls": (1024,)}
 # ptok: CLIP patch tokens pooled inside each part (CLIP space, 12 KB/image)
 # desc: DINOv3 part descriptor, used only for routing (16 KB/image)
-PART_SHAPES = {"ptok": (8, 768), "desc": (8, 1024)}
+PART_SHAPES = {"ptok": (PARTS, 768), "desc": (PARTS, 1024)}
 # cpatch: CLIP last-layer patch tokens (0.88 MB/image)
 # dpatch_mid / dpatch_last: DINOv3 patch tokens at depth 18 and at the last layer (0.9 MB each)
-RAW_SHAPES = {"cpatch": (576, 768), "dpatch_mid": (441, 1024), "dpatch_last": (441, 1024)}
+RAW_SHAPES = {"cpatch": (CLIP_TOKENS, 768), "dpatch_mid": (DINO_TOKENS, 1024),
+              "dpatch_last": (DINO_TOKENS, 1024)}
 
 DTYPES = {"global": np.float16, "cls": np.float16, "ptok": np.float16, "desc": np.float16,
           "cpatch": np.float16, "dpatch_mid": np.float16, "dpatch_last": np.float16}

@@ -26,6 +26,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from tqdm import tqdm
 
 import assets
+from backbone import ClipTower
 from data import load_split
 from magnitude import OursModel
 from parts import combine_scores, duplicate_penalty, routed_score
@@ -40,7 +41,7 @@ def parse_args():
     parser.add_argument("--assets-root", type=Path, default=assets.DEFAULT_ASSETS)
     parser.add_argument("--shortlist-root", type=Path, default=Path("../CIR_data/shortlists"))
     parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/runs"))
-    parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/clip-vit-large-patch14-336"))
+    parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
     parser.add_argument("--run", default="ours")
     parser.add_argument("--trainable", choices=["heads", "text"], default="text")
     parser.add_argument("--epochs", type=int, default=10)
@@ -168,16 +169,17 @@ def main():
                   f"{shortlist['negatives']} negatives | {world} GPU(s) | {run_dir}", flush=True)
 
         pool = Pool(args, bench, device)
-        model = OursModel(args.clip_path, train_text=args.trainable == "text").to(device)
+        clip = ClipTower(args.clip_path, need_text=True, need_vision=False).to(device)
+        model = OursModel(clip, train_text=args.trainable == "text").to(device)
         if rank == 0:
             print(model.describe(), flush=True)
         model = DDP(model, device_ids=[device.index], find_unused_parameters=False)
 
         groups = []
         text = [p for n, p in model.named_parameters()
-                if p.requires_grad and "text_encoder" in n]
+                if p.requires_grad and n.startswith("module.clip.")]
         other = [p for n, p in model.named_parameters()
-                 if p.requires_grad and "text_encoder" not in n]
+                 if p.requires_grad and not n.startswith("module.clip.")]
         if text:
             groups.append({"params": text, "lr": args.lr_text})
         groups.append({"params": other, "lr": args.lr_head})

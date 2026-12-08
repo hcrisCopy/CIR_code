@@ -123,11 +123,19 @@ PY
 `../CIR_data/pretrained/`，一个模型一个目录：
 
 ```bash
-hf download openai/clip-vit-large-patch14-336 --local-dir ../CIR_data/pretrained/clip-vit-large-patch14-336
-hf download facebook/dinov3-vitl16-pretrain-lvd1689m --local-dir ../CIR_data/pretrained/dinov3-vitl16-pretrain-lvd1689m
+# 主干与 COMBINER 完全一致：LAION-2B 的 CLIP ViT-H/14
+hf download laion/CLIP-ViT-H-14-laion2B-s32B-b79K open_clip_pytorch_model.bin \
+  --local-dir ../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K
+
+hf download facebook/dinov3-vitl16-pretrain-lvd1689m \
+  --local-dir ../CIR_data/pretrained/dinov3-vitl16-pretrain-lvd1689m
 ```
 
-**CLIP 必须是 transformers 格式**（目录里有 `config.json` + `model.safetensors`）。COMBINER 用的 `laion/CLIP-ViT-H-14-laion2B-s32B-b79K` 是 open_clip 格式（只有 `open_clip_pytorch_model.bin`），本仓库读不了——它需要逐 token 的文本隐状态，open_clip 不暴露这个接口。抽取脚本会在开始前检查并直接报错说明，不会跑到一半才崩。
+**CLIP 两种格式都支持**，`backbone.py` 按目录内容自动识别：有 `open_clip_pytorch_model.bin` 就走 open_clip（COMBINER 这条），否则找 `config.json` 走 transformers。
+
+需要说明为什么它自己能读 open_clip：本方法要**逐 token 的文本隐状态**（幅度头按词读参考图、精排按词匹配部件），而 open_clip 的 `encode_text` 只返回池化向量。所以 `backbone.py` 在 `text.ln_final` 上挂一个前向钩子取出 token 张量，再用同一个投影矩阵映射；加载时自检——用 token 里的 EOT 行必须复现模型自己的池化输出（图像侧同理，CLS 行必须复现 `encode_image`），对不上就直接报错。属性名或投影布局变了会一启动就红，不会静默产出垃圾特征。
+
+分辨率：CLIP 走原生 **224**（16×16=256 个 patch），DINOv3 走 **336**（21×21=441 个 patch）。DINO 更细是因为切部件需要它。
 
 DINOv3 是自定义商用许可，代码要开源就换 DINOv2（`facebook/dinov2-large`），代价只体现在部件边界精度上。
 
@@ -138,12 +146,12 @@ DINOv3 是自定义商用许可，代码要开源就换 DINOv2（`facebook/dinov
 | stage | 内容 | 大小/图 | 需要 GPU |
 |---|---|---|---|
 | `global` | CLIP 整图向量 768 + DINOv3 CLS 1024 | 3.5 KB | 是 |
-| `raw` | CLIP 末层 patch 576×768 + DINOv3 patch（第 18 层、末层）441×1024 | 2.7 MB | 是 |
+| `raw` | CLIP 末层 patch 256×768 + DINOv3 patch（第 18 层、末层）441×1024 | 2.2 MB | 是 |
 | `part` | 8 个部件 token（8×768）+ 8 个部件描述子（8×1024） | 28 KB | **否**，纯 CPU 派生 |
 
 `part` 是从 `raw` 算出来的，不跑 backbone。所以改部件数、换切法都只是几分钟的 CPU 重算，不用重新抽特征。想省空间可以不给 `raw`（`part` 直接由 backbone 算），但那样改切法就得重抽。
 
-全量抽（推荐，550G 盘够）：FashionIQ train 的 raw 约 123 G，val 约 23 G。
+全量抽（推荐，550G 盘够）：FashionIQ train 的 raw 约 100 G，val 约 19 G，CIRR 两个 split 合计约 42 G。
 
 ```bash
 for SPLIT in train val; do

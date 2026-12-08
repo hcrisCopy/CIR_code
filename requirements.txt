@@ -7,3 +7,4 @@ tqdm>=4.66,<5
 matplotlib>=3.9,<4
 filelock>=3.16,<4
 Pillow>=10.4,<13
+open_clip_torch>=2.26

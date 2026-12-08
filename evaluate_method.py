@@ -23,6 +23,7 @@ import torch.nn.functional as F
 from tqdm import tqdm
 
 import assets
+from backbone import ClipTower
 from data import load_split
 from magnitude import OursModel
 from metrics import PROTOCOL, cirr_submission, rank_query, scope_signature, summarize
@@ -38,7 +39,7 @@ def parse_args():
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     parser.add_argument("--assets-root", type=Path, default=assets.DEFAULT_ASSETS)
     parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/runs"))
-    parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/clip-vit-large-patch14-336"))
+    parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
     parser.add_argument("--run", default="ours")
     parser.add_argument("--checkpoint", type=Path, help="Defaults to <run>/train/last.pt.")
     parser.add_argument("--batch-size", type=int, default=32, help="Queries per GPU forward.")
@@ -150,7 +151,8 @@ def main():
         if not checkpoint.is_file():
             raise FileNotFoundError(f"Missing checkpoint {checkpoint}. Run train_method.py first.")
         payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
-        model = OursModel(args.clip_path, train_text=payload["args"]["trainable"] == "text").to(device)
+        clip = ClipTower(args.clip_path, need_text=True, need_vision=False).to(device)
+        model = OursModel(clip, train_text=payload["args"]["trainable"] == "text").to(device)
         model.load_trainable_state(payload["weights"])
         model.eval()
         if rank == 0:
