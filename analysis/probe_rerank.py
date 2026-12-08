@@ -23,6 +23,7 @@ import sys
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -56,8 +57,7 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     rng = np.random.default_rng(args.seed)
     bench = load_split(args.data_root, args.dataset, args.split, 0, True)
-    reader = Reader(args, need=("ptok", "desc"),
-                    with_global=args.mining == "similar")
+    reader = Reader(args, need=("ptok", "desc"), with_global=True)
     tower = ClipTower(args.clip_path, need_text=True, need_vision=False).to(device).eval()
 
     records, labels = [], []
@@ -82,10 +82,10 @@ def main():
     for start in range(0, len(pending), batch):
         block = pending[start:start + batch]
         with torch.inference_mode():
-            words, mask, _ = tower.encode_text([q.caption for q, _ in block], device)
+            words, mask, pooled = tower.encode_text([q.caption for q, _ in block], device)
         # The asset reader answers on the host and the block is small: score on the CPU so
         # nothing has to be shuttled per query.
-        words, mask = words.cpu(), mask.cpu()
+        words, mask, pooled = words.cpu(), mask.cpu(), pooled.cpu()
         for i, (query, others) in enumerate(block):
             reference_parts = reader.ptok([query.reference])[0]                  # [K,D]
             candidate_tokens = reader.ptok([query.target, *others])              # [C,K,D]
@@ -104,12 +104,19 @@ def main():
             plain = torch.einsum("td,ckd->ckt", words[i], candidate_tokens)
             maxsim = (plain * mask[i][None, None, :]).sum(-1).amax(-1)
             noroute = (plain * mask[i][None, None, :]).sum(-1).mean(-1)
-            records.append(torch.stack([route, maxsim, noroute], dim=-1).cpu().numpy())
+            # Baseline scores from the CLIP side, so the rerank is judged by its margin
+            # over the coarse ranking rather than in isolation.
+            reference_vector = reader.vectors([query.reference])[0]
+            candidate_vector = reader.vectors([query.target, *others])
+            reference_only = candidate_vector @ reference_vector
+            proxy = candidate_vector @ F.normalize(reference_vector + pooled[i], dim=-1)
+            records.append(torch.stack([route, maxsim, noroute, reference_only, proxy],
+                                       dim=-1).cpu().numpy())
             labels.append(np.array([1] + [0] * len(others)))
 
     labels = np.concatenate(labels).astype(bool)
     scores = np.concatenate(records)
-    names = ("route", "maxsim", "noroute")
+    names = ("route", "maxsim", "noroute", "reference_only", "proxy")
     report = {"dataset": args.dataset, "split": args.split, "mining": args.mining,
               "queries": picked, "distractors": args.distractors,
               "auc": {name: round(auc(scores[:, j], labels), 4)
@@ -125,8 +132,8 @@ def main():
     import matplotlib.pyplot as plt
 
     figure, axis = plt.subplots(figsize=(4.6, 3.2))
-    axis.bar(list(names), [report["auc"][name] for name in names],
-             color=["tab:blue", "tab:grey", "tab:grey"])
+    colours = ["tab:blue", "tab:grey", "tab:grey", "tab:red", "tab:orange"]
+    axis.bar(list(names), [report["auc"][name] for name in names], color=colours)
     axis.axhline(0.5, color="black", lw=1, ls="--")
     axis.set_ylim(0.3, 1.0)
     axis.set_ylabel("AUC (target vs distractors)")
