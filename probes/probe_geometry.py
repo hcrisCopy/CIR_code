@@ -88,6 +88,14 @@ def eval_pool(pool_name, probes, bench, row_of, h, d, white_h, white_d, payload,
         z_b = white_d @ spec["U_D"]
         coords_by_basis[bname] = (z_b, white_d.square().sum(dim=-1), spec)
 
+    # Precompute category gallery tensors once on device so 1000 queries finish in ~2 seconds.
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    h_dev = h.to(dev)
+    cat_cache = {}
+    for cat, names in gallery_map.items():
+        g_rows = torch.tensor([row_of[n] for n in names], dtype=torch.long)
+        cat_cache[cat] = (g_rows, h_dev[g_rows.to(dev)])
+
     w_h = payload["W_H"]
     kw = args.keep_weight
 
@@ -100,12 +108,13 @@ def eval_pool(pool_name, probes, bench, row_of, h, d, white_h, white_d, payload,
                 continue
             neg_rows = torch.tensor([row_of[n] for n in neg_names], dtype=torch.long)
         else:
-            cand_names = [n for n in gallery_map[q.category] if n not in (q.reference, q.target)]
-            cand_rows_all = torch.tensor([row_of[n] for n in cand_names], dtype=torch.long)
-            anchor = h[ref_r] if pool_name == "near" else h[tgt_r]
-            sim = h[cand_rows_all] @ anchor
-            chosen = torch.topk(sim, min(args.neighbors, len(cand_rows_all))).indices
-            neg_rows = cand_rows_all[chosen]
+            g_rows, g_h = cat_cache[q.category]
+            anchor = h_dev[ref_r] if pool_name == "near" else h_dev[tgt_r]
+            sim = g_h @ anchor
+            exclude = (g_rows == ref_r) | (g_rows == tgt_r)
+            sim = sim.masked_fill(exclude.to(dev), -1e9)
+            chosen = torch.topk(sim, min(args.neighbors, len(g_rows) - 2)).indices.cpu()
+            neg_rows = g_rows[chosen]
 
         cand_rows = torch.cat([torch.tensor([tgt_r], dtype=torch.long), neg_rows])
         labels = np.zeros(len(cand_rows), dtype=bool)
