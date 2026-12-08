@@ -221,9 +221,12 @@ def run_backbone_stage(args, rank, world, device):
             cls, mid, last = dino.encode(images, device, need_parts=args.stage == "raw")
             del images
             rows = slice(offset, offset + len(names))
-            tables["global"][rows] = host(pooled)
-            tables["cls"][rows] = host(cls)
-            if args.stage == "raw":
+            # Each stage owns its own tables; writing one that this stage does not declare
+            # is a KeyError, so the branch is explicit rather than "write what we have".
+            if args.stage == "global":
+                tables["global"][rows] = host(pooled)
+                tables["cls"][rows] = host(cls)
+            else:
                 tables["cpatch"][rows] = host(cpatch)
                 tables["dpatch_mid"][rows] = host(mid)
                 tables["dpatch_last"][rows] = host(last)
