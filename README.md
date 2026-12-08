@@ -212,25 +212,19 @@ python -m torch.distributed.run --standalone --nproc_per_node=1 -- train_method.
 
 产物 `../CIR_data/runs/<dataset>/ours/train/last.pt` 与 `loss.png`（四个损失的曲线）。中断重跑从 `last.pt` 续；`--trainable heads` 只训小头，是冻结文本塔的基线。
 
-### 第 5 步：零-shot CLIP 基线
+### 第 5 步：评测
 
-主表需要一行"什么都不训"的数。`evaluate_baseline.py` 给三种，协议与主评测完全一致：
-
-| mode | 查询 | 用途 |
-|---|---|---|
-| `add` | `unit(x_r + e_t)` | CLIP4Cir 的加性假设，标准零-shot 基线 |
-| `text` | `unit(e_t)` | 只用指令，等价纯文搜图 |
-| `image` | `unit(x_r)` | 只用参考图，捷径的上界参照 |
+零-shot 基线走同一个评测函数，只是不用 checkpoint、只做一次内积：
 
 ```bash
-python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_baseline.py --dataset fashioniq --split val --mode add
-python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_baseline.py --dataset cirr --split test1 --mode add
-python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_baseline.py --dataset fashioniq --split val --mode image
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --baseline add
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --baseline image
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset cirr --split test1 --baseline add
 ```
 
-产物在 `../CIR_data/runs/<dataset>/clip_baseline/<mode>/<split>/`，与 `ours/` 分开，不会互相覆盖。
+`add` 是 `unit(x_r + e_t)`（CLIP4Cir 加性假设），`image` 是只用参考图（捷径上界），`text` 是只用指令。产物在 `.../eval/clip_baseline-add/` 等目录，与 `ours/` 分开。
 
-### 第 6 步：评测
+主实验：
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --run ours --topk 100 --rerank-weight 1.0
@@ -252,6 +246,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_meth
 | 硬 Sinkhorn 代替垃圾箱 | `--assignment hard` |
 | 叠加 PACT 的 Chord 项 | `--chord-weight 0.5` |
 | 冻结文本塔 | `--trainable heads` |
+| 零-shot 基线 | `--baseline add` / `image` / `text` |
 
 `余弦 / +Chord / +Chord+精排` 三行放在一起，就是主表要的那张阶梯。
 

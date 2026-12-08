@@ -45,6 +45,9 @@ def parse_args():
     parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/runs"))
     parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
     parser.add_argument("--run", default="ours")
+    parser.add_argument("--baseline", choices=["none", "add", "text", "image"], default="none",
+                        help="Score a zero-shot CLIP query instead of a checkpoint. Same "
+                             "ranking code, same masking, same subset metric.")
     parser.add_argument("--checkpoint", type=Path, help="Defaults to <run>/train/last.pt.")
     parser.add_argument("--batch-size", type=int, default=32, help="Queries per GPU forward.")
     parser.add_argument("--topk", type=int, default=100, help="Candidates that enter the rerank.")
@@ -58,6 +61,31 @@ def parse_args():
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--clean", action="store_true")
     return parser.parse_args()
+
+
+class BaselineQuery:
+    """Same call signature as the trained model, so the ranking code is untouched.
+
+    add    unit(reference + text)  the CLIP4Cir additive assumption
+    text   unit(text)              instruction only
+    image  unit(reference)         reference only
+    """
+
+    def __init__(self, tower, mode):
+        self.tower = tower
+        self.mode = mode
+
+    def __call__(self, reference, captions, device):
+        if self.mode == "image":
+            query = reference
+            pooled = torch.zeros_like(reference)
+        else:
+            _, _, pooled = self.tower.encode_text(captions, device)
+            query = pooled if self.mode == "text" else F.normalize(reference + pooled, dim=-1)
+        return F.normalize(query, dim=-1), None, None, pooled
+
+    def describe(self):
+        return f"Zero-shot CLIP | mode {self.mode} | nothing trained"
 
 
 class Sides:
@@ -170,8 +198,13 @@ def rank_batch(model, sides, bench, rows, args):
 
 def main():
     args = parse_args()
+    if args.baseline != "none":
+        # A baseline has no module to run: one inner product, nothing to rerank.
+        args.topk = 1
+        args.rerank_weight = 0.0
     run_dir = experiment_dir(args)
-    stage = run_dir / "eval" / "ours" / args.split
+    label = "ours" if args.baseline == "none" else f"clip_baseline-{args.baseline}"
+    stage = run_dir / "eval" / label / args.split
     scope = f"first-{args.limit}" if args.limit else "all"
     output = stage / scope
     shard_dir = output / "rankings"
@@ -179,14 +212,19 @@ def main():
     with distributed() as runtime:
         rank, world, device = runtime
         bench = load_split(args.data_root, args.dataset, args.split, args.limit, rank == 0)
-        checkpoint = args.checkpoint or (run_dir / "train" / "last.pt")
-        if not checkpoint.is_file():
-            raise FileNotFoundError(f"Missing checkpoint {checkpoint}. Run train_method.py first.")
-        payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
         clip = ClipTower(args.clip_path, need_text=True, need_vision=False).to(device)
-        model = OursModel(clip, train_text=payload["args"]["trainable"] == "text").to(device)
-        model.load_trainable_state(payload["weights"])
-        model.eval()
+        if args.baseline == "none":
+            checkpoint = args.checkpoint or (run_dir / "train" / "last.pt")
+            if not checkpoint.is_file():
+                raise FileNotFoundError(f"Missing checkpoint {checkpoint}. Run train_method.py "
+                                        "first, or pass --baseline to score zero-shot CLIP.")
+            payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            model = OursModel(clip, train_text=payload["args"]["trainable"] == "text").to(device)
+            model.load_trainable_state(payload["weights"])
+        else:
+            model = BaselineQuery(clip.eval(), args.baseline)
+        if hasattr(model, "eval"):
+            model.eval()
         if rank == 0:
             print(model.describe(), flush=True)
             print(f"Eval | {bench.dataset}/{bench.split} | {len(bench.queries)} queries | "
@@ -224,6 +262,7 @@ def main():
         context = {"dataset": bench.dataset, "split": bench.split, "method_label": "Ours",
                    "query_scope": scope, "queries": len(records), "topk": args.topk,
                    "rerank_weight": args.rerank_weight, "chord_weight": args.chord_weight,
+                   "baseline": args.baseline,
                    "assignment": args.assignment, "propagation": args.propagation,
                    "protocol": PROTOCOL, "scope_sha256": scope_signature(bench)}
         if bench.split == "val":
