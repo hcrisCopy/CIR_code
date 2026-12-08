@@ -1,9 +1,13 @@
 """Can the learned reader overfit a small set? Answer that before training anything big.
 
-200 training queries, each with its target plus 8 mined negatives, DINOv3 and the text tower
-both frozen. Only the reader is trained. If the module cannot drive the training AUC to ~0.9
-here, the architecture or the loss is wrong and no amount of data will fix it; if it can, the
-question becomes generalisation, which is a normal experiment.
+200 training queries, each with its target plus a handful of negatives, DINOv3 and the text
+tower both frozen. Only the reader is trained. If the module cannot drive the training AUC to
+~0.9 here, the architecture or the loss is wrong and no amount of data will fix it; if it can,
+the question becomes generalisation, which is a normal experiment.
+
+Negatives come from the shortlist when it exists, otherwise they are mined on the fly with the
+same proxy query the shortlist builder uses (unit(reference) + unit(text)), so this script has
+no dependency on an earlier step.
 
   python analysis/overfit_reader.py --dataset cirr --queries 200 --steps 400
 """
@@ -15,6 +19,7 @@ import sys
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -61,6 +66,29 @@ class PatchBank:
         return torch.from_numpy(np.stack([self.tokens[r] for r in rows]).astype("float32"))
 
 
+def load_global(root, dataset, split):
+    directory = assets.split_dir(root, dataset, "global", split)
+    ids = assets.read_index(directory)
+    matrix = torch.from_numpy(assets.open_rows(directory, "global", len(ids))[...].astype("float32"))
+    return F.normalize(matrix, dim=-1), assets.row_of(ids)
+
+
+def mine(queries, pooled, galleries, position, vectors, row, count):
+    """Top-k gallery images by the proxy query unit(reference) + unit(text)."""
+    out = []
+    for index, query in enumerate(queries):
+        names = galleries[query.category]
+        located = position[query.category]
+        score = vectors[[row[n] for n in names]] @ F.normalize(
+            vectors[row[query.reference]] + pooled[index], dim=-1)
+        score[located[query.reference]] = -1e9
+        score[located[query.target]] = -1e9
+        top = torch.topk(score, min(count, len(names) - 2)).indices.cpu().tolist()
+        out.append({"key": query.key, "reference": query.reference,
+                    "positive": query.target, "negatives": [names[j] for j in top]})
+    return out
+
+
 def collate(words, masks, indices):
     """Pad the selected captions to the longest one in the batch."""
     chosen = [words[i] for i in indices]
@@ -94,20 +122,36 @@ def main():
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    with Path(args.shortlist_root, args.dataset, "train.json").open(encoding="utf-8") as handle:
-        rows = json.load(handle)["queries"][:args.queries]
     bench = load_split(args.data_root, args.dataset, "train", 0, True)
-    captions = {query.key: query.caption for query in bench.queries}
-    items = [{**row, "caption": captions[row["key"]],
-              "negatives": row["negatives"][:args.negatives]} for row in rows]
+    queries = [query for query in bench.queries if query.target is not None][:args.queries]
 
-    bank = PatchBank(args.assets_root, args.dataset, "train")
     tower = ClipTower(args.clip_path, need_text=True, need_vision=False).to(device).eval()
     with torch.inference_mode():
-        encoded = tower.encode_text([item["caption"] for item in items], device)
+        encoded = tower.encode_text([query.caption for query in queries], device)
     words = [tensor.cpu() for tensor in encoded[0]]
     masks = [tensor.cpu() for tensor in encoded[1]]
+    pooled = [tensor.cpu() for tensor in encoded[2]]
 
+    shortlist_path = Path(args.shortlist_root, args.dataset, "train.json")
+    if shortlist_path.is_file():
+        with shortlist_path.open(encoding="utf-8") as handle:
+            known = {row["key"]: row for row in json.load(handle)["queries"]}
+        rows = [known[query.key] for query in queries if query.key in known]
+        queries = [query for query in queries if query.key in known]
+        source = "shortlist"
+    else:
+        vectors, row = load_global(args.assets_root, args.dataset, "train")
+        position = {category: {name: i for i, name in enumerate(names)}
+                    for category, names in bench.galleries.items()}
+        rows = mine(queries, pooled, bench.galleries, position, vectors, row, args.negatives)
+        source = "mined"
+    items = [{**row, "caption": query.caption,
+              "negatives": row["negatives"][:args.negatives]}
+             for row, query in zip(rows, queries)]
+    print(f"Overfit | {args.dataset} | {len(items)} queries | negatives from {source} | "
+          f"{args.negatives} each", flush=True)
+
+    bank = PatchBank(args.assets_root, args.dataset, "train")
     reader = CoReader().to(device)
     optimizer = torch.optim.AdamW(reader.parameters(), lr=args.lr, weight_decay=0.01)
     labels = np.array([1] + [0] * args.negatives, dtype=bool)
@@ -143,7 +187,8 @@ def main():
     output = Path(args.output_root) / "overfit_reader" / args.dataset
     output.mkdir(parents=True, exist_ok=True)
     summary = {"dataset": args.dataset, "queries": len(items), "negatives": args.negatives,
-               "steps": args.steps, "best_train_auc": round(best, 4), "history": history}
+               "negatives_from": source, "steps": args.steps,
+               "best_train_auc": round(best, 4), "history": history}
     with (output / "summary.json").open("w", encoding="utf-8") as handle:
         json.dump(summary, handle, ensure_ascii=False, indent=2)
     print(json.dumps({k: v for k, v in summary.items() if k != "history"}, indent=2), flush=True)
