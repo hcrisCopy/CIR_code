@@ -102,17 +102,17 @@ def collate(words, masks, indices):
     return padded, mask
 
 
-def scores_for(reader, bank, words, masks, items, batch_size):
+def scores_for(reader, bank, words, masks, items, batch_size, device):
     reader.eval()
     output = []
     with torch.no_grad():
         for start in range(0, len(items), batch_size):
             block = items[start:start + batch_size]
-            reference = bank([item["reference"] for item in block])
+            reference = bank([item["reference"] for item in block]).to(device)
             candidate = torch.stack([bank([item["positive"], *item["negatives"]])
-                                     for item in block])
+                                     for item in block]).to(device)
             word, mask = collate(words, masks, list(range(start, start + len(block))))
-            output.append(reader(reference, candidate, word, mask))
+            output.append(reader(reference, candidate, word.to(device), mask.to(device)).cpu())
     reader.train()
     return torch.cat(output, 0)
 
@@ -175,7 +175,7 @@ def main():
             print(f"step {step + 1} | loss {loss.item():.4f}", flush=True)
         if (step + 1) % args.eval_every == 0 or step == args.steps - 1:
             with torch.no_grad():
-                table = scores_for(reader, bank, words, masks, items, args.batch_size)
+                table = scores_for(reader, bank, words, masks, items, args.batch_size, device)
             values = table.numpy().reshape(-1)
             folded = np.repeat(labels[None], len(items), axis=0).reshape(-1)
             current = auc(values, folded)
