@@ -26,13 +26,15 @@ DEFAULT_ASSETS = Path("../CIR_data/assets")
 GLOBAL_SHAPES = {"global": (CLIP_DIM,), "cls": (1024,)}
 # ptok: CLIP patch tokens pooled inside each part (CLIP space, 12 KB/image)
 # desc: DINOv3 part descriptor, used only for routing (16 KB/image)
-PART_SHAPES = {"ptok": (PARTS, CLIP_DIM), "desc": (PARTS, 1024)}
+PART_SHAPES = {"ptok": (PARTS, CLIP_DIM), "desc": (PARTS, 1024),
+               "cent": (PARTS, 2)}
 # cpatch: CLIP last-layer patch tokens (0.5 MB/image at 256 patches, 1024 dims)
 # dpatch_mid / dpatch_last: DINOv3 patch tokens at depth 18 and at the last layer (0.9 MB each)
 RAW_SHAPES = {"cpatch": (CLIP_TOKENS, CLIP_DIM), "dpatch_mid": (DINO_TOKENS, 1024),
               "dpatch_last": (DINO_TOKENS, 1024)}
 
 DTYPES = {"global": np.float16, "cls": np.float16, "ptok": np.float16, "desc": np.float16,
+          "cent": np.float16,
           "cpatch": np.float16, "dpatch_mid": np.float16, "dpatch_last": np.float16}
 
 

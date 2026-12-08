@@ -24,6 +24,34 @@ python analysis/probe_edit.py --dataset cirr --split val --queries 200 --distrac
 
 产物：`../CIR_data/analysis/probe_edit/<dataset>/<split>/{report.json, probe.png}`。
 
+## probe_rerank.py
+
+检验最后一个重排候选：**文本条件化**的受限匹配。分数只算"词与（被路由到的）候选部件"
+的相似度，从不比较候选与参考的距离，所以理论上不沾"离参考近"的捷径。
+
+| 输出 | 含义 |
+|---|---|
+| `auc.route` | 词 → 参考部件归属 → DINO 路由 → 候选部件的匹配度 |
+| `auc.maxsim` | 不路由，词对候选所有部件取最大（≈ ColPali） |
+| `auc.noroute` | 不路由，词对候选部件取平均 |
+
+`route` 必须同时高于 `maxsim` 与 `noroute`，否则路由这一步没价值。
+
+```bash
+python analysis/probe_rerank.py --dataset cirr --split val --mining similar
+```
+
+## probe_adjacency.py
+
+检验"序"而不是"距离"：参考图的部件邻接图，在目标里是否比在难干扰项里更完整。
+分数是 kNN 图的 Jaccard，用部件质心算，不需要主干、不需要文本。
+
+**需要先重抽 `part`**（新版多存了 `cent` 表）：
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- extract.py --dataset cirr --split val --stage part --clean
+```
+
 ## 约定
 
 - 每个脚本都必须有 `--output-root`，默认 `../CIR_data/analysis`，不允许写进 `runs/`；

@@ -65,6 +65,9 @@ def config_of(args, count, raw_config=None):
         config["partition"] = "recursive normalized cut"
         # Record which raw array fed each job. Two splits derived with different layers look
         # identical on disk otherwise, and the mismatch would only show up in the scores.
+        # Listing the arrays makes a changed asset layout loud instead of silently
+        # skipping a file that older runs never produced.
+        config["arrays"] = sorted(assets.shapes_for("part"))
         config["partition_layer"] = "dpatch_mid"
         config["desc_layer"] = f"dpatch_{args.desc_layer}"
     else:
@@ -142,7 +145,7 @@ def parts_of(patch_dino, patch_desc, patch_clip, image_id):
     The partition is then lifted onto the CLIP grid so the pooled tokens stay in the CLIP
     space the text tower is aligned with.
     """
-    tokens, descriptors = [], []
+    tokens, descriptors, centroids = [], [], []
     for group in partition(patch_dino, image_id):
         # Map every DINOv3 grid cell onto a CLIP grid cell by coordinate. Nearest-neighbour
         # resizing would silently drop cells (21 -> 16 is a downsampling) and can leave a thin
@@ -155,7 +158,11 @@ def parts_of(patch_dino, patch_desc, patch_clip, image_id):
         index = torch.unique(clip_rows * CLIP_GRID + clip_cols)
         tokens.append(F.normalize(patch_clip[index].mean(0), dim=-1))
         descriptors.append(F.normalize(patch_desc[group].mean(0), dim=-1))
-    return torch.stack(tokens), torch.stack(descriptors)
+        rows = torch.div(group, DINO_GRID, rounding_mode="floor").float()
+        cols = (group - rows.long() * DINO_GRID).float()
+        centroids.append(torch.stack([rows.mean() / (DINO_GRID - 1),
+                                     cols.mean() / (DINO_GRID - 1)]))
+    return torch.stack(tokens), torch.stack(descriptors), torch.stack(centroids)
 
 
 def prepare(directory, ids, config, args, rank):
@@ -286,11 +293,12 @@ def run_part_stage(args, rank, world):
             else:
                 desc_rows = torch.from_numpy(np.array(desc_patches[offset:stop])).float()
             for i in range(stop - offset):
-                token, desc = parts_of(F.normalize(part_rows[i], dim=-1),
+                token, desc, cent = parts_of(F.normalize(part_rows[i], dim=-1),
                                        F.normalize(desc_rows[i], dim=-1),
                                        F.normalize(clip_rows[i], dim=-1), ids[offset + i])
                 tables["ptok"][offset + i] = token.numpy().astype(np.float16)
                 tables["desc"][offset + i] = desc.numpy().astype(np.float16)
+                tables["cent"][offset + i] = cent.numpy().astype(np.float16)
         for table in tables.values():
             table.flush()
 
