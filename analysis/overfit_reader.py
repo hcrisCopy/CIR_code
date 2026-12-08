@@ -1,19 +1,26 @@
-"""Can the learned reader generalise, or does it only memorise the training set?
+"""Does the learned reader carry information beyond the coarse score, and does it transfer?
 
-Two numbers per check point: AUC on the training queries, and AUC on a disjoint holdout of
-validation queries scored with fresh negatives. The gap is the answer. A module that reaches
-1.0 on 30 training queries and 0.55 on holdout has learned nothing transferable, and more
-training will not fix that.
+Every check point reports five numbers, because a reader AUC on its own cannot be read:
 
-Top-1 is reported next to AUC because it is the quantity the retriever actually needs, and
-its indifference point is 1/(1+negatives) rather than 0.5. The loss is a single listwise
-cross-entropy, so a healthy run starts at log(1+negatives) and only goes down.
+  reader_auc    the module's own ranking quality on 1 target + N negatives
+  coarse_auc    unit(reference) + unit(text) on the *same* candidates -- the control
+  ref_auc       cos(reference, candidate) on the same candidates -- the shortcut baseline
+  top1          share of queries whose best-scoring candidate is the target
+  corr_ref      Pearson correlation between the reader score and ref_auc's score
+
+If corr_ref is high the module has simply re-learned "is it close to the reference", which is
+the shortcut that sank every hand-designed statistic. If coarse_auc is above reader_auc the
+module is actively harmful. Only reader_auc > coarse_auc with moderate corr_ref counts as a
+gain, and only a holdout that follows the training curve tells transfer from memorisation.
+
+The loss is a single listwise cross-entropy, so a healthy run starts at log(1+negatives) and
+only goes down; a loss that sits above that value means something else is dominating.
 
 Negatives come from the shortlist when it exists for the split, otherwise they are mined with
 the same proxy query the shortlist builder uses (unit(reference) + unit(text)).
 
-  python analysis/overfit_reader.py --dataset cirr --queries 200 --steps 400
-  python analysis/overfit_reader.py --dataset cirr --queries 1000 --steps 300 --holdout 200
+  python analysis/overfit_reader.py --dataset fashioniq --queries 2000 --steps 2000 --holdout 400
+  python analysis/overfit_reader.py --dataset cirr --queries 2000 --steps 2000 --holdout 400
 """
 
 import argparse
@@ -42,19 +49,20 @@ def parse_args():
     parser.add_argument("--assets-root", type=Path, default=Path("../CIR_data/assets"))
     parser.add_argument("--shortlist-root", type=Path, default=Path("../CIR_data/shortlists"))
     parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/analysis"))
-    parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
-    parser.add_argument("--queries", type=int, default=200)
-    parser.add_argument("--holdout", type=int, default=0,
+    parser.add_argument("--clip-path", type=Path,
+                        default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
+    parser.add_argument("--queries", type=int, default=2000)
+    parser.add_argument("--holdout", type=int, default=400,
                         help="Validation queries scored at every check point. 0 disables.")
     parser.add_argument("--negatives", type=int, default=8)
-    parser.add_argument("--steps", type=int, default=400)
-    parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--steps", type=int, default=2000)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--warmup", type=int, default=100,
-                        help="Linear warm-up steps; 3e-4 without it destabilises the head.")
+                        help="Linear warm-up steps; a cold 2e-4 on a zero-init head is unstable.")
     parser.add_argument("--dropout", type=float, default=0.0,
                         help="0 for the memorisation test; raise it for real training.")
-    parser.add_argument("--eval-every", type=int, default=50)
+    parser.add_argument("--eval-every", type=int, default=400)
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
@@ -62,6 +70,13 @@ def parse_args():
 def top1(table):
     """Share of queries whose best-scoring candidate is the target (column 0)."""
     return float((table.argmax(-1) == 0).float().mean())
+
+
+def correlation(left, right):
+    """Pearson correlation between two score tables, flattened."""
+    a = left.reshape(-1) - left.mean()
+    b = right.reshape(-1) - right.mean()
+    return float((a @ b) / (a.norm() * b.norm()).clamp_min(1e-8))
 
 
 class PatchBank:
@@ -79,6 +94,20 @@ class PatchBank:
     def __call__(self, names):
         rows = [self.row[name] for name in names]
         return torch.from_numpy(np.stack([self.tokens[r] for r in rows]).astype("float32"))
+
+
+class CoarseBank:
+    """Frozen CLIP global vectors, used for the two control scores."""
+
+    def __init__(self, root, dataset, split):
+        directory = assets.split_dir(root, dataset, "global", split)
+        ids = assets.read_index(directory)
+        self.row = assets.row_of(ids)
+        vectors = assets.open_rows(directory, "global", len(ids))[...].astype("float32")
+        self.vectors = F.normalize(torch.from_numpy(np.array(vectors)), dim=-1)
+
+    def __call__(self, names):
+        return self.vectors[[self.row[name] for name in names]]
 
 
 def mine(queries, pooled, galleries, position, vectors, row, count):
@@ -115,22 +144,24 @@ def prepare(args, split, count, tower, device):
             known = {row["key"]: row for row in json.load(handle)["queries"]}
         keep = [i for i, query in enumerate(queries) if query.key in known]
         queries = [queries[i] for i in keep]
-        words, masks = [words[i] for i in keep], [masks[i] for i in keep]
+        words = [words[i] for i in keep]
+        masks = [masks[i] for i in keep]
+        pooled = [pooled[i] for i in keep]
         rows, source = [known[query.key] for query in queries], "shortlist"
     else:
         directory = assets.split_dir(args.assets_root, args.dataset, "global", split)
         ids = assets.read_index(directory)
         row = assets.row_of(ids)
-        vectors = F.normalize(torch.from_numpy(
-            assets.open_rows(directory, "global", len(ids))[...].astype("float32")), dim=-1)
+        vectors = F.normalize(torch.from_numpy(np.array(
+            assets.open_rows(directory, "global", len(ids))[...].astype("float32"))), dim=-1)
         position = {category: {name: i for i, name in enumerate(names)}
                     for category, names in bench.galleries.items()}
         rows = mine(queries, pooled, bench.galleries, position, vectors, row, args.negatives)
         source = "mined"
 
-    items = [{**row, "caption": query.caption,
+    items = [{**row, "caption": query.caption, "pooled": pooled[i],
               "negatives": row["negatives"][:args.negatives]}
-             for row, query in zip(rows, queries)]
+             for i, (row, query) in enumerate(zip(rows, queries))]
     keep = [i for i, item in enumerate(items) if len(item["negatives"]) >= 2]
     items = [items[i] for i in keep]
     words, masks = [words[i] for i in keep], [masks[i] for i in keep]
@@ -150,25 +181,49 @@ def collate(words, masks, indices):
     return padded, mask
 
 
-def scores_for(reader, bank, words, masks, items, batch_size, device):
+def scores_for(reader, patches, coarse, words, masks, items, batch_size, device):
+    """Reader score plus two control scores on exactly the same candidate set."""
     reader.eval()
-    output = []
+    reader_out, coarse_out, ref_out = [], [], []
     with torch.no_grad():
         for start in range(0, len(items), batch_size):
             block = items[start:start + batch_size]
-            reference = bank([item["reference"] for item in block]).to(device)
-            candidate = torch.stack([bank([item["positive"], *item["negatives"]])
-                                     for item in block]).to(device)
-            word, mask = collate(words, masks, list(range(start, start + len(block))))
-            output.append(reader(reference, candidate, word.to(device), mask.to(device)).cpu())
+            picks = list(range(start, start + len(block)))
+            reference = patches([item["reference"] for item in block]).to(device)
+            names = [[item["positive"], *item["negatives"]] for item in block]
+            candidate = torch.stack([patches(row) for row in names]).to(device)
+            word, mask = collate(words, masks, picks)
+            reader_out.append(reader(reference, candidate, word.to(device),
+                                     mask.to(device)).cpu())
+
+            # Controls: the same candidates, scored without the module.
+            ref_vector = coarse([item["reference"] for item in block]).to(device)
+            cand_vector = torch.stack([coarse(row) for row in names]).to(device)
+            pooled = torch.stack([item["pooled"] for item in block]).to(device)
+            proxy = F.normalize(ref_vector + pooled, dim=-1)
+            coarse_out.append((cand_vector @ proxy[..., None]).squeeze(-1).cpu())
+            ref_out.append((cand_vector @ ref_vector[..., None]).squeeze(-1).cpu())
     reader.train()
-    return torch.cat(output, 0)
+    return torch.cat(reader_out), torch.cat(coarse_out), torch.cat(ref_out)
 
 
 def register(table, negatives):
     values = table.numpy().reshape(-1)
     labels = np.array([1] + [0] * negatives, dtype=bool)
     return auc(values, np.repeat(labels[None], len(table), axis=0).reshape(-1))
+
+
+def evaluate(reader, patches, coarse, part, negatives, batch_size, device):
+    """Reader, coarse and reference-only metrics on one (items, words, masks) triple."""
+    items, words, masks = part
+    table, coarse_table, ref_table = scores_for(reader, patches, coarse, words, masks,
+                                                items, batch_size, device)
+    return {"auc": register(table, negatives),
+            "coarse": register(coarse_table, negatives),
+            "refonly": register(ref_table, negatives),
+            "top1": top1(table),
+            "coarse_top1": top1(coarse_table),
+            "corr_ref": correlation(table, ref_table)}
 
 
 def main():
@@ -180,10 +235,16 @@ def main():
     items, words, masks, source = prepare(args, "train", args.queries, tower, device)
     holdout = prepare(args, "val", args.holdout, tower, device) if args.holdout > 0 else None
     print(f"Reader | {args.dataset} | train {len(items)} queries | negatives from {source} | "
-          f"holdout {len(holdout[0]) if holdout else 0}", flush=True)
+          f"holdout {len(holdout[0]) if holdout else 0} | "
+          f"log(1+neg) = {np.log1p(args.negatives):.3f}", flush=True)
 
     train_bank = PatchBank(args.assets_root, args.dataset, "train")
-    holdout_bank = PatchBank(args.assets_root, args.dataset, "val") if holdout else None
+    train_coarse = CoarseBank(args.assets_root, args.dataset, "train")
+    holdout_bank = holdout_coarse = None
+    if holdout:
+        holdout_bank = PatchBank(args.assets_root, args.dataset, "val")
+        holdout_coarse = CoarseBank(args.assets_root, args.dataset, "val")
+
     reader = CoReader(dropout=args.dropout).to(device)
     # Decay only matrices. The learnable queries and every bias / norm scale are excluded:
     # decaying the queries pulls them to zero, which quietly disables the mechanism.
@@ -195,7 +256,7 @@ def main():
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda step: min(1.0, (step + 1) / warmup))
 
-    history, best = [], 0.0
+    history, best_train, best_holdout = [], 0.0, 0.0
     pointer = 0
     for step in range(args.steps):
         indices = [(pointer + i) % len(items) for i in range(args.batch_size)]
@@ -215,32 +276,32 @@ def main():
         if (step + 1) % 20 == 0:
             print(f"step {step + 1} | loss {loss.item():.4f}", flush=True)
         if (step + 1) % args.eval_every == 0 or step == args.steps - 1:
-            train_table = scores_for(reader, train_bank, words, masks, items,
-                                     args.batch_size, device)
-            train_auc = register(train_table, args.negatives)
-            train_top1 = top1(train_table)
-            held = held_top1 = None
+            train_stats = evaluate(reader, train_bank, train_coarse,
+                                   (items, words, masks), args.negatives,
+                                   args.batch_size, device)
+            held = None
             if holdout:
-                holdout_table = scores_for(reader, holdout_bank, holdout[1], holdout[2],
-                                           holdout[0], args.batch_size, device)
-                held = register(holdout_table, args.negatives)
-                held_top1 = top1(holdout_table)
-            best = max(best, train_auc if held is None else held)
+                held = evaluate(reader, holdout_bank, holdout_coarse, holdout,
+                                args.negatives, args.batch_size, device)
+            best_train = max(best_train, train_stats["auc"])
+            best_holdout = max(best_holdout, held["auc"] if held else 0.0)
             history.append({"step": step + 1, "loss": round(loss.item(), 4),
-                            "train_auc": round(train_auc, 4), "train_top1": round(train_top1, 4),
-                            "holdout_auc": None if held is None else round(held, 4),
-                            "holdout_top1": None if held_top1 is None else round(held_top1, 4)})
-            print(f"step {step + 1} | loss {loss.item():.4f} | train AUC {train_auc:.4f} "
-                  f"top1 {train_top1:.3f}"
-                  + (f" | holdout AUC {held:.4f} top1 {held_top1:.3f}"
-                     if held is not None else ""), flush=True)
+                            "train": train_stats, "holdout": held})
+            print(f"step {step + 1} | loss {loss.item():.4f} "
+                  f"| train reader {train_stats['auc']:.4f} coarse {train_stats['coarse']:.4f} "
+                  f"ref {train_stats['refonly']:.4f} top1 {train_stats['top1']:.3f} "
+                  f"corr {train_stats['corr_ref']:.2f}"
+                  + (f" | holdout reader {held['auc']:.4f} coarse {held['coarse']:.4f} "
+                     f"ref {held['refonly']:.4f} top1 {held['top1']:.3f} "
+                     f"corr {held['corr_ref']:.2f}" if held else ""), flush=True)
 
     output = Path(args.output_root) / "overfit_reader" / args.dataset
     output.mkdir(parents=True, exist_ok=True)
     summary = {"dataset": args.dataset, "queries": len(items), "negatives": args.negatives,
                "negatives_from": source, "steps": args.steps,
                "holdout": len(holdout[0]) if holdout else 0,
-               "best": round(best, 4), "history": history}
+               "best_train": round(best_train, 4), "best_holdout": round(best_holdout, 4),
+               "history": history}
     with (output / "summary.json").open("w", encoding="utf-8") as handle:
         json.dump(summary, handle, ensure_ascii=False, indent=2)
     print(json.dumps({k: v for k, v in summary.items() if k != "history"}, indent=2), flush=True)
@@ -249,20 +310,28 @@ def main():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    figure, axis = plt.subplots(1, 2, figsize=(8.6, 3.2))
-    axis[0].plot([row["step"] for row in history], [row["loss"] for row in history], marker="o")
+    figure, axis = plt.subplots(1, 2, figsize=(9.4, 3.2))
+    steps = [row["step"] for row in history]
+    axis[0].plot(steps, [row["loss"] for row in history], marker="o")
+    axis[0].axhline(np.log1p(args.negatives), color="grey", ls="--", lw=1)
     axis[0].set_xlabel("step")
     axis[0].set_ylabel("loss")
+    axis[0].set_title("listwise CE (dashed = log 1+n)")
     axis[0].grid(alpha=0.3)
-    axis[1].plot([row["step"] for row in history], [row["train_auc"] for row in history],
-                 marker="s", label="train")
+
+    axis[1].plot(steps, [row["train"]["auc"] for row in history], marker="s",
+                 label="train reader")
+    axis[1].plot(steps, [row["train"]["coarse"] for row in history], ls=":", color="tab:grey",
+                 label="train coarse")
     if holdout:
-        axis[1].plot([row["step"] for row in history], [row["holdout_auc"] for row in history],
-                     marker="^", label="holdout")
+        axis[1].plot(steps, [row["holdout"]["auc"] for row in history], marker="^",
+                     label="holdout reader")
+        axis[1].plot(steps, [row["holdout"]["coarse"] for row in history], ls=":",
+                     color="black", label="holdout coarse")
     axis[1].axhline(0.5, color="grey", ls="--", lw=1)
     axis[1].set_xlabel("step")
     axis[1].set_ylabel("AUC")
-    axis[1].legend()
+    axis[1].legend(fontsize=7)
     axis[1].grid(alpha=0.3)
     figure.tight_layout()
     figure.savefig(output / "overfit.png", dpi=140)
