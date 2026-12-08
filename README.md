@@ -174,81 +174,123 @@ python -m torch.distributed.run --standalone --nproc_per_node=1 -- extract.py --
 
 中断后重跑同一条命令即可续上（按 512 张一块记完成标记）；改了抽取参数会直接报错，要求加 `--clean`（只清该 stage 该 split 的目录）。
 
-### 第 2 步：先探针，再训练
+### 第 2 步：探针（决定方法成不成立，别跳过）
 
-这一步决定方法成不成立，别跳过。它只读 `part` 和 `global` 资产，不加载主干、不训练：
+都只读资产、不训练。产物在 `../CIR_data/analysis/`，与主实验分开。
+
+部件级变化量（判据：`auc.keep ≥ 0.65`、`change_rank` 前 3 维 `≥ 0.60`）：
 
 ```bash
 python analysis/probe_edit.py --dataset fashioniq --split val --queries 200 --distractors 8
+python analysis/probe_edit.py --dataset fashioniq --split val --queries 200 --distractors 8 --mining similar
 python analysis/probe_edit.py --dataset cirr --split val --queries 200 --distractors 8
+python analysis/probe_edit.py --dataset cirr --split val --queries 200 --distractors 8 --mining similar
 ```
 
-产物 `../CIR_data/analysis/probe_edit/<dataset>/<split>/`：`report.json` 与 `probe.png`。两个判据：
+文本条件化重排（判据：`route` 必须同时高于 `maxsim` 与 `noroute`，且高于 `proxy` 至少 0.03）：
 
-- `auc.keep`（部件存活率区分 target 与干扰项）**≥ 0.65** 才做；
-- `change_rank.cumulative_explained[2]`（目标侧变化前 3 维解释的方差）**≥ 0.60** 才保留传导模块。
+```bash
+python analysis/probe_rerank.py --dataset fashioniq --split val --mining similar
+python analysis/probe_rerank.py --dataset fashioniq --split val --mining random
+python analysis/probe_rerank.py --dataset cirr --split val --mining similar
+python analysis/probe_rerank.py --dataset cirr --split val --mining random
+```
 
-任一不达标：AUC 不够就关掉精排，传导不够就删掉 `M`（`--propagation off` 就是那个基线）。
+patch 级内点统计（判据：`keep_0.2` 的 AUC ≥ 0.70，且 `self_keep_0.2 ≈ 1.0` 说明机制没坏）：
+
+```bash
+python analysis/probe_dense.py --dataset fashioniq --split val --space dino --mining similar
+python analysis/probe_dense.py --dataset fashioniq --split val --space clip --mining similar
+python analysis/probe_dense.py --dataset cirr --split val --space dino --mining similar
+python analysis/probe_dense.py --dataset cirr --split val --space clip --mining similar
+```
+
+部件邻接（"序"而不是"距离"，需要 `cent` 表，见下）：
+
+```bash
+python analysis/probe_adjacency.py --dataset fashioniq --split val --mining similar
+python analysis/probe_adjacency.py --dataset cirr --split val --mining similar
+```
+
+可学读出模块的过拟合测试（判据：训练 AUC ≥ 0.90 才值得上全量）：
+
+```bash
+python analysis/overfit_reader.py --dataset fashioniq --queries 200 --steps 400
+python analysis/overfit_reader.py --dataset cirr --queries 200 --steps 400
+```
+
+`probe_adjacency.py` 需要部件质心表。旧版 `part` 没有，要重抽一次（只 val 两个 split 约十分钟）：
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- extract.py --dataset fashioniq --split val --stage part --clean
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- extract.py --dataset cirr --split val --stage part --clean
+```
 
 ### 第 3 步：挖训练短名单
-
-短名单只决定训练时每条查询看哪些负例，跟抽特征无关——放在抽完之后，随时可以重建。
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- shortlist.py --dataset fashioniq --negatives 16
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- shortlist.py --dataset cirr --negatives 16
 ```
 
-产物 `../CIR_data/shortlists/<dataset>/train.json`：每条查询一条正例 + 16 个用 `unit(参考图)+unit(文本)` 挖出来的难负例。
+产物 `../CIR_data/shortlists/<dataset>/train.json`。
 
 ### 第 4 步：训练
 
-只训文本塔 + 组合器 + 幅度头 + 编辑预测器，视觉塔和 DINOv3 全冻结，图库特征全缓存。四个损失：短名单 listwise（粗排+精排一起回传）、全类目图库 InfoNCE（保召回）、budget 回归、propagation 回归——后两个用目标图的**实测**逐部件变化量当标签，零标注。
+先冒烟（1 轮、256 条），确认链路通再放全量：
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- train_method.py --dataset fashioniq --run smoke --epochs 1 --batch-size 4 --limit 256
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- train_method.py --dataset cirr --run smoke --epochs 1 --batch-size 4 --limit 256
+```
+
+正式训练：
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- train_method.py --dataset fashioniq --run ours --trainable text --epochs 10 --batch-size 16
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- train_method.py --dataset cirr --run ours --trainable text --epochs 10 --batch-size 16
 ```
 
-产物 `../CIR_data/runs/<dataset>/ours/train/last.pt` 与 `loss.png`（四个损失的曲线）。中断重跑从 `last.pt` 续；`--trainable heads` 只训小头，是冻结文本塔的基线。
+产物 `../CIR_data/runs/<dataset>/ours/train/last.pt` 与 `loss.png`。
 
 ### 第 5 步：评测
 
-零-shot 基线走同一个评测函数，只是不用 checkpoint、只做一次内积：
+**每个 ablation 都要给自己的 `--tag`**，否则会覆盖 `ours` 的产物。
+
+零-shot 基线（不加载 checkpoint，`--topk` 自动变 1）：
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --baseline add
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --baseline image
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --baseline text
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset cirr --split val --baseline add
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset cirr --split test1 --baseline add
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset cirr --split test1 --baseline image
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset cirr --split test1 --baseline text
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --baseline add --baseline-scale 0.5
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --baseline add --baseline-scale 2.0
 ```
-
-`add` 是 `unit(x_r + e_t)`（CLIP4Cir 加性假设），`image` 是只用参考图（捷径上界），`text` 是只用指令。产物在 `.../eval/clip_baseline-add/` 等目录，与 `ours/` 分开。
 
 主实验：
 
 ```bash
-python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --run ours --topk 100 --rerank-weight 1.0
-python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset cirr --split test1 --run ours --topk 100 --rerank-weight 1.0
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --run ours --tag ours --topk 100 --rerank-weight 1.0
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset cirr --split val --run ours --tag ours --topk 100 --rerank-weight 1.0
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset cirr --split test1 --run ours --tag ours --topk 100 --rerank-weight 1.0
 ```
 
-产物：
+消融阶梯（FashionIQ val；CIRR 把 `--dataset fashioniq --split val` 换成 `--dataset cirr --split test1` 即可）：
 
-- FashionIQ：`../CIR_data/runs/fashioniq/ours/eval/ours/val/all/metrics.json`
-- CIRR：`../CIR_data/runs/cirr/ours/eval/ours/test1/all/` 下的 `recall.json` 与 `recall_subset.json`，按第 1 节评测入口的说明提交官网取分。
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --run ours --tag coarse --topk 1
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --run ours --tag chord --topk 1 --chord-weight 0.5
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --run ours --tag verify --topk 100 --rerank-weight 1.0
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --run ours --tag chord-verify --topk 100 --rerank-weight 1.0 --chord-weight 0.5
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --run ours --tag no-prop --topk 100 --rerank-weight 1.0 --propagation off
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --run ours --tag hard-sinkhorn --topk 100 --rerank-weight 1.0 --assignment hard
+```
 
-**消融全是参数**，不用改代码：
-
-| 想要什么 | 加什么 |
-|---|---|
-| 只有粗排 | `--topk 1` |
-| 精排算但不用 | `--rerank-weight 0` |
-| 关掉传导 | `--propagation off` |
-| 硬 Sinkhorn 代替垃圾箱 | `--assignment hard` |
-| 叠加 PACT 的 Chord 项 | `--chord-weight 0.5` |
-| 冻结文本塔 | `--trainable heads` |
-| 零-shot 基线 | `--baseline add` / `image` / `text` |
-
-`余弦 / +Chord / +Chord+精排` 三行放在一起，就是主表要的那张阶梯。
+产物：`../CIR_data/runs/<dataset>/<run>/eval/<tag>/<split>/all/metrics.json`；CIRR test1 是 `recall.json` 与 `recall_subset.json`，按第 1 节评测入口的说明提交官网取分。
 
 ## COMBINER 官方代码复现
 

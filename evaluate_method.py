@@ -45,6 +45,9 @@ def parse_args():
     parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/runs"))
     parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
     parser.add_argument("--run", default="ours")
+    parser.add_argument("--tag", default="ours",
+                        help="Output subdirectory under eval/. Give each ablation its own tag "
+                             "so runs never overwrite each other.")
     parser.add_argument("--baseline", choices=["none", "add", "text", "image"], default="none",
                         help="Score a zero-shot CLIP query instead of a checkpoint. Same "
                              "ranking code, same masking, same subset metric.")
@@ -209,7 +212,9 @@ def main():
         args.topk = 1
         args.rerank_weight = 0.0
     run_dir = experiment_dir(args)
-    label = "ours" if args.baseline == "none" else f"clip_baseline-{args.baseline}"
+    if args.tag in {"", ".", ".."} or Path(args.tag).name != args.tag:
+        raise ValueError("--tag must be a single directory name")
+    label = args.tag if args.baseline == "none" else f"clip_baseline-{args.baseline}"
     if args.baseline != "none" and args.baseline_scale != 1.0:
         # Sweeping the additive weight must not overwrite the alpha=1 result.
         label = f"{label}-s{args.baseline_scale:g}"
@@ -272,6 +277,7 @@ def main():
                    "query_scope": scope, "queries": len(records), "topk": args.topk,
                    "rerank_weight": args.rerank_weight, "chord_weight": args.chord_weight,
                    "baseline": args.baseline, "baseline_scale": args.baseline_scale,
+                   "tag": args.tag,
                    "assignment": args.assignment, "propagation": args.propagation,
                    "protocol": PROTOCOL, "scope_sha256": scope_signature(bench)}
         if bench.split == "val":
