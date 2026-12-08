@@ -120,6 +120,39 @@ class ClipTower(nn.Module):
 
     # ----------------------------------------------------------------- vision
     @torch.no_grad()
+    @torch.inference_mode()
+    def encode_values(self, images, device):
+        """CLIP patch tokens from the last attention layer's value projection.
+
+        TextRegion (arXiv 2505.23769) builds a region token as sum_i m_i * v_i and shows it stays
+        compatible with the text embedding space; the global [CLS] is an attention-weighted sum of
+        those same values. Pooling `last_hidden_state` instead folds in the post-MLP transform,
+        which is why part tokens built that way sit far from the text space.
+        """
+        pixels = self.processor(images=images, return_tensors="pt")["pixel_values"].to(device)
+        capture = {}
+
+        def hook(module, inputs, output):
+            capture["value"] = output
+
+        try:
+            target = self.model.vision_model.encoder.layers[-1].self_attn.v_proj
+        except AttributeError as error:
+            raise RuntimeError("Cannot find the last vision attention value projection; the "
+                               "transformers layout changed.") from error
+        handle = target.register_forward_hook(hook)
+        try:
+            self.model.vision_model(pixel_values=pixels, return_dict=True)
+        finally:
+            handle.remove()
+        if "value" not in capture:
+            raise RuntimeError("The value projection hook did not fire.")
+        value = capture["value"][:, 1:, :]
+        if value.shape[1] != CLIP_TOKENS:
+            raise ValueError(f"CLIP gave {value.shape[1]} value tokens, spec expects "
+                             f"{CLIP_TOKENS}. Fix spec.CLIP_RESOLUTION and re-extract.")
+        return F.normalize(self.model.visual_projection(value).float(), dim=-1)
+
     def encode_images(self, images, device):
         """Returns pooled [B,CLIP_DIM] (unit) and patch [B,CLIP_TOKENS,CLIP_DIM] (unit)."""
         if self.processor is None:

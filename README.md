@@ -164,7 +164,8 @@ DINOv3 是自定义商用许可，代码要开源就换 DINOv2（`facebook/dinov
 |---|---|---|---|
 | `global` | CLIP 整图向量 1024 + DINOv3 CLS 1024 | 4 KB | 是 |
 | `raw` | CLIP 末层 patch 256×1024 + DINOv3 patch（第 18 层、末层）441×1024 | 2.5 MB | 是 |
-| `part` | 8 个部件 token（8×1024）+ 8 个部件描述子（8×1024） | 32 KB | **否**，纯 CPU 派生 |
+| `value` | CLIP 最后一层注意力的 **value** 投影（256×1024），不是 `last_hidden_state` | 0.5 MB | 是（只跑 CLIP 塔） |
+| `part` | 8 个部件 token（8×1024）+ 8 个部件描述子（8×1024）+ 质心 | 32 KB | **否**，纯 CPU 派生 |
 
 `part` 从 `raw` 算出来，不跑 backbone，所以换切法只是几分钟的 CPU 重算。全量抽约 200 G（FashionIQ train 的 raw 约 115 G、val 约 22 G，CIRR 三个 split 合计约 60 G）。
 
@@ -176,6 +177,7 @@ python -m torch.distributed.run --standalone --nproc_per_node=1 -- extract.py --
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- extract.py --dataset fashioniq --split train --stage part
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- extract.py --dataset fashioniq --split val --stage global
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- extract.py --dataset fashioniq --split val --stage raw
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- extract.py --dataset fashioniq --split val --stage value
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- extract.py --dataset fashioniq --split val --stage part
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- extract.py --dataset cirr --split train --stage global
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- extract.py --dataset cirr --split train --stage raw

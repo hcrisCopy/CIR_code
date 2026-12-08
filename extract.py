@@ -7,6 +7,9 @@ Three stages. They differ a lot in disk and compute, so they are separate comman
   --stage raw      CLIP last-layer patch tokens (256x1024) and DINOv3 patch tokens at depth 18
                    and at the last layer (441x1024 each).                     2.3 MB/image, GPU.
                    Kept so the part stage never has to touch a backbone again.
+  --stage value    CLIP patch tokens taken from the last attention layer's value projection
+                   (256x1024). 0.5 MB/image, GPU. Only the CLIP tower runs, so it is about
+                   twice as fast as `raw`, and it never touches the existing raw directory.
   --stage part     8 part tokens (8x1024, CLIP patches pooled inside each part) and
                    8 part descriptors (8x1024, DINOv3 depth-18 space).      32 KB/image, CPU.
                    Derived from `raw` with the same ids; run `--stage raw` first.
@@ -70,6 +73,9 @@ def config_of(args, count, raw_config=None):
         config["arrays"] = sorted(assets.shapes_for("part"))
         config["partition_layer"] = "dpatch_mid"
         config["desc_layer"] = f"dpatch_{args.desc_layer}"
+    elif args.stage == "value":
+        config["clip"] = args.clip_path.name
+        config["tensor"] = "last attention value projection"
     else:
         config["clip"] = args.clip_path.name
         config["dino"] = args.dino_path.name
@@ -217,7 +223,8 @@ def run_backbone_stage(args, rank, world, device):
         raise ValueError(f"{args.clip_path} projects to {clip.dim}d but spec.CLIP_DIM is {CLIP_DIM}. "
                          "Change spec.CLIP_DIM (and spec.CLIP_RESOLUTION if needed) and re-extract "
                          "every stage with --clean.")
-    dino = DinoTower(args.dino_path).to(device).eval()
+    # The value stage only needs the CLIP tower; skipping DINOv3 halves its cost.
+    dino = None if args.stage == "value" else DinoTower(args.dino_path).to(device).eval()
     if rank == 0:
         print(f"Backbones | CLIP -> {clip.dim}d | DINOv3 {dino.dim}d, "
               f"1 CLS + {dino.registers} registers | CLIP {CLIP_TOKENS} patches, "
@@ -232,8 +239,11 @@ def run_backbone_stage(args, rank, world, device):
         for offset in range(start, end, args.batch_size):
             names = ids[offset:min(offset + args.batch_size, end)]
             images = [Image.open(bench.image_paths[name]).convert("RGB") for name in names]
-            pooled, cpatch = clip.encode_images(images, device)
-            cls, mid, last = dino.encode(images, device, need_parts=args.stage == "raw")
+            if args.stage == "value":
+                cvalue = clip.encode_values(images, device)
+            else:
+                pooled, cpatch = clip.encode_images(images, device)
+                cls, mid, last = dino.encode(images, device, need_parts=args.stage == "raw")
             del images
             rows = slice(offset, offset + len(names))
             # Each stage owns its own tables; writing one that this stage does not declare
@@ -241,6 +251,8 @@ def run_backbone_stage(args, rank, world, device):
             if args.stage == "global":
                 tables["global"][rows] = host(pooled)
                 tables["cls"][rows] = host(cls)
+            elif args.stage == "value":
+                tables["cvalue"][rows] = host(cvalue)
             else:
                 tables["cpatch"][rows] = host(cpatch)
                 tables["dpatch_mid"][rows] = host(mid)
@@ -315,7 +327,7 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr"])
     parser.add_argument("--split", required=True, choices=["train", "val", "test1"])
-    parser.add_argument("--stage", required=True, choices=["global", "raw", "part"])
+    parser.add_argument("--stage", required=True, choices=["global", "raw", "value", "part"])
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     parser.add_argument("--assets-root", type=Path, default=assets.DEFAULT_ASSETS)
     parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
