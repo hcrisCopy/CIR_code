@@ -210,6 +210,10 @@ def run_backbone_stage(args, rank, world, device):
 
     @torch.inference_mode()
     def handle(start, end):
+        def host(tensor):
+            """Asset tables are host memmaps; both towers answer on the GPU."""
+            return tensor.cpu().numpy().astype(np.float16)
+
         for offset in range(start, end, args.batch_size):
             names = ids[offset:min(offset + args.batch_size, end)]
             images = [Image.open(bench.image_paths[name]).convert("RGB") for name in names]
@@ -217,12 +221,12 @@ def run_backbone_stage(args, rank, world, device):
             cls, mid, last = dino.encode(images, device, need_parts=args.stage == "raw")
             del images
             rows = slice(offset, offset + len(names))
-            tables["global"][rows] = pooled.numpy().astype(np.float16)
-            tables["cls"][rows] = cls.numpy().astype(np.float16)
+            tables["global"][rows] = host(pooled)
+            tables["cls"][rows] = host(cls)
             if args.stage == "raw":
-                tables["cpatch"][rows] = cpatch.numpy().astype(np.float16)
-                tables["dpatch_mid"][rows] = mid.numpy().astype(np.float16)
-                tables["dpatch_last"][rows] = last.numpy().astype(np.float16)
+                tables["cpatch"][rows] = host(cpatch)
+                tables["dpatch_mid"][rows] = host(mid)
+                tables["dpatch_last"][rows] = host(last)
         for table in tables.values():
             table.flush()
 
