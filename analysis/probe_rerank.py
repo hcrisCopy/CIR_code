@@ -95,7 +95,7 @@ def main():
             attribute = attribute.softmax(-1) * mask[i][:, None]                 # [T,K]
             attribute = attribute / attribute.sum().clamp_min(1e-6)
 
-            cost = 1.0 - torch.einsum("kd,ckd->ckm", reference_parts, candidate_desc)
+            cost = 1.0 - torch.einsum("kd,cmd->ckm", reference_parts, candidate_desc)
             pi = assignment(cost, args.assignment, bin_cost=args.bin_cost)
             routed = torch.einsum("ckm,ckd->ckd", pi[..., :-1], candidate_tokens)
 
