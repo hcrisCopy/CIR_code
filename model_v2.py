@@ -134,14 +134,16 @@ class BoundedDinoAdapter(nn.Module):
 class SymVisualEncoder(nn.Module):
     """Shared visual prototype encoder consuming cached CLIP global + cpatch + cvalue (+ DINOv3)."""
 
-    def __init__(self, dim=CLIP_DIM, p_glob=4, q_patch=4, q_val=4, dropout=0.3,
-                 use_dino_proto=False, dino_alpha_max=0.15):
+    def __init__(self, dim=CLIP_DIM, p_glob=4, q_patch=4, q_val=4, dropout=0.5,
+                 patch_drop=0.4, feat_noise=0.02, use_dino_proto=False, dino_alpha_max=0.15):
         super().__init__()
         self.dim = dim
         self.p_glob = p_glob
         self.q_patch = q_patch
         self.q_val = q_val
         self.num_proto = p_glob + q_patch + q_val
+        self.patch_drop = float(patch_drop)
+        self.feat_noise = float(feat_noise)
 
         # Distinct learned views of global CLS (avoids COMBINER's degenerate 1-token softmax copy).
         self.glob_norm = nn.LayerNorm(dim)
@@ -172,22 +174,45 @@ class SymVisualEncoder(nn.Module):
             if use_dino_proto else None
         )
 
+    def _jitter(self, x):
+        if self.training and self.feat_noise > 0.0:
+            noise = torch.randn_like(x) * self.feat_noise
+            return F.normalize((x.float() + noise.float()), dim=-1).to(x.dtype)
+        return x
+
+    def _patch_keep_mask(self, b, n_tok, device):
+        if not self.training or self.patch_drop <= 0.0:
+            return None
+        keep = torch.rand(b, n_tok, device=device) >= self.patch_drop
+        # Guarantee every image keeps at least one patch token.
+        empty = ~keep.any(dim=-1)
+        if empty.any():
+            keep[empty, 0] = True
+        return keep
+
     def forward(self, clip_global, clip_patch, clip_value, dino_cls=None, dino_modes=None):
-        b = clip_global.shape[0]
+        b, n_tok, _ = clip_patch.shape
+        clip_global = self._jitter(clip_global)
+        clip_patch = self._jitter(clip_patch)
+        clip_value = self._jitter(clip_value)
+        keep_mask = self._patch_keep_mask(b, n_tok, clip_patch.device)
+
         g_delta = self.glob_views(self.glob_norm(clip_global)).view(b, self.p_glob, self.dim)
         f_glob = F.normalize(clip_global.unsqueeze(1) + 0.25 * torch.tanh(g_delta), dim=-1)
 
         p_in = F.normalize(clip_patch + 0.25 * torch.tanh(self.patch_proj(self.patch_norm(clip_patch))), dim=-1)
-        f_patch = F.normalize(self.patch_saa(p_in), dim=-1)
+        f_patch = F.normalize(self.patch_saa(p_in, valid_mask=keep_mask), dim=-1)
 
         v_in = F.normalize(clip_value + 0.25 * torch.tanh(self.val_proj(self.val_norm(clip_value))), dim=-1)
-        f_val = F.normalize(self.val_saa(v_in), dim=-1)
+        f_val = F.normalize(self.val_saa(v_in, valid_mask=keep_mask), dim=-1)
 
         f_vis = torch.cat([f_glob, f_patch, f_val], dim=1)  # [B, U, D], all unit-scaled
         if self.dino_adapter is not None:
             if dino_cls is None or dino_modes is None:
                 raise ValueError("dino_proto is enabled, so dino_cls and dino_modes must be provided.")
-            f_vis = F.normalize(self.dino_adapter(f_vis, dino_cls, dino_modes), dim=-1)
+            f_vis = F.normalize(
+                self.dino_adapter(f_vis, self._jitter(dino_cls), self._jitter(dino_modes)), dim=-1
+            )
         return f_vis
 
 
@@ -259,12 +284,12 @@ class SymmetricComposer(nn.Module):
             nn.Sigmoid(),
         )
 
-        # Learnable global residual anchor keeps step-0 geometry aligned with pretrained CLIP.
-        self.skip_logit = nn.Parameter(torch.tensor(0.0))  # maps to ~0.75 in [0.1, 1.5]
+        # Learnable global residual anchor keeps gallery firmly anchored on CLIP hypersphere.
+        self.skip_logit = nn.Parameter(torch.tensor(0.0))  # maps to 1.3 in [0.6, 2.0]
 
     @property
     def skip_weight(self):
-        return 0.1 + 1.4 * torch.sigmoid(self.skip_logit)
+        return 0.6 + 1.4 * torch.sigmoid(self.skip_logit)
 
     def _compose_saa(self, pair_tokens):
         h = torch.tanh(self.compose_saa1(pair_tokens))
@@ -314,14 +339,16 @@ class StaticHubScorer(nn.Module):
 class CIRModelV2(nn.Module):
     """Full CIR V2 model with clean per-variant module construction (DDP-safe)."""
 
-    def __init__(self, clip_tower, variant="v2_base", dropout=0.3,
-                 kl_temp=0.1, kl_weight=0.5, dino_kl_weight=0.35,
+    def __init__(self, clip_tower, variant="v2_base", dropout=0.5,
+                 patch_drop=0.4, feat_noise=0.02, label_smoothing=0.05,
+                 kl_temp=0.1, kl_weight=1.0, dino_kl_weight=0.35,
                  dino_alpha_max=0.15, hub_gamma_max=0.15, phi_weight=0.2, phi_temp=10.0):
         super().__init__()
         if variant not in VARIANT_CONFIG:
             raise ValueError(f"Unknown variant {variant!r}; choose from {sorted(VARIANT_CONFIG)}.")
         self.variant = variant
         self.flags = dict(VARIANT_CONFIG[variant])
+        self.label_smoothing = float(label_smoothing)
         self.kl_temp = float(kl_temp)
         self.kl_weight = float(kl_weight)
         self.dino_kl_weight = float(dino_kl_weight) if self.flags["dual_kl"] else 0.0
@@ -334,6 +361,7 @@ class CIRModelV2(nn.Module):
 
         self.visual = SymVisualEncoder(
             dim=CLIP_DIM, p_glob=4, q_patch=4, q_val=4, dropout=dropout,
+            patch_drop=patch_drop, feat_noise=feat_noise,
             use_dino_proto=self.flags["dino_proto"], dino_alpha_max=dino_alpha_max,
         )
         self.text_enc = TextPrototypeEncoder(dim=CLIP_DIM, p_glob=4, q_word=8, dropout=dropout)
@@ -440,7 +468,7 @@ class CIRModelV2(nn.Module):
 
         logits = torch.cat([sim_qt, sim_qr], dim=1) * self.scale.float()
         labels = torch.arange(b, device=device)
-        loss_nce = F.cross_entropy(logits, labels)
+        loss_nce = F.cross_entropy(logits, labels, label_smoothing=self.label_smoothing)
 
         loss_kl = self._soft_kl_loss(q_vec, v_tgt, tgt_proto, batch.get("tgt_dino_cls"))
         total = loss_nce + self.kl_weight * loss_kl

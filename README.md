@@ -82,34 +82,39 @@ Pass `--limit 256 --val-limit 256 --epochs 2` for quick debug; omit `--clean` to
 
 ```bash
 # FashionIQ (step 1: verify strong base; step 2: full ours)
-python train_v2.py --dataset fashioniq --variant v2_base --run fiq-v2-base \
-  --epochs 15 --batch-size 64 --text-lr 1.5e-5 --head-lr 1e-4 --dropout 0.3 \
-  --kl-weight 0.5 --wrf-rho 0.01 --warmup-epochs 2 --limit 0 --val-limit 0
+python train_v2.py --dataset fashioniq --variant v2_base --run fiq-v2-base-reg \
+  --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
+  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.02 --label-smoothing 0.05 \
+  --kl-weight 1.0 --wrf-rho 0.03 --warmup-epochs 1 --limit 0 --val-limit 0
 
-python train_v2.py --dataset fashioniq --variant v2_ours --run fiq-v2-ours \
-  --epochs 15 --batch-size 64 --text-lr 1.5e-5 --head-lr 1e-4 --dropout 0.3 \
-  --kl-weight 0.5 --dino-kl-weight 0.35 --dino-alpha-max 0.15 --hub-gamma-max 0.15 \
-  --phi-weight 0.2 --wrf-rho 0.01 --warmup-epochs 2 --limit 0 --val-limit 0
+python train_v2.py --dataset fashioniq --variant v2_ours --run fiq-v2-ours-reg \
+  --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
+  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.02 --label-smoothing 0.05 \
+  --kl-weight 1.0 --dino-kl-weight 0.35 --dino-alpha-max 0.15 --hub-gamma-max 0.15 \
+  --phi-weight 0.2 --wrf-rho 0.03 --warmup-epochs 1 --limit 0 --val-limit 0
 
 # CIRR
-python train_v2.py --dataset cirr --variant v2_base --run cirr-v2-base \
-  --epochs 15 --batch-size 64 --text-lr 1.5e-5 --head-lr 1e-4 --dropout 0.3 \
-  --kl-weight 0.5 --wrf-rho 0.01 --warmup-epochs 2 --limit 0 --val-limit 0
+python train_v2.py --dataset cirr --variant v2_base --run cirr-v2-base-reg \
+  --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
+  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.02 --label-smoothing 0.05 \
+  --kl-weight 1.0 --wrf-rho 0.03 --warmup-epochs 1 --limit 0 --val-limit 0
 
-python train_v2.py --dataset cirr --variant v2_ours --run cirr-v2-ours \
-  --epochs 15 --batch-size 64 --text-lr 1.5e-5 --head-lr 1e-4 --dropout 0.3 \
-  --kl-weight 0.5 --dino-kl-weight 0.35 --dino-alpha-max 0.15 --hub-gamma-max 0.15 \
-  --phi-weight 0.2 --wrf-rho 0.01 --warmup-epochs 2 --limit 0 --val-limit 0
+python train_v2.py --dataset cirr --variant v2_ours --run cirr-v2-ours-reg \
+  --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
+  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.02 --label-smoothing 0.05 \
+  --kl-weight 1.0 --dino-kl-weight 0.35 --dino-alpha-max 0.15 --hub-gamma-max 0.15 \
+  --phi-weight 0.2 --wrf-rho 0.03 --warmup-epochs 1 --limit 0 --val-limit 0
 ```
 
 ### Single-Node 8-GPU DDP (identical logic; change `8` to `1` for 1-GPU debug)
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train_v2.py \
-  --dataset fashioniq --variant v2_ours --run fiq-v2-ours \
-  --epochs 15 --batch-size 64 --text-lr 1.5e-5 --head-lr 1e-4 --dropout 0.3 \
-  --kl-weight 0.5 --dino-kl-weight 0.35 --dino-alpha-max 0.15 --hub-gamma-max 0.15 \
-  --phi-weight 0.2 --wrf-rho 0.01 --warmup-epochs 2 --limit 0 --val-limit 0
+  --dataset fashioniq --variant v2_ours --run fiq-v2-ours-reg \
+  --epochs 12 --batch-size 64 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
+  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.02 --label-smoothing 0.05 \
+  --kl-weight 1.0 --dino-kl-weight 0.35 --dino-alpha-max 0.15 --hub-gamma-max 0.15 \
+  --phi-weight 0.2 --wrf-rho 0.03 --warmup-epochs 1 --limit 0 --val-limit 0
 ```
 
 ## 5. Formal Evaluation

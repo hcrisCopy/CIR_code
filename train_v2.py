@@ -56,19 +56,24 @@ def parse_args():
     parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr"])
     parser.add_argument("--variant", default="v2_base", choices=sorted(VARIANT_CONFIG))
     parser.add_argument("--run", required=True, help="Experiment run name under runs_v2/<dataset>/.")
-    parser.add_argument("--epochs", type=int, default=15)
-    parser.add_argument("--batch-size", type=int, default=64,
+    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--batch-size", type=int, default=128,
                         help="Per-GPU batch size (matches single-GPU and DDP per-rank batch).")
-    parser.add_argument("--text-lr", type=float, default=1.5e-5,
+    parser.add_argument("--text-lr", type=float, default=3e-6,
                         help="Learning rate for full CLIP text tower.")
     parser.add_argument("--head-lr", type=float, default=1e-4,
                         help="Learning rate for prototype encoder, composer, and adapters.")
-    parser.add_argument("--weight-decay", type=float, default=1e-2)
-    parser.add_argument("--warmup-epochs", type=int, default=2,
-                        help="Linear LR warmup epochs (WRF perturbation also starts after warmup).")
-    parser.add_argument("--dropout", type=float, default=0.3)
+    parser.add_argument("--weight-decay", type=float, default=5e-2)
+    parser.add_argument("--warmup-epochs", type=int, default=1,
+                        help="Linear LR warmup epochs (WRF perturbation starts right after warmup).")
+    parser.add_argument("--dropout", type=float, default=0.5)
+    parser.add_argument("--patch-drop", type=float, default=0.4,
+                        help="Random spatial patch token dropout on cached CLIP patches during training.")
+    parser.add_argument("--feat-noise", type=float, default=0.02,
+                        help="Mild Gaussian jitter on cached visual features during training.")
+    parser.add_argument("--label-smoothing", type=float, default=0.05)
     parser.add_argument("--kl-temp", type=float, default=0.1)
-    parser.add_argument("--kl-weight", type=float, default=0.5)
+    parser.add_argument("--kl-weight", type=float, default=1.0)
     parser.add_argument("--dino-kl-weight", type=float, default=0.35,
                         help="DINOv3 share in dual-space soft KL teacher (used when dual_kl=True).")
     parser.add_argument("--dino-alpha-max", type=float, default=0.15,
@@ -77,7 +82,7 @@ def parse_args():
                         help="Hard upper bound on StaticHubScorer P_perp gate.")
     parser.add_argument("--phi-weight", type=float, default=0.2,
                         help="Weight on displacement alignment loss L_phi (used in v2_ours).")
-    parser.add_argument("--wrf-rho", type=float, default=0.01,
+    parser.add_argument("--wrf-rho", type=float, default=0.03,
                         help="WRF/SAM adversarial weight perturbation radius (0 disables WRF).")
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--basis", choices=["static", "displacement"], default="static")
@@ -224,6 +229,9 @@ def build_meta(args, epoch, best_score):
         "epoch": epoch,
         "best_score": best_score,
         "dropout": args.dropout,
+        "patch_drop": args.patch_drop,
+        "feat_noise": args.feat_noise,
+        "label_smoothing": args.label_smoothing,
         "kl_temp": args.kl_temp,
         "kl_weight": args.kl_weight,
         "dino_kl_weight": args.dino_kl_weight,
@@ -302,6 +310,9 @@ def main():
                 clip,
                 variant=args.variant,
                 dropout=args.dropout,
+                patch_drop=args.patch_drop,
+                feat_noise=args.feat_noise,
+                label_smoothing=args.label_smoothing,
                 kl_temp=args.kl_temp,
                 kl_weight=args.kl_weight,
                 dino_kl_weight=args.dino_kl_weight,
@@ -344,7 +355,8 @@ def main():
                 print(
                     f"Train CIR V2 | {args.dataset} | variant={args.variant} | "
                     f"queries={len(train_ds)} | bs={args.batch_size}x{world} | epochs={args.epochs} | "
-                    f"text_lr={args.text_lr:g} head_lr={args.head_lr:g} wrf={args.wrf_rho:g} | "
+                    f"text_lr={args.text_lr:g} head_lr={args.head_lr:g} drop={args.dropout:g} "
+                    f"pdrop={args.patch_drop:g} wrf={args.wrf_rho:g} | "
                     f"params: text={n_text/1e6:.1f}M head={n_head/1e6:.2f}M (vision=0M frozen) | {train_dir}",
                     flush=True,
                 )
