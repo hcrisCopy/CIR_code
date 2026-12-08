@@ -157,10 +157,14 @@ class SymVisualEncoder(nn.Module):
 
         self.patch_norm = nn.LayerNorm(dim)
         self.patch_proj = nn.Sequential(nn.Dropout(dropout), nn.Linear(dim, dim))
+        nn.init.zeros_(self.patch_proj[-1].weight)
+        nn.init.zeros_(self.patch_proj[-1].bias)
         self.patch_saa = SAA(dim, q_patch, dropout=dropout)
 
         self.val_norm = nn.LayerNorm(dim)
         self.val_proj = nn.Sequential(nn.Dropout(dropout), nn.Linear(dim, dim))
+        nn.init.zeros_(self.val_proj[-1].weight)
+        nn.init.zeros_(self.val_proj[-1].bias)
         self.val_saa = SAA(dim, q_val, dropout=dropout)
 
         self.dino_adapter = (
@@ -171,19 +175,19 @@ class SymVisualEncoder(nn.Module):
     def forward(self, clip_global, clip_patch, clip_value, dino_cls=None, dino_modes=None):
         b = clip_global.shape[0]
         g_delta = self.glob_views(self.glob_norm(clip_global)).view(b, self.p_glob, self.dim)
-        f_glob = clip_global.unsqueeze(1) + 0.25 * torch.tanh(g_delta)
+        f_glob = F.normalize(clip_global.unsqueeze(1) + 0.25 * torch.tanh(g_delta), dim=-1)
 
-        p_in = clip_patch + self.patch_proj(self.patch_norm(clip_patch))
-        f_patch = self.patch_saa(p_in)
+        p_in = F.normalize(clip_patch + 0.25 * torch.tanh(self.patch_proj(self.patch_norm(clip_patch))), dim=-1)
+        f_patch = F.normalize(self.patch_saa(p_in), dim=-1)
 
-        v_in = clip_value + self.val_proj(self.val_norm(clip_value))
-        f_val = self.val_saa(v_in)
+        v_in = F.normalize(clip_value + 0.25 * torch.tanh(self.val_proj(self.val_norm(clip_value))), dim=-1)
+        f_val = F.normalize(self.val_saa(v_in), dim=-1)
 
-        f_vis = torch.cat([f_glob, f_patch, f_val], dim=1)  # [B, U, D]
+        f_vis = torch.cat([f_glob, f_patch, f_val], dim=1)  # [B, U, D], all unit-scaled
         if self.dino_adapter is not None:
             if dino_cls is None or dino_modes is None:
                 raise ValueError("dino_proto is enabled, so dino_cls and dino_modes must be provided.")
-            f_vis = self.dino_adapter(f_vis, dino_cls, dino_modes)
+            f_vis = F.normalize(self.dino_adapter(f_vis, dino_cls, dino_modes), dim=-1)
         return f_vis
 
 
@@ -210,16 +214,18 @@ class TextPrototypeEncoder(nn.Module):
 
         self.word_norm = nn.LayerNorm(dim)
         self.word_proj = nn.Sequential(nn.Dropout(dropout), nn.Linear(dim, dim))
+        nn.init.zeros_(self.word_proj[-1].weight)
+        nn.init.zeros_(self.word_proj[-1].bias)
         self.word_saa = SAA(dim, q_word, dropout=dropout)
 
     def forward(self, text_eos, text_words, text_mask):
         b = text_eos.shape[0]
         g_delta = self.glob_views(self.glob_norm(text_eos)).view(b, self.p_glob, self.dim)
-        f_glob = text_eos.unsqueeze(1) + 0.25 * torch.tanh(g_delta)
+        f_glob = F.normalize(text_eos.unsqueeze(1) + 0.25 * torch.tanh(g_delta), dim=-1)
 
-        w_in = text_words + self.word_proj(self.word_norm(text_words))
-        f_word = self.word_saa(w_in, valid_mask=text_mask)
-        return torch.cat([f_glob, f_word], dim=1)  # [B, U, D]
+        w_in = F.normalize(text_words + 0.25 * torch.tanh(self.word_proj(self.word_norm(text_words))), dim=-1)
+        f_word = F.normalize(self.word_saa(w_in, valid_mask=text_mask), dim=-1)
+        return torch.cat([f_glob, f_word], dim=1)  # [B, U, D], all unit-scaled
 
 
 class SymmetricComposer(nn.Module):
@@ -231,9 +237,12 @@ class SymmetricComposer(nn.Module):
         self.num_proto = num_proto
 
         # Token-level cross-attention lets reference visual prototypes read every edit word.
+        # Zero-init out_proj avoids LayerNorm's sqrt(D) scale shock at step 0.
         self.xattn_q_norm = nn.LayerNorm(dim)
         self.xattn_kv_norm = nn.LayerNorm(dim)
         self.xattn = nn.MultiheadAttention(dim, num_heads=num_heads, dropout=dropout, batch_first=True)
+        nn.init.zeros_(self.xattn.out_proj.weight)
+        nn.init.zeros_(self.xattn.out_proj.bias)
         self.xattn_drop = nn.Dropout(dropout)
 
         # Shared two-layer prototype composition network (used by both query and gallery).
@@ -265,7 +274,7 @@ class SymmetricComposer(nn.Module):
         q_in = self.xattn_q_norm(f_ref)
         kv_in = self.xattn_kv_norm(text_words)
         ctx, _ = self.xattn(q_in, kv_in, kv_in, key_padding_mask=~text_mask, need_weights=False)
-        f_ref_ctx = f_ref + self.xattn_drop(ctx)
+        f_ref_ctx = F.normalize(f_ref + self.xattn_drop(ctx), dim=-1)
 
         cup = self._compose_saa(torch.cat([f_ref_ctx, f_mod], dim=1))
         w_r = self.remain_gate(torch.cat([cup, f_ref_ctx], dim=-1))

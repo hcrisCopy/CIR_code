@@ -110,8 +110,8 @@ class ClipTower(nn.Module):
         index = mask.sum(-1) - 1
         pooled = word[torch.arange(word.shape[0], device=word.device), index]
         # Same reason as the vision side: cosine, not an elementwise tolerance.
-        reference = F.normalize(output.text_embeds.float(), dim=-1)
-        cosine = float((pooled.float() * reference).sum(-1).min())
+        reference = F.normalize(output.text_embeds.detach().float(), dim=-1)
+        cosine = float((pooled.detach().float() * reference).sum(-1).min().item())
         if cosine < 0.999:
             raise RuntimeError(
                 f"EOS pooling only reaches cosine {cosine:.4f} against text_embeds; the "

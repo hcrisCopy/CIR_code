@@ -123,6 +123,7 @@ def test_variants(device):
         metrics = step_with_optional_wrf(model, batch, opt, grad_clip=1.0, wrf_rho=0.01, active_wrf=True)
         for k, v in metrics.items():
             assert torch.isfinite(torch.tensor(v)), f"{variant} non-finite metric {k}={v}"
+        assert metrics["gal_cos"] > 0.85, f"{variant} step-0 gallery cosine collapsed: {metrics['gal_cos']}"
 
         unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
         assert not unused, f"{variant} has unused trainable parameters (would crash DDP): {unused[:5]}"
