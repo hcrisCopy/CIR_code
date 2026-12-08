@@ -83,6 +83,9 @@ def main():
         block = pending[start:start + batch]
         with torch.inference_mode():
             words, mask, _ = tower.encode_text([q.caption for q, _ in block], device)
+        # The asset reader answers on the host and the block is small: score on the CPU so
+        # nothing has to be shuttled per query.
+        words, mask = words.cpu(), mask.cpu()
         for i, (query, others) in enumerate(block):
             reference_parts = reader.ptok([query.reference])[0]                  # [K,D]
             candidate_tokens = reader.ptok([query.target, *others])              # [C,K,D]
