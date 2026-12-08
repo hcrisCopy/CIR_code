@@ -42,7 +42,7 @@ def proxy_queries(reference, captions, clip_path, device):
 
 
 def build(args, device):
-    bench = load_split(args.data_root, args.dataset, args.split, 0, True)
+    bench = load_split(args.data_root, args.dataset, args.split, args.limit, True)
     global_dir = assets.split_dir(args.assets_root, args.dataset, "global", args.split)
     ids = assets.read_index(global_dir)
     row = assets.row_of(ids)
@@ -114,6 +114,7 @@ def main():
     parser.add_argument("--shortlist-root", type=Path, default=Path("../CIR_data/shortlists"))
     parser.add_argument("--clip-path", type=Path, default=Path("../CLIP/clip-vit-large-patch14-336"))
     parser.add_argument("--negatives", type=int, default=16)
+    parser.add_argument("--limit", type=int, default=0, help="First N queries only (debug).")
     args = parser.parse_args()
     if args.negatives < 1:
         raise ValueError("--negatives must be positive.")
