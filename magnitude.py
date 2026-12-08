@@ -4,8 +4,7 @@ The coarse query is a CLIP4Cir-style combiner over (reference image vector, pool
 vector). On top of it lies one additive term with a zero-initialised head, so training
 starts exactly at the combiner baseline and every gain is an addition, never a reshuffle.
 
-The text tower arrives as a `backbone.ClipTower`, so this file does not care whether the
-checkpoint is transformers or open_clip format.
+The text tower arrives as a `backbone.ClipTower`, so this file only sees token tensors.
 """
 
 import torch

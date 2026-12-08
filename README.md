@@ -123,17 +123,19 @@ PY
 `../CIR_data/pretrained/`，一个模型一个目录：
 
 ```bash
-# 主干与 COMBINER 完全一致：LAION-2B 的 CLIP ViT-H/14
-hf download laion/CLIP-ViT-H-14-laion2B-s32B-b79K open_clip_pytorch_model.bin \
+# 主干：与 COMBINER 完全同一份权重（LAION-2B 的 CLIP ViT-H/14）
+# 只下 transformers 那一份；同仓库里的 open_clip bin 有 4G，本仓库不读
+hf download laion/CLIP-ViT-H-14-laion2B-s32B-b79K \
+  --include "config.json" "model.safetensors" "preprocessor_config.json" \
+            "tokenizer_config.json" "tokenizer.json" "vocab.json" \
+            "merges.txt" "special_tokens_map.json" \
   --local-dir ../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K
 
 hf download facebook/dinov3-vitl16-pretrain-lvd1689m \
   --local-dir ../CIR_data/pretrained/dinov3-vitl16-pretrain-lvd1689m
 ```
 
-**CLIP 两种格式都支持**，`backbone.py` 按目录内容自动识别：有 `open_clip_pytorch_model.bin` 就走 open_clip（COMBINER 这条），否则找 `config.json` 走 transformers。
-
-需要说明为什么它自己能读 open_clip：本方法要**逐 token 的文本隐状态**（幅度头按词读参考图、精排按词匹配部件），而 open_clip 的 `encode_text` 只返回池化向量。所以 `backbone.py` 在 `text.ln_final` 上挂一个前向钩子取出 token 张量，再用同一个投影矩阵映射；加载时自检——用 token 里的 EOT 行必须复现模型自己的池化输出（图像侧同理，CLS 行必须复现 `encode_image`），对不上就直接报错。属性名或投影布局变了会一启动就红，不会静默产出垃圾特征。
+那个仓库同时发布了 open_clip 和 transformers 两套权重，**我们只要 transformers 这套**（`config.json` + `model.safetensors`）。原因：本方法要逐 token 的文本隐状态（幅度头按词读参考图、精排按词匹配部件），`CLIPTextModelWithProjection` 直接给，而 open_clip 的 `encode_text` 只返回池化向量。目录里缺这几个文件时，`backbone.py` 会直接把上面这条下载命令打出来。
 
 分辨率：CLIP 走原生 **224**（16×16=256 个 patch），DINOv3 走 **336**（21×21=441 个 patch）。DINO 更细是因为切部件需要它。
 
