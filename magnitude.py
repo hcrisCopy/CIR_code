@@ -16,22 +16,26 @@ from predict import EditPredictor
 
 
 class Combiner(nn.Module):
-    """CLIP4Cir combiner: convex combination plus a learned residual mixture."""
+    """CLIP4Cir's combiner, reproduced from the authors' `combiner.py`.
+
+    Three linear layers on the concatenation, a sigmoid, and a **per-dimension** convex
+    combination: `img * gate + txt * (1 - gate)`. No residual branch, no scalar gate.
+
+    This matters for attribution, not for elegance. An earlier version of this file used a
+    self-invented variant (scalar gate plus a residual MLP); any gap to CLIP4Cir / COMBINER could
+    then be blamed on the combiner rather than on what we actually add.
+    """
 
     def __init__(self, dim, hidden=1536, dropout=0.5):
         super().__init__()
-        wide = 4 * dim
-        self.image = nn.Linear(dim, wide)
-        self.text = nn.Linear(dim, wide)
-        self.branch_scale = nn.Sequential(nn.Linear(2 * wide, hidden), nn.ReLU(True),
-                                          nn.Dropout(dropout), nn.Linear(hidden, 1))
-        self.branch_mix = nn.Sequential(nn.Linear(2 * wide, hidden), nn.ReLU(True),
-                                        nn.Dropout(dropout), nn.Linear(hidden, dim))
+        self.net = nn.Sequential(nn.Linear(2 * dim, dim), nn.ReLU(inplace=True),
+                                 nn.Linear(dim, dim), nn.ReLU(inplace=True),
+                                 nn.Linear(dim, dim), nn.Sigmoid())
+        del hidden, dropout  # kept in the signature so callers do not change
 
     def forward(self, image, text):
-        joined = torch.cat([F.relu(self.image(image)), F.relu(self.text(text))], dim=-1)
-        scale = torch.sigmoid(self.branch_scale(joined))
-        return (1.0 - scale) * image + scale * text + self.branch_mix(joined)
+        gate = self.net(torch.cat([image, text], dim=-1))
+        return image * gate + text * (1.0 - gate)
 
 
 class MagnitudeHead(nn.Module):
