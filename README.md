@@ -212,7 +212,25 @@ python -m torch.distributed.run --standalone --nproc_per_node=1 -- train_method.
 
 产物 `../CIR_data/runs/<dataset>/ours/train/last.pt` 与 `loss.png`（四个损失的曲线）。中断重跑从 `last.pt` 续；`--trainable heads` 只训小头，是冻结文本塔的基线。
 
-### 第 5 步：评测
+### 第 5 步：零-shot CLIP 基线
+
+主表需要一行"什么都不训"的数。`evaluate_baseline.py` 给三种，协议与主评测完全一致：
+
+| mode | 查询 | 用途 |
+|---|---|---|
+| `add` | `unit(x_r + e_t)` | CLIP4Cir 的加性假设，标准零-shot 基线 |
+| `text` | `unit(e_t)` | 只用指令，等价纯文搜图 |
+| `image` | `unit(x_r)` | 只用参考图，捷径的上界参照 |
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_baseline.py --dataset fashioniq --split val --mode add
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_baseline.py --dataset cirr --split test1 --mode add
+python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_baseline.py --dataset fashioniq --split val --mode image
+```
+
+产物在 `../CIR_data/runs/<dataset>/clip_baseline/<mode>/<split>/`，与 `ours/` 分开，不会互相覆盖。
+
+### 第 6 步：评测
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- evaluate_method.py --dataset fashioniq --split val --run ours --topk 100 --rerank-weight 1.0

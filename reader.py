@@ -68,6 +68,8 @@ class CoReader(nn.Module):
         query = query[:, None].expand(-1, count, -1, -1).reshape(
             batch * count, *query.shape[1:])
         query = self.co_read(query, candidate)                               # 2. co-read
+        # Every candidate needs its own copy of the instruction: the query batch is B*C.
+        word = word[:, None].expand(-1, count, -1, -1).reshape(batch * count, *word.shape[1:])
         mask = word_mask[:, None].expand(-1, count, -1).reshape(batch * count, -1)
         query = self.decide(query, word, key_padding_mask=~mask)             # 3. decide
         score = self.head(query.mean(1))
