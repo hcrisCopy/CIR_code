@@ -1,13 +1,16 @@
-"""Train the query builder (combiner + magnitude head + part refine) on cached assets.
+"""Train the query builder and the edit-scope predictor on cached assets.
 
-Image features never recompute: every batch reads the CLIP/DINOv3 asset pool written by
-extract.py. Only the CLIP text tower and three light heads receive gradients, so one step
-costs one text forward plus small matrix products.
+No backbone ever reruns: every batch reads the CLIP/DINOv3 asset pool written by extract.py.
+Only the CLIP text tower and the light heads receive gradients, so one step costs one text
+forward plus small matrix products over 8x8 part grids.
 
-Losses, exactly two:
-  * listwise cross entropy over a precomputed shortlist (positive + M negatives), on the
-    coarse score plus the rerank score - this is the loss that trains the rerank;
-  * a plain in-gallery InfoNCE on the coarse score alone, so recall cannot regress.
+Losses, all of them tied to one measurable object:
+  * listwise CE over a shortlist, on the fused score - the rerank loss;
+  * in-gallery InfoNCE on the coarse score alone, so recall cannot regress;
+  * budget / propagation regression against the target's *measured* per-part change, which
+    is the only dense supervision a CIR triplet can give;
+  * hard-negative weighting inside the listwise loss: candidates that look close (high
+    coarse score) but moved very differently from the target.
 
 Example (8 GPUs):
   python -m torch.distributed.run --standalone --nproc_per_node=8 -- train_method.py \
@@ -29,7 +32,8 @@ import assets
 from backbone import ClipTower
 from data import load_split
 from magnitude import OursModel
-from parts import combine_scores, duplicate_penalty, routed_score
+from parts import assignment, change_stats, combine_scores, content_stats
+from parts import duplicate_penalty, verify_stats
 from runtime import distributed, experiment_dir
 
 
@@ -53,6 +57,13 @@ def parse_args():
     parser.add_argument("--rerank-warmup", type=float, default=1.0,
                         help="Epochs over which the rerank weight ramps from 0 to its value.")
     parser.add_argument("--temperature", type=float, default=0.07)
+    parser.add_argument("--assignment", choices=["dustbin", "hard"], default="dustbin")
+    parser.add_argument("--bin-cost", type=float, default=0.6)
+    parser.add_argument("--propagation", choices=["on", "off"], default="on")
+    parser.add_argument("--budget-weight", type=float, default=0.5)
+    parser.add_argument("--propagation-weight", type=float, default=0.5)
+    parser.add_argument("--hard-neg-weight", type=float, default=0.5,
+                        help="Extra weight for candidates that look close but moved differently.")
     parser.add_argument("--dup-threshold", type=float, default=0.0,
                         help="DINOv3 CLS cosine above which a candidate loses score (0 disables).")
     parser.add_argument("--save-every", type=int, default=0)
@@ -64,8 +75,8 @@ def parse_args():
 class Pool:
     """Read-only asset handles; random access is one numpy slice of a memory map."""
 
-    def __init__(self, args, bench, device):
-        global_dir = assets.split_dir(args.assets_root, args.dataset, "global", "train")
+    def __init__(self, args, bench, device, split="train"):
+        global_dir = assets.split_dir(args.assets_root, args.dataset, "global", split)
         self.ids = assets.read_index(global_dir)
         self.row = assets.row_of(self.ids)
         self.global_matrix = torch.from_numpy(
@@ -73,7 +84,7 @@ class Pool:
         self.cls_matrix = torch.from_numpy(
             assets.open_rows(global_dir, "cls", len(self.ids))[...].astype("float32"))
 
-        part_dir = assets.split_dir(args.assets_root, args.dataset, "part", "train")
+        part_dir = assets.split_dir(args.assets_root, args.dataset, "part", split)
         self.part_ids = assets.read_index(part_dir)
         self.part_row = assets.row_of(self.part_ids)
         self.ptok = assets.open_rows(part_dir, "ptok", len(self.part_ids))
@@ -81,7 +92,8 @@ class Pool:
 
         self.gallery, self.position = {}, {}
         for category, names in bench.galleries.items():
-            self.gallery[category] = F.normalize(self.global_matrix[[self.row[n] for n in names]]).to(device)
+            self.gallery[category] = F.normalize(
+                self.global_matrix[[self.row[n] for n in names]]).to(device)
             self.position[category] = {name: i for i, name in enumerate(names)}
         self.device = device
 
@@ -93,11 +105,11 @@ class Pool:
         return F.normalize(self.cls_matrix[[self.row[n] for n in names]]).to(self.device)
 
     def candidates(self, names):
-        """Part tokens, descriptors, CLIP vectors and CLIP CLS for a list of ids."""
+        """Part tokens, descriptors, CLIP vectors and DINOv3 CLS for a list of ids."""
         missing = [n for n in names if n not in self.part_row]
         if missing:
-            raise KeyError(f"{missing[:3]} missing from the part assets. Run extract.py --stage part "
-                           f"with --ids-from the shortlist file.")
+            raise KeyError(f"{missing[:3]} missing from the part assets. Run extract.py "
+                           f"--stage part for this split.")
         rows = [self.part_row[n] for n in names]
         ptok = torch.from_numpy(np.stack([self.ptok[r] for r in rows]).astype("float32")).to(self.device)
         desc = torch.from_numpy(np.stack([self.desc[r] for r in rows]).astype("float32")).to(self.device)
@@ -106,10 +118,19 @@ class Pool:
         return ptok, desc, vector, cls
 
 
+def measure(ref_desc, cand_desc, args):
+    """Observed per-part change of `ref` against a block of candidates: [B,C,K]."""
+    cost = 1.0 - torch.einsum("bkd,bcmd->bckm", ref_desc, cand_desc)
+    pi = assignment(cost, args.assignment, bin_cost=args.bin_cost)
+    delta, dust = change_stats(cost, pi, args.bin_cost)
+    return delta, dust, pi, cost
+
+
 def step_losses(model, pool, items, args, weight):
     device = pool.device
-    query, word, mask, _ = model(pool.reference([i["reference"] for i in items]),
-                                 [i["caption"] for i in items], device)
+    inner = model.module if hasattr(model, "module") else model
+    reference = pool.reference([i["reference"] for i in items])
+    query, word, mask, pooled = model(reference, [i["caption"] for i in items], device)
 
     coarse_loss, seen = torch.zeros((), device=device), 0
     for category in dict.fromkeys(i["category"] for i in items):
@@ -121,31 +142,68 @@ def step_losses(model, pool, items, args, weight):
         seen += len(which)
     coarse_loss = coarse_loss / seen
 
-    rerank_loss, chunks = torch.zeros((), device=device), 0
+    rerank_loss = torch.zeros((), device=device)
+    budget_loss = torch.zeros((), device=device)
+    prop_loss = torch.zeros((), device=device)
+    chunks = 0
     for start in range(0, len(items), max(1, args.batch_size // 4)):
         block = items[start:start + max(1, args.batch_size // 4)]
         stop = start + len(block)
-        reference_cls = pool.reference_cls([i["reference"] for i in block])
+
         ref_ptok, ref_desc, _, _ = pool.candidates([i["reference"] for i in block])
-        cand_ids = [[i["positive"], *i["negatives"]] for i in block]
-        fetched = [pool.candidates(ids) for ids in cand_ids]
+        target_ids = [i["positive"] for i in block]
+        t_ptok, t_desc, _, _ = pool.candidates(target_ids)
+        cand_rows = [[i["positive"], *i["negatives"]] for i in block]
+        fetched = [pool.candidates(ids) for ids in cand_rows]
         cand_ptok = torch.stack([item[0] for item in fetched])
         cand_desc = torch.stack([item[1] for item in fetched])
         cand_vector = torch.stack([item[2] for item in fetched])
         cand_cls = torch.stack([item[3] for item in fetched])
         del fetched
 
-        rerank = routed_score(word[start:stop], mask[start:stop], model.module.part(ref_ptok),
-                              F.normalize(ref_desc),
-                              model.module.part(cand_ptok), F.normalize(cand_desc))
-        coarse = (query[start:stop][:, None, :] * cand_vector).sum(-1)
+        budget, propagate, semantics, _ = inner.predict_scope(
+            word[start:stop], mask[start:stop], ref_ptok, ref_desc, pooled[start:stop])
+        if args.propagation == "off":
+            eye = torch.eye(budget.shape[-1], device=device)
+            propagate = eye[None].expand(budget.shape[0], -1, -1)
+        wanted = torch.einsum("bkj,bj->bk", propagate, budget)
+
+        measured, _, pi, _ = measure(F.normalize(ref_desc, dim=-1),
+                                     F.normalize(cand_desc, dim=-1), args)
+        content = content_stats(semantics, inner.part(F.normalize(cand_ptok, dim=-1)), pi)
+        stats = verify_stats(measured, wanted[:, None, :], content)
+        rerank = inner.edit.readout(stats).squeeze(-1)
+
+        coar = (query[start:stop][:, None, :] * cand_vector).sum(-1)
         if args.dup_threshold > 0:
-            rerank = rerank - duplicate_penalty(cand_cls, reference_cls, args.dup_threshold)
-        combined = combine_scores(coarse, rerank, weight)
-        target = torch.zeros(len(block), dtype=torch.long, device=device)
-        rerank_loss = rerank_loss + F.cross_entropy(combined, target, reduction="sum")
-        chunks += len(block)
-    return coarse_loss, rerank_loss / chunks
+            ref_cls = pool.reference_cls([i["reference"] for i in block])
+            rerank = rerank - duplicate_penalty(cand_cls, ref_cls, args.dup_threshold)
+
+        # Target-side dense labels from the same operator: no new annotations, no new model.
+        t_delta, _, _, _ = measure(F.normalize(ref_desc, dim=-1),
+                                   F.normalize(t_desc, dim=-1)[:, None], args)
+        t_delta = t_delta[:, 0]
+        budget_loss = budget_loss + (budget - t_delta).abs().mean()
+        prop_loss = prop_loss + (wanted - t_delta).abs().mean()
+
+        combined = combine_scores(coar, rerank, weight)
+        mismatch = (measured - t_delta[:, None, :]).abs().mean(-1)
+        look_alike = (coar - coar.min(-1, keepdim=True).values)
+        look_alike = look_alike / look_alike.max(-1, keepdim=True).values.clamp_min(1e-6)
+        sample_weight = 1.0 + args.hard_neg_weight * look_alike * mismatch
+        sample_weight[:, 0] = 1.0
+        # Weighted listwise CE: hard negatives get more mass in the normaliser, so the
+        # positive has to beat them by a larger margin.
+        logits = F.log_softmax(combined, dim=-1)
+        normaliser = (sample_weight * logits.exp()).sum(-1)
+        rerank_loss = rerank_loss + (-logits[:, 0] + normaliser.log()).mean()
+        chunks += 1
+
+    budget_loss = budget_loss / max(1, chunks)
+    prop_loss = prop_loss / max(1, chunks)
+    total = coarse_loss + rerank_loss + args.budget_weight * budget_loss \
+        + args.propagation_weight * prop_loss
+    return total, torch.stack([coarse_loss, rerank_loss, budget_loss, prop_loss]).detach()
 
 
 def main():
@@ -173,7 +231,10 @@ def main():
         model = OursModel(clip, train_text=args.trainable == "text").to(device)
         if rank == 0:
             print(model.describe(), flush=True)
-        model = DDP(model, device_ids=[device.index], find_unused_parameters=False)
+        if world > 1:
+            # Ablations switch heads off, so unused parameters are expected.
+            model = DDP(model, device_ids=[device.index], find_unused_parameters=True)
+        inner = model.module if hasattr(model, "module") else model
 
         groups = []
         text = [p for n, p in model.named_parameters()
@@ -194,7 +255,7 @@ def main():
             payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
             if payload["args"]["trainable"] != args.trainable:
                 raise ValueError(f"{checkpoint} was trained with --trainable {payload['args']['trainable']}")
-            model.module.load_trainable_state(payload["weights"])
+            inner.load_trainable_state(payload["weights"])
             optimizer.load_state_dict(payload["optimizer"])
             start_epoch, history = payload["epoch"] + 1, payload["history"]
             if rank == 0:
@@ -206,42 +267,42 @@ def main():
         total = math.ceil(len(items) / per_step)
         generator = torch.Generator().manual_seed(42)
         for epoch in range(start_epoch, args.epochs):
-            if args.rerank_warmup > 0:
-                progress = min(1.0, (epoch + 1) / args.rerank_warmup)
-            else:
-                progress = 1.0
+            progress = min(1.0, (epoch + 1) / args.rerank_warmup) if args.rerank_warmup > 0 else 1.0
             weight = args.rerank_weight * progress
             order = torch.randperm(len(items), generator=generator).tolist()
             model.train()
-            sums = torch.zeros(2, device=device)
+            sums = torch.zeros(4, device=device)
             bar = tqdm(total=total, desc=f"epoch {epoch}", unit="step", disable=rank != 0)
             for index in range(total):
                 start = index * per_step + rank * args.batch_size
-                # Wrap around the tail so every rank always runs the same number of steps;
-                # a rank that skips one would desynchronise the DDP backward.
+                # Wrap the tail so every rank runs the same number of steps; a rank that
+                # skipped one would desynchronise the DDP backward.
                 chosen = [order[(start + i) % len(items)] for i in range(args.batch_size)]
                 optimizer.zero_grad(set_to_none=True)
-                coarse_loss, rerank_loss = step_losses(model, pool, [items[i] for i in chosen],
-                                                       args, weight)
-                (coarse_loss + rerank_loss).backward()
+                loss, parts = step_losses(model, pool, [items[i] for i in chosen], args, weight)
+                loss.backward()
                 optimizer.step()
-                sums += torch.stack([coarse_loss, rerank_loss]).detach()
-                bar.set_postfix(coarse=f"{coarse_loss.item():.3f}", rerank=f"{rerank_loss.item():.3f}")
+                sums += parts
+                bar.set_postfix(coarse=f"{parts[0].item():.3f}", rerank=f"{parts[1].item():.3f}",
+                                budget=f"{parts[2].item():.3f}", prop=f"{parts[3].item():.3f}")
                 bar.update(1)
                 if args.save_every and rank == 0 and (index + 1) % args.save_every == 0:
-                    torch.save({"weights": model.module.trainable_state(),
+                    torch.save({"weights": inner.trainable_state(),
                                 "optimizer": optimizer.state_dict(),
                                 "args": {"trainable": args.trainable},
                                 "epoch": epoch, "step": index + 1, "history": history},
                                save_dir / f"epoch{epoch}-step{index + 1}.pt")
             bar.close()
-            sums = (sums / max(1, total)).cpu()
-            history.append({"epoch": epoch, "coarse": float(sums[0]), "rerank": float(sums[1]),
+            means = (sums / max(1, total)).cpu()
+            history.append({"epoch": epoch, "coarse": float(means[0]), "rerank": float(means[1]),
+                            "budget": float(means[2]), "propagation": float(means[3]),
                             "rerank_weight": weight})
             if rank == 0:
                 print(f"epoch {epoch} | coarse {history[-1]['coarse']:.4f} | "
-                      f"rerank {history[-1]['rerank']:.4f} | weight {weight:.3f}", flush=True)
-                torch.save({"weights": model.module.trainable_state(),
+                      f"rerank {history[-1]['rerank']:.4f} | "
+                      f"budget {history[-1]['budget']:.4f} | "
+                      f"prop {history[-1]['propagation']:.4f} | weight {weight:.3f}", flush=True)
+                torch.save({"weights": inner.trainable_state(),
                             "optimizer": optimizer.state_dict(),
                             "args": {"trainable": args.trainable},
                             "epoch": epoch, "step": total, "history": history},
@@ -259,17 +320,22 @@ def plot(history, path):
     import matplotlib.pyplot as plt
 
     epochs = [row["epoch"] for row in history]
-    figure, axis = plt.subplots(1, 2, figsize=(9, 3.2))
-    axis[0].plot(epochs, [row["coarse"] for row in history], marker="o", label="coarse (InfoNCE)")
-    axis[0].plot(epochs, [row["rerank"] for row in history], marker="s", label="rerank (listwise)")
+    figure, axis = plt.subplots(1, 3, figsize=(12, 3.2))
+    for key, label in (("coarse", "coarse (InfoNCE)"), ("rerank", "rerank (listwise)"),
+                       ("budget", "budget"), ("propagation", "propagation")):
+        axis[0].plot(epochs, [row[key] for row in history], marker="o", label=label)
     axis[0].set_xlabel("epoch")
     axis[0].set_ylabel("loss")
     axis[0].legend()
     axis[0].grid(alpha=0.3)
-    axis[1].plot(epochs, [row["rerank_weight"] for row in history], color="tab:green")
+    axis[1].plot(epochs, [row["budget"] for row in history], color="tab:orange", marker="s")
     axis[1].set_xlabel("epoch")
-    axis[1].set_ylabel("rerank weight")
+    axis[1].set_ylabel("budget loss")
     axis[1].grid(alpha=0.3)
+    axis[2].plot(epochs, [row["rerank_weight"] for row in history], color="tab:green")
+    axis[2].set_xlabel("epoch")
+    axis[2].set_ylabel("rerank weight")
+    axis[2].grid(alpha=0.3)
     figure.tight_layout()
     figure.savefig(path, dpi=140)
 

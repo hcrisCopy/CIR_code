@@ -11,7 +11,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from parts import PartRefine
+from parts import PartRefine, pool_adjacency
+from predict import EditPredictor
 
 
 class Combiner(nn.Module):
@@ -60,12 +61,23 @@ class OursModel(nn.Module):
         self.combiner = Combiner(clip.dim, hidden, dropout)
         self.magnitude = MagnitudeHead(clip.dim, head_hidden)
         self.part = PartRefine(clip.dim)
+        self.edit = EditPredictor(clip.dim)
         self.train_text = bool(train_text)
         self.clip.set_text_trainable(self.train_text)
         self.clip.set_vision_trainable(False)
 
     def encode_text(self, captions, device):
         return self.clip.encode_text(captions, device)
+
+    def predict_scope(self, word, mask, ref_ptok, ref_desc, pooled):
+        """Predict the scope of this edit from the reference only.
+
+        Returns b [B,K], M [B,K,K], semantics [B,K,D], reference part tokens [B,K,D].
+        """
+        ref_part = self.part(F.normalize(ref_ptok, dim=-1))
+        adjacency = pool_adjacency(F.normalize(ref_desc, dim=-1))
+        budget, propagate, semantics, _ = self.edit(word, mask, ref_part, pooled, adjacency)
+        return budget, propagate, semantics, ref_part
 
     def forward(self, reference, captions, device):
         """reference: [B, D] CLIP image vectors. Returns q0, word, mask, pooled."""

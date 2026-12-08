@@ -1,16 +1,20 @@
-"""Evaluate the coarse query plus the routed part rerank on a benchmark split.
+"""Evaluate the coarse query plus the edit-scope verification on a benchmark split.
 
-The protocol code is not rewritten here: ranking, reference masking, subset rank, recall
-and the CIRR submission payload all come from metrics.py, exactly as in evaluate.py.
+The protocol code is not rewritten here: ranking, reference masking, subset rank, recall and
+the CIRR submission payload all come from metrics.py, exactly as in evaluate.py.
 
-Two stages, one checkpoint:
+Three scores, one checkpoint:
   1. coarse  - one inner product against the whole gallery, keep the top K;
-  2. rerank  - part-level score for those K only, then standardise both inside the pool
-               and add (the same rule training uses).
+  2. verify  - part-level evidence for those K only: dustbin assignment, then four relative
+               numbers (shape / content / over-edit / under-edit) through a zero-init readout;
+  3. chord   - PACT's training-free term cos(q - q0, g - r), available as an orthogonal
+               baseline so "+verify" can be shown on top of "+chord".
+All terms are standardised inside the candidate pool before they are added, the same rule
+training uses.
 
 Example:
   python -m torch.distributed.run --standalone --nproc_per_node=8 -- evaluate_method.py \
-    --dataset fashioniq --split val --topk 100 --rerank-weight 1.0
+    --dataset fashioniq --split val --topk 100 --rerank-weight 1.0 --chord-weight 0.5
 """
 
 import argparse
@@ -27,7 +31,7 @@ from backbone import ClipTower
 from data import load_split
 from magnitude import OursModel
 from metrics import PROTOCOL, cirr_submission, rank_query, scope_signature, summarize
-from parts import combine_scores, duplicate_penalty, routed_score
+from parts import assignment, change_stats, content_stats, duplicate_penalty, verify_stats
 from runtime import distributed, experiment_dir, synchronize, write_json
 
 
@@ -45,6 +49,11 @@ def parse_args():
     parser.add_argument("--batch-size", type=int, default=32, help="Queries per GPU forward.")
     parser.add_argument("--topk", type=int, default=100, help="Candidates that enter the rerank.")
     parser.add_argument("--rerank-weight", type=float, default=1.0)
+    parser.add_argument("--chord-weight", type=float, default=0.0,
+                        help="Weight of PACT's change-direction term (0 disables it).")
+    parser.add_argument("--assignment", choices=["dustbin", "hard"], default="dustbin")
+    parser.add_argument("--bin-cost", type=float, default=0.6)
+    parser.add_argument("--propagation", choices=["on", "off"], default="on")
     parser.add_argument("--dup-threshold", type=float, default=0.0)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--clean", action="store_true")
@@ -90,11 +99,19 @@ class Sides:
         return ptok, desc, cls
 
 
+def standardise(x):
+    if x.shape[-1] < 2:
+        raise ValueError("Need at least two candidates to standardise within the pool.")
+    return (x - x.mean(-1, keepdim=True)) / x.std(-1, keepdim=True).clamp_min(1e-4)
+
+
 def rank_batch(model, sides, bench, rows, args):
-    """Return one metrics record per query, with the rerank applied inside the top K."""
+    """One metrics record per query, with the verification applied inside the top K."""
     device = sides.device
     references = F.normalize(sides.global_matrix[[sides.row[q.reference] for q in rows]])
-    query, word, mask, _ = model(references, [q.caption for q in rows], device)
+    query, word, mask, pooled = model(references, [q.caption for q in rows], device)
+    if args.chord_weight > 0:
+        query0, _, _, _ = model(references, [""] * len(rows), device)
     records = []
     for category in dict.fromkeys(q.category for q in rows):
         which = [i for i, q in enumerate(rows) if q.category == category]
@@ -110,21 +127,36 @@ def rank_batch(model, sides, bench, rows, args):
             top = torch.topk(coarse, k).indices.cpu().tolist()
             picked = [names[j] for j in top]
 
-            ptok, desc, cls = sides.candidates(picked, args.split)
-            ref_ptok, ref_desc, _ = sides.candidates([item.reference], args.split)
-            rerank = routed_score(word[i:i + 1], mask[i:i + 1],
-                                  model.part(F.normalize(ref_ptok))[None],
-                                  F.normalize(ref_desc)[None],
-                                  model.part(F.normalize(ptok))[None],
-                                  F.normalize(desc)[None])[0]
-            if args.dup_threshold > 0:
-                ref_cls = F.normalize(sides.cls_matrix[[sides.row[item.reference]]])[None]
-                rerank = rerank - duplicate_penalty(cls[None], ref_cls, args.dup_threshold)[0]
-            if k < 2:
-                # topk=1 means "rerank disabled"; there is nothing to standardise over.
-                combined = coarse[top]
-            else:
-                combined = combine_scores(coarse[top][None], rerank[None], args.rerank_weight)[0]
+            combined = coarse[top]
+            if k >= 2:
+                ref_ptok, ref_desc, _ = sides.candidates([item.reference], args.split)
+                cand_ptok, cand_desc, cand_cls = sides.candidates(picked, args.split)
+                budget, propagate, semantics, _ = model.predict_scope(
+                    word[i:i + 1], mask[i:i + 1], ref_ptok, ref_desc, pooled[i:i + 1])
+                if args.propagation == "off":
+                    propagate = torch.eye(budget.shape[-1], device=device)[None]
+                wanted = torch.einsum("bkj,bj->bk", propagate, budget)
+
+                cost = 1.0 - torch.einsum("bkd,bcmd->bckm",
+                                          F.normalize(ref_desc, dim=-1),
+                                          F.normalize(cand_desc, dim=-1))
+                pi = assignment(cost, args.assignment, bin_cost=args.bin_cost)
+                measured, _, _ = change_stats(cost, pi, args.bin_cost)
+                content = content_stats(semantics, model.part(F.normalize(cand_ptok))[None], pi)
+                rerank = model.edit.readout(
+                    verify_stats(measured, wanted[:, None, :], content)).squeeze(-1)[0]
+                combined = standardise(combined) + args.rerank_weight * standardise(rerank)
+
+                if args.dup_threshold > 0:
+                    ref_cls = F.normalize(sides.cls_matrix[[sides.row[item.reference]]])[None]
+                    combined = combined - duplicate_penalty(
+                        cand_cls[None], ref_cls, args.dup_threshold)[0]
+
+                if args.chord_weight > 0:
+                    moved_query = F.normalize(query[i] - query0[i], dim=-1)
+                    moved_gallery = F.normalize(gallery[top] - references[i], dim=-1)
+                    combined = combined + args.chord_weight * standardise(
+                        moved_gallery @ moved_query)
 
             order = torch.argsort(combined, descending=True).cpu().tolist()
             taken = set(top)
@@ -158,8 +190,8 @@ def main():
         if rank == 0:
             print(model.describe(), flush=True)
             print(f"Eval | {bench.dataset}/{bench.split} | {len(bench.queries)} queries | "
-                  f"topk {args.topk} | rerank {args.rerank_weight} | {world} GPU(s) | {output}",
-                  flush=True)
+                  f"topk {args.topk} | rerank {args.rerank_weight} | "
+                  f"chord {args.chord_weight} | {world} GPU(s) | {output}", flush=True)
 
         sides = Sides(args, bench, device)
         width = 256
@@ -191,17 +223,17 @@ def main():
                 records.extend(json.load(handle))
         context = {"dataset": bench.dataset, "split": bench.split, "method_label": "Ours",
                    "query_scope": scope, "queries": len(records), "topk": args.topk,
-                   "rerank_weight": args.rerank_weight, "protocol": PROTOCOL,
-                   "scope_sha256": scope_signature(bench)}
+                   "rerank_weight": args.rerank_weight, "chord_weight": args.chord_weight,
+                   "assignment": args.assignment, "propagation": args.propagation,
+                   "protocol": PROTOCOL, "scope_sha256": scope_signature(bench)}
         if bench.split == "val":
             write_json(output / "metrics.json", {**context, **summarize(bench.dataset, records)})
             print(json.dumps(summarize(bench.dataset, records)["metrics"], indent=2), flush=True)
         else:
             global_payload, subset_payload = cirr_submission(records)
-            write_json(output / "recall.json", global_payload)
-            write_json(output / "recall_subset.json", subset_payload)
-            print(f"CIRR submissions: {output / 'recall.json'} and {output / 'recall_subset.json'}",
-                  flush=True)
+            write_json(output / "recall.json", {**context, **global_payload})
+            write_json(output / "recall_subset.json", {**context, **subset_payload})
+            print(json.dumps(global_payload, indent=2), flush=True)
 
 
 if __name__ == "__main__":
