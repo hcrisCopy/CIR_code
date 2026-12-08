@@ -176,7 +176,7 @@ def main():
 
     with distributed() as runtime:
         rank, world, device = runtime
-        bench = load_split(args.data_root, args.dataset, "train", args.limit, rank == 0,
+        bench = load_split(args.data_root, args.dataset, "train", 0, rank == 0,
                            combiner_training=True)
         pool = FeaturePool(
             args.assets_root, bench, device,
@@ -186,6 +186,10 @@ def main():
             need_modes=flags["local"],
         )
         static_nn = load_static_neighbors(args.assets_root, args.dataset)
+        if args.limit and args.limit < len(bench.queries):
+            bench.queries = bench.queries[:args.limit]
+            if static_nn is not None:
+                static_nn = static_nn[:args.limit]
         queries = TrainQueries(bench, pool, static_nn)
         if not len(queries):
             raise ValueError("No training queries found.")
