@@ -66,6 +66,11 @@ def parse_args():
                         help="Extra weight for candidates that look close but moved differently.")
     parser.add_argument("--dup-threshold", type=float, default=0.0,
                         help="DINOv3 CLS cosine above which a candidate loses score (0 disables).")
+    parser.add_argument("--rerank", choices=["on", "off"], default="on",
+                        help="'off' trains the query only: no part assets are read, no negative "
+                             "list is needed (the coarse loss is a full-gallery softmax), and no "
+                             "verification loss is added. That is the cleanest test of whether "
+                             "query construction alone narrows the zero-shot gap.")
     parser.add_argument("--save-every", type=int, default=0)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--clean", action="store_true")
@@ -142,6 +147,12 @@ def step_losses(model, pool, items, args, weight):
         seen += len(which)
     coarse_loss = coarse_loss / seen
 
+    if args.rerank == "off":
+        # Every other image of the category is already a negative in the coarse softmax, so the
+        # objective is complete without a shortlist or a verification term.
+        zero = torch.zeros((), device=device)
+        return coarse_loss, torch.stack([coarse_loss, zero, zero, zero]).detach()
+
     rerank_loss = torch.zeros((), device=device)
     budget_loss = torch.zeros((), device=device)
     prop_loss = torch.zeros((), device=device)
@@ -213,18 +224,26 @@ def main():
         rank, world, device = runtime
         bench = load_split(args.data_root, args.dataset, "train", args.limit, rank == 0,
                            combiner_training=True)
-        with Path(args.shortlist_root, args.dataset, "train.json").open(encoding="utf-8") as handle:
-            shortlist = json.load(handle)
-        lookup = {q.key: q for q in bench.queries}
-        items = [{**row, "caption": lookup[row["key"]].caption,
-                  "category": lookup[row["key"]].category}
-                 for row in shortlist["queries"] if row["key"] in lookup]
-        if args.limit == 0 and len(items) != len(bench.queries):
-            raise ValueError("Shortlist covers a different query set than the split. Rebuild it "
-                             "with shortlist.py and no --limit.")
+        if args.rerank == "off":
+            items = [{"key": q.key, "reference": q.reference, "positive": q.target,
+                      "caption": q.caption, "category": q.category, "negatives": []}
+                     for q in bench.queries if q.target is not None]
+            negatives = 0
+        else:
+            with Path(args.shortlist_root, args.dataset,
+                      "train.json").open(encoding="utf-8") as handle:
+                shortlist = json.load(handle)
+            lookup = {q.key: q for q in bench.queries}
+            items = [{**row, "caption": lookup[row["key"]].caption,
+                      "category": lookup[row["key"]].category}
+                     for row in shortlist["queries"] if row["key"] in lookup]
+            if args.limit == 0 and len(items) != len(bench.queries):
+                raise ValueError("Shortlist covers a different query set than the split. Rebuild "
+                                 "it with shortlist.py and no --limit.")
+            negatives = shortlist["negatives"]
         if rank == 0:
-            print(f"Train | {args.dataset} | {len(items)} queries | "
-                  f"{shortlist['negatives']} negatives | {world} GPU(s) | {run_dir}", flush=True)
+            print(f"Train | {args.dataset} | rerank {args.rerank} | {len(items)} queries | "
+                  f"{negatives} negatives | {world} GPU(s) | {run_dir}", flush=True)
 
         pool = Pool(args, bench, device)
         clip = ClipTower(args.clip_path, need_text=True, need_vision=False).to(device)
