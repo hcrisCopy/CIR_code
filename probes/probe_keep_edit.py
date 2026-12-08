@@ -603,12 +603,12 @@ def main():
     print("\n--- Part 2: Causal Intervention (Zero-Shot Retrieval) ---")
     for name, protos in p2.items():
         if args.dataset == "fashioniq":
-            s_m = protos["standard"]["mean"]
-            c_m = protos["combiner"]["mean"]
+            s_m = protos["standard"]["mean(R@10,R@50)"]
+            c_m = protos["combiner"]["mean(R@10,R@50)"]
             print(f"  {name:30s} | FIQ-15.4k mean={s_m:6.2f} | FIQ-8.6k mean={c_m:6.2f}")
         else:
             m = protos["cirr"]
-            print(f"  {name:30s} | R@1={m['R@1']:5.2f} R@5={m['R@5']:5.2f} Rs@1={m['Rs@1']:5.2f} Avg={m['Avg']:5.2f}")
+            print(f"  {name:30s} | R@1={m['R@1']:5.2f} R@5={m['R@5']:5.2f} Rs@1={m['Rs@1']:5.2f} Avg={m['mean(R@5,Rs@1)']:5.2f}")
     print("\n--- Part 3: Gate Learnability (Train -> Val, True vs Shuffled Caption) ---")
     print(json.dumps(p3, indent=2))
     print("\n--- Part 4: Dual-Space Target-Target Affinity Purity ---")
