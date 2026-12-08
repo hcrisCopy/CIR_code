@@ -332,8 +332,6 @@ class CIRModelV2(nn.Module):
 
         # Learnable InfoNCE logit scale initialised to 10.0 (matches TIP26-COMBINER).
         self.logit_scale = nn.Parameter(torch.tensor(math.log(10.0)))
-        # Per-prototype weights for COMBINER-style target-target relational soft teacher.
-        self.proto_weight = nn.Parameter(torch.ones(12))
 
         self.hub_scorer = (
             StaticHubScorer(dim=CLIP_DIM, gamma_max=hub_gamma_max, dropout=dropout)
@@ -382,8 +380,7 @@ class CIRModelV2(nn.Module):
 
     def _soft_kl_loss(self, q_vec, v_tgt, tgt_proto, tgt_dino_cls):
         """Target-to-query soft relational KL distillation (CLIP or Dual-Space CLIP+DINOv3)."""
-        w = self.proto_weight.view(1, -1, 1)
-        proto_flat = F.normalize((F.normalize(tgt_proto.float(), dim=-1) * w).flatten(1), dim=-1)
+        proto_flat = F.normalize(F.normalize(tgt_proto.float(), dim=-1).flatten(1), dim=-1)
         sim_clip_tt = proto_flat @ proto_flat.t()
         if self.flags["dual_kl"]:
             if tgt_dino_cls is None:
