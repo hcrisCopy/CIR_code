@@ -54,7 +54,11 @@ def parse_args():
     parser.add_argument("--alpha", type=float, default=0.5, help="Power-law exponent.")
     parser.add_argument("--queries", type=int, default=200)
     parser.add_argument("--distractors", type=int, default=8)
-    parser.add_argument("--mining", choices=["similar", "random"], default="similar")
+    parser.add_argument("--mining", choices=["coarse", "random", "self"], default="coarse",
+                        help="How the distractor pool is chosen. 'coarse' uses the CLIP composed "
+                             "query, i.e. the candidates the coarse stage would actually return; "
+                             "'random' is the unbiased control; 'self' ranks by the VLAD score "
+                             "being evaluated and is a circular diagnostic (it must fail).")
     parser.add_argument("--clip-path", type=Path,
                         default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
     parser.add_argument("--no-coarse", action="store_true",
@@ -161,21 +165,29 @@ def pick_queries(bench, count):
     return queries[::step][:count]
 
 
-def candidates(query, benches, bank, descriptors, mining, distractors):
-    """Target plus distractors, either random same-category or the ones closest to the reference."""
-    names = benches.galleries[query.category]
-    if mining == "similar":
-        # Rank by the reference's own descriptor: the distractors this channel finds hardest.
-        reference = descriptors[query.reference]
-        pool = [name for name in names if name != query.reference and name != query.target]
-        matrix = torch.stack([descriptors[name] for name in pool])
-        order = torch.topk(matrix @ reference, min(distractors, len(pool))).indices.tolist()
-        chosen = [pool[i] for i in order]
-    else:
+def candidates(query, bench, descriptors, mining, distractors, coarse_scores):
+    """Distractors for one query.
+
+    The pool must be built by a signal other than the one being evaluated, otherwise the probe
+    is circular: ranking "is the target above the eight images this channel likes most" is
+    guaranteed to fail, and says nothing about the channel. 'coarse' therefore uses the CLIP
+    composed query -- what the coarse stage would really return -- and 'self' is kept only to
+    demonstrate that circularity.
+    """
+    names = bench.galleries[query.category]
+    pool = [name for name in names if name != query.reference and name != query.target]
+    if mining == "random":
         generator = torch.Generator().manual_seed(hash(query.key) % (2 ** 31))
-        pool = [name for name in names if name != query.reference and name != query.target]
-        chosen = [pool[i] for i in torch.randperm(len(pool), generator=generator)[:distractors]]
-    return chosen
+        order = torch.randperm(len(pool), generator=generator)[:distractors].tolist()
+    elif mining == "self":
+        reference = descriptors[query.reference]
+        matrix = torch.stack([descriptors[name] for name in pool])
+        order = torch.topk(matrix @ reference, distractors).indices.tolist()
+    else:
+        if coarse_scores is None:
+            raise ValueError("--mining coarse needs the CLIP channel; drop --no-coarse.")
+        order = torch.topk(coarse_scores, distractors).indices.tolist()
+    return [pool[i] for i in order]
 
 
 def ranks(scores):
@@ -232,15 +244,22 @@ def main():
     vlad_rows, coarse_rows, fused_rows, labels = [], [], [], []
     for index, query in enumerate(queries):
         reference = descriptors[query.reference]
-        picked = [query.target, *candidates(query, bench, bank, descriptors, args.mining,
-                                            args.distractors)]
-        vlad_scores = torch.stack([descriptors[name] @ reference for name in picked])
-        vlad_rows.append(vlad_scores)
-        labels.append([1] + [0] * (len(picked) - 1))
+        names = bench.galleries[query.category]
+        pool = [name for name in names if name != query.reference and name != query.target]
+
+        pool_coarse = None
         if global_bank is not None:
             # The semantic channel is the zero-shot CLIP query the rest of the pipeline uses,
             # so the fusion is judged on the same footing as the trained model.
             query_vector = F.normalize(global_bank([query.reference])[0] + pooled[index], dim=-1)
+            pool_coarse = global_bank(pool) @ query_vector
+
+        picked = [query.target, *candidates(query, bench, descriptors, args.mining,
+                                            args.distractors, pool_coarse)]
+        vlad_scores = torch.stack([descriptors[name] @ reference for name in picked])
+        vlad_rows.append(vlad_scores)
+        labels.append([1] + [0] * (len(picked) - 1))
+        if pool_coarse is not None:
             coarse_scores = global_bank(picked) @ query_vector
             coarse_rows.append(coarse_scores)
             fused_rows.append(reciprocal_rank_fusion(vlad_scores, coarse_scores))
@@ -267,7 +286,7 @@ def main():
             "top1": float((fused_table.argmax(1) == 0).float().mean())}
     output = Path(args.output_root) / "probe_vlad" / args.dataset / args.space
     output.mkdir(parents=True, exist_ok=True)
-    tag = "" if args.mining == "similar" else "_random"
+    tag = "" if args.mining == "coarse" else f"_{args.mining}"
     with (output / f"report{tag}.json").open("w", encoding="utf-8") as handle:
         json.dump(report, handle, ensure_ascii=False, indent=2)
     print(json.dumps(report, indent=2), flush=True)
