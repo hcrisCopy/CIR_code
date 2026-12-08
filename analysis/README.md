@@ -52,6 +52,25 @@ python analysis/probe_rerank.py --dataset cirr --split val --mining similar
 python -m torch.distributed.run --standalone --nproc_per_node=1 -- extract.py --dataset cirr --split val --stage part --clean
 ```
 
+## probe_dense.py
+
+在 **patch 原生分辨率**上做编辑验证，直接读 `raw`（不经过部件、不经过池化）：
+
+| 统计量 | 含义 | 判据 |
+|---|---|---|
+| `keep_0.1/0.2/0.3` | 参考 patch 里还有对应物、且残差小的比例（分母是全部 patch） | 最像干扰项下 AUC ≥ 0.70 |
+| `concentration` | 外点落在最密 3×3 区域里的比例 | 明显高于 1/49 才说明"改在一处" |
+| `residual_mean` | 互相匹配上的那些 patch 的平均残差 | 辅助参考 |
+
+`--space dino` 与 `--space clip` 各跑一次，就是"DINO 空间 vs CLIP 空间"那条消融。
+
+```bash
+python analysis/probe_dense.py --dataset cirr --split val --space dino --mining similar
+python analysis/probe_dense.py --dataset cirr --split val --space clip --mining similar
+```
+
+只读 `raw`，不用重抽任何东西。
+
 ## 约定
 
 - 每个脚本都必须有 `--output-root`，默认 `../CIR_data/analysis`，不允许写进 `runs/`；
