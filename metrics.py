@@ -38,8 +38,13 @@ def normalized_features(features) -> np.ndarray:
 
 
 def rank_query(query: Query, image_ids: Sequence[str], scores,
-               index: Mapping[str, int] | None = None) -> dict:
-    """Match COMBINER's reference masking and NumPy descending argsort, including ties."""
+               index: Mapping[str, int] | None = None, mask_reference: bool = True) -> dict:
+    """Match COMBINER's reference masking and NumPy descending argsort, including ties.
+
+    mask_reference=False reproduces the CLIP4Cir FashionIQ validation (src/validate.py,
+    compute_fiq_val_metrics): the full per-category split is the gallery and the reference
+    image stays in it. CIRR always masks the reference, as in both upstream repos.
+    """
     if hasattr(scores, "detach"):
         scores = scores.detach().float().cpu().numpy()
     scores = np.array(scores, dtype=np.float32, copy=True)
@@ -50,9 +55,13 @@ def rank_query(query: Query, image_ids: Sequence[str], scores,
     if index is None:
         index = {name: i for i, name in enumerate(image_ids)}
     source = index[query.reference]
-    scores[source] = -10e10
+    if not mask_reference and query.category == "cirr":
+        raise ValueError("CIRR always removes the reference from the ranking.")
+    if mask_reference:
+        scores[source] = -10e10
     order = np.argsort(-scores)
-    order = order[order != source]
+    if mask_reference:
+        order = order[order != source]
     # The inverse permutation gives an exact 1-based rank for each retained image.
     ranks = np.zeros(len(image_ids), dtype=np.int64)
     ranks[order] = np.arange(1, len(order) + 1)

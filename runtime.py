@@ -16,18 +16,6 @@ import torch
 import torch.distributed as dist
 
 
-def arguments(description):
-    parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr"])
-    parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
-    parser.add_argument("--model-path", type=Path, default=Path("../Qwen/Qwen3-VL-Embedding-2B"))
-    parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/runs"))
-    parser.add_argument("--run", default="main", help="Experiment directory name under the dataset.")
-    parser.add_argument("--limit", type=int, default=0, help="Maximum query count (0 = all).")
-    parser.add_argument("--clean", action="store_true", help="Reset outputs for this stage only.")
-    return parser
-
-
 def experiment_dir(args):
     if args.run in {"", ".", ".."} or Path(args.run).name != args.run:
         raise ValueError("--run must be a single directory name")
@@ -38,11 +26,12 @@ def experiment_dir(args):
 
 @contextmanager
 def distributed():
+    """Plain `python x.py` works on a single GPU; torchrun gives one process per GPU."""
     local = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(local)
     device = torch.device("cuda", local)
     if not torch.cuda.is_bf16_supported():
-        raise RuntimeError("The Qwen BF16 configuration requires a BF16-capable GPU.")
+        raise RuntimeError("The bf16 configuration requires a BF16-capable GPU.")
     world = int(os.environ.get("WORLD_SIZE", "1"))
     if world > 1:
         dist.init_process_group("nccl", timeout=timedelta(hours=2), device_id=device)
@@ -113,10 +102,14 @@ def inputs_signature(args, bench):
 
 
 def model_signature(directory):
-    if not list(directory.glob("*.safetensors")):
-        raise FileNotFoundError(f"No downloaded Qwen safetensors in {directory}")
+    """Hash the checkpoint files that exist; a wrong path fails loudly."""
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Missing model directory: {directory}")
     files = sorted(p for p in directory.iterdir() if p.is_file()
-                   and p.suffix in {".safetensors", ".json", ".jinja", ".txt", ".model"})
+                   and p.suffix in {".safetensors", ".bin", ".json", ".jinja", ".txt", ".model"})
+    if not files:
+        raise FileNotFoundError(f"No weight/config files in {directory}")
     return {p.name: digest_file(p) for p in files}
 
 
@@ -158,15 +151,15 @@ def stage_directory(path, config, clean, rank):
             lock.close()
 
 
-def run_config(args, bench, rank, sources):
+def run_config(args, bench, rank, sources, model_dir):
     config = {key: str(value) if isinstance(value, Path) else value
               for key, value in vars(args).items() if key not in {"clean", "output_root"}}
     if rank == 0:
-        print("Checking dataset files and Qwen checkpoint identity ...", flush=True)
+        print("Hashing inputs and the frozen model directory ...", flush=True)
         config["inputs"] = inputs_signature(args, bench)
-        config["base_model"] = model_signature(args.model_path)
+        config["model_files"] = model_signature(model_dir)
         config["source"] = {name: digest_file(Path(__file__).with_name(name)) for name in sources}
         config["torch"] = str(torch.__version__)
-        config["packages"] = {name: version(name) for name in ("transformers", "peft", "qwen-vl-utils")}
+        config["packages"] = {name: version(name) for name in ("transformers", "peft")}
         config["seed"] = 42
     return config

@@ -1,16 +1,19 @@
-"""Offline feature assets shared by training and evaluation.
+"""Offline feature assets shared by extraction, training and evaluation.
 
-Layout (root defaults to ../CIR_data/assets, see README section 3):
+Layout (root defaults to ../CIR_data/assets, see README section 2):
 
-    <root>/<dataset>/global/<split>/{global.f16, cls.f16, index.json, config.json}
-    <root>/<dataset>/raw   /<split>/{cpatch.f16, dpatch_mid.f16, dpatch_last.f16, index.json, config.json}
-    <root>/<dataset>/part  /<split>/{ptok.f16, desc.f16, index.json, config.json}
+    <root>/<dataset>/global  /<split>/{global.f16, cls.f16, index.json, config.json}
+    <root>/<dataset>/value   /<split>/{cvalue.f16, index.json, config.json}
+    <root>/<dataset>/derived /<split>/{umode_c.f16, umode_d.f16, index.json, config.json}
+    <root>/<dataset>/derived /{hub_svd.pt, hub_svd.json}
+    <root>/<dataset>/derived /dino_hub_coords_<split>.pt
 
 Every flat file is row aligned with index.json, so a random access is one numpy slice.
-`global` covers every image of the split, `raw` keeps the backbone patch tensors so the part
-stage never has to re-run a backbone, and `part` is derived from `raw` (same index, pure CPU).
-Nothing here silently repairs a mismatch: a wrong shape, a missing index or a changed
-config raises.
+`global` covers every image of the split with the two tower globals, `value` keeps the CLIP
+last-attention value tokens that the query reader and the local modes need, and `derived`
+holds the two light caches the method consumes (spatial modes and CLIP<->DINOv3 hub
+coordinates). Nothing here silently repairs a mismatch: a wrong shape, a missing index or a
+changed config raises.
 """
 
 import json
@@ -18,34 +21,33 @@ from pathlib import Path
 
 import numpy as np
 
-from spec import CLIP_DIM, CLIP_TOKENS, DINO_TOKENS, PARTS
+from spec import CLIP_DIM, CLIP_TOKENS, LOCAL_MODES, DINO_TOKENS
 
 DEFAULT_ASSETS = Path("../CIR_data/assets")
 
-# Row shapes per stage. Kept here so extraction and both consumers agree.
+# Row shapes per stage. Kept here so extraction and every consumer agree.
 GLOBAL_SHAPES = {"global": (CLIP_DIM,), "cls": (1024,)}
-# ptok: CLIP patch tokens pooled inside each part (CLIP space, 12 KB/image)
-# desc: DINOv3 part descriptor, used only for routing (16 KB/image)
-PART_SHAPES = {"ptok": (PARTS, CLIP_DIM), "desc": (PARTS, 1024),
-               "cent": (PARTS, 2)}
 # cvalue: CLIP patch tokens from the last attention layer's **value** projection. The global
 # CLS is an attention-weighted sum of those same values, so a masked sum of them is the
 # "region-aware CLS" (TextRegion, arXiv 2505.23769) and stays close to the text space.
-# cpatch: CLIP last-layer patch tokens (post-MLP); kept as the previous, weaker variant.
-# dpatch_mid / dpatch_last: DINOv3 patch tokens at depth 18 and at the last layer (0.9 MB each)
+VALUE_SHAPES = {"cvalue": (CLIP_TOKENS, CLIP_DIM)}
+# raw: kept only for provenance / reprobes. Training and evaluation never read it.
 RAW_SHAPES = {"cpatch": (CLIP_TOKENS, CLIP_DIM), "dpatch_mid": (DINO_TOKENS, 1024),
               "dpatch_last": (DINO_TOKENS, 1024)}
-VALUE_SHAPES = {"cvalue": (CLIP_TOKENS, CLIP_DIM)}
+# derived: top LOCAL_MODES eigenvectors E of the joint spatial Gram C C^T + D D^T (derive.py),
+# stored as umode_c = E^T C (CLIP value space) and umode_d = E^T D (DINOv3 last layer, 16x16).
+DERIVED_SHAPES = {"umode_c": (LOCAL_MODES, CLIP_DIM), "umode_d": (LOCAL_MODES, 1024)}
 
-DTYPES = {"global": np.float16, "cls": np.float16, "ptok": np.float16, "desc": np.float16,
-          "cent": np.float16,
+DTYPES = {"global": np.float16, "cls": np.float16,
           "cpatch": np.float16, "dpatch_mid": np.float16, "dpatch_last": np.float16,
-          "cvalue": np.float16}
+          "cvalue": np.float16, "umode_c": np.float16, "umode_d": np.float16}
+
+STAGES = ("global", "raw", "value", "derived")
 
 
 def stage_dir(root, dataset, stage):
-    if stage not in {"global", "raw", "value", "part"}:
-        raise ValueError(f"Unknown asset stage {stage!r}; use global, raw, value or part.")
+    if stage not in STAGES:
+        raise ValueError(f"Unknown asset stage {stage!r}; use one of {STAGES}.")
     return Path(root) / dataset / stage
 
 
@@ -60,13 +62,13 @@ def shapes_for(stage):
         return dict(RAW_SHAPES)
     if stage == "value":
         return dict(VALUE_SHAPES)
-    if stage == "part":
-        return dict(PART_SHAPES)
+    if stage == "derived":
+        return dict(DERIVED_SHAPES)
     raise ValueError(f"Unknown asset stage {stage!r}")
 
 
 def row_shape(name):
-    for table in (GLOBAL_SHAPES, RAW_SHAPES, VALUE_SHAPES, PART_SHAPES):
+    for table in (GLOBAL_SHAPES, RAW_SHAPES, VALUE_SHAPES, DERIVED_SHAPES):
         if name in table:
             return table[name]
     raise KeyError(f"Unknown asset array {name!r}")
@@ -113,7 +115,7 @@ def open_rows(directory, name, count, mode="r"):
 
 
 def write_config(directory, config, clean):
-    """A stage may only be reused when its extraction settings are identical."""
+    """A stage may only be reused when its derivation settings are identical."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "config.json"

@@ -1,255 +1,297 @@
-"""Rank original CIR benchmark galleries with native or fine-tuned Qwen embeddings."""
+"""Evaluate a trained checkpoint (or zero-shot CLIP baseline) on FashionIQ and CIRR.
 
-import hashlib
-import io
-from dataclasses import replace
+FashionIQ dual-protocol support from the exact same extracted val assets:
+  --protocol standard   Full per-category split (~15.4k images), reference NOT masked.
+                        Matches TME / REBIND / RGCC / FactEmbed / CLIP4Cir.
+  --protocol combiner   Caption-only val gallery (~8.6k images), reference masked.
+                        Matches COMBINER (IEEE TIP'26, 72.77 mean).
+  --protocol both       Evaluates both protocols in a single pass (default for FashionIQ).
+
+CIRR always evaluates on the full gallery with reference masked, writing metrics.json on val
+and official submission payloads (recall.json, recall_subset.json) on test1.
+
+Examples (run from CIR_code/):
+  python evaluate.py --dataset fashioniq --split val --run ours-b4 --tag b4
+  python evaluate.py --dataset cirr --split val --run ours-b4 --tag b4
+  python evaluate.py --dataset cirr --split test1 --run ours-b4 --tag b4
+"""
+
+import argparse
+import json
+import time
 from pathlib import Path
 
 import torch
-import torch.distributed as dist
+import torch.nn.functional as F
 from tqdm import tqdm
 
+import assets
+from backbone import ClipTower
 from data import load_split
-from gallery_cache import gallery_config, gallery_inputs, shard_file, shards, shared_gallery
-from metrics import PROTOCOL, cirr_submission, normalized_features, rank_query, scope_signature, summarize
-from model import CIRModel
-from plain_lora import PlainLoRA, adapter_stage, add_lora_targets
-from report import (CIRR_COUNTS, SR_LKA_LABELS, matched_combiner, matching_native,
-                    render_report, same_retrieval_source)
-from runtime import (arguments, distributed, experiment_dir, read_json, run_config,
-                     stage_directory, synchronize, write_json)
-from visualize_retrieval import write_retrieval_examples
+from datapool import FeaturePool, load_hub
+from method import CIRModel, VARIANT_FLAGS
+from metrics import PROTOCOL, cirr_submission, rank_query, scope_signature, summarize
+from runtime import distributed, experiment_dir, synchronize, write_json
 
 
-# Only the two modes whose code still lives in this repository. The SR-LKA and visual-edit
-# checkpoints are gone; passing them would fail on a missing package, so they are not offered.
-LABELS = {"base": "Qwen3-VL-Embedding-2B", "plain_lora": "Plain LoRA + InfoNCE"}
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr"])
+    parser.add_argument("--split", required=True, choices=["val", "test1"])
+    parser.add_argument("--run", default="ours-b4")
+    parser.add_argument("--tag", default="ours", help="Subfolder under eval/.")
+    parser.add_argument("--checkpoint", type=Path, help="Defaults to <run>/train/last.pt.")
+    parser.add_argument("--protocol", choices=["both", "standard", "combiner"], default="both",
+                        help="FashionIQ gallery protocol (ignored on CIRR).")
+    parser.add_argument("--baseline", choices=["none", "add", "image", "text"], default="none",
+                        help="Zero-shot CLIP-H baseline instead of a trained checkpoint.")
+    parser.add_argument("--baseline-scale", type=float, default=1.0)
+    parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
+    parser.add_argument("--assets-root", type=Path, default=assets.DEFAULT_ASSETS)
+    parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/runs"))
+    parser.add_argument("--clip-path", type=Path,
+                        default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
+    parser.add_argument("--basis", choices=["displacement", "static"], default=None,
+                        help="Override hub basis (defaults to checkpoint meta).")
+    parser.add_argument("--topk", type=int, default=100, help="Top-K candidates for local rerank.")
+    parser.add_argument("--no-local", action="store_true", help="Disable local rerank at eval.")
+    parser.add_argument("--block", type=int, default=256, help="Queries per resumable shard.")
+    parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--clean", action="store_true")
+    return parser.parse_args()
 
 
-def frozen_gallery_root(experiment, split, identity, clean, rank, world):
-    """Reuse an existing main-run native gallery across experiments with the exact same inputs."""
-    local = experiment / "eval" / "base" / split / "gallery_cache"
-    if experiment.name == "main" or clean:
-        return local
-    main = experiment.parent / "main" / "eval" / "base" / split / "gallery_cache"
-    reuse = [False]
-    if rank == 0:
-        reuse[0] = any(read_json(path) == identity for path in main.glob("*/config.json"))
-    if world > 1:
-        dist.broadcast_object_list(reuse, src=0)
-    return main if reuse[0] else local
+class ZeroShotCLIP:
+    """Zero-shot CLIP-H query scorer sharing the same interface as CIRModel."""
+
+    def __init__(self, clip, mode, scale):
+        self.clip = clip.eval()
+        self.mode = mode
+        self.scale = float(scale)
+        self.variant = f"zs-{mode}"
+        self.flags = dict(gate=False, phi=False, calibrate=False,
+                          complement=False, keep_gate=False, local=False)
+
+    def encode_text(self, captions, device):
+        return self.clip.encode_text(captions, device)
+
+    def gallery_vectors(self, clip_global, dino_cls):
+        return F.normalize(clip_global.float(), dim=-1)
+
+    def encode_query(self, ref_clip, ref_dino, ref_values, word, word_mask, text_eos):
+        ref = F.normalize(ref_clip.float(), dim=-1)
+        txt = F.normalize(text_eos.float(), dim=-1)
+        if self.mode == "text":
+            target = txt
+        elif self.mode == "image":
+            target = ref
+        else:
+            target = F.normalize(ref + self.scale * txt, dim=-1)
+        return {"reference": ref, "target": target}
+
+    def score_first(self, query, gallery_vec, gal_dino=None, ref_dino=None):
+        return query["target"] @ gallery_vec.t()
+
+
+def load_eval_model(args, run_dir, device):
+    clip = ClipTower(args.clip_path, need_text=True, need_vision=False).to(device)
+    if args.baseline != "none":
+        return ZeroShotCLIP(clip, args.baseline, args.baseline_scale), "displacement"
+
+    ckpt = args.checkpoint or (run_dir / "train" / "last.pt")
+    if not ckpt.is_file():
+        raise FileNotFoundError(f"Missing checkpoint {ckpt}. Train first or pass --baseline.")
+    payload = torch.load(ckpt, map_location="cpu", weights_only=False)
+    meta = payload["meta"]
+    variant = meta["variant"]
+    basis = args.basis or meta.get("basis", "displacement")
+    hub = load_hub(args.assets_root, args.dataset, basis) if VARIANT_FLAGS[variant]["complement"] else None
+
+    model = CIRModel(clip, hub=hub, variant=variant)
+    lora_cfg = meta.get("lora")
+    if lora_cfg is not None:
+        model.enable_text_lora(lora_cfg["rank"], lora_cfg["alpha"], dropout=lora_cfg.get("dropout", 0.0))
+    model.load_trainable_state(payload["weights"])
+    model.to(device).eval()
+    return model, basis
 
 
 @torch.inference_mode()
-def query_rankings(bench, model, galleries, directory, batch, rank, world):
-    indices = {c: {name: i for i, name in enumerate(names)} for c, names in bench.galleries.items()}
-    local = list(shards(len(bench.queries), batch, rank, world))
-    with tqdm(total=sum(end - start for start, end in local), desc="Queries (rank 0 share)",
-              unit="query", disable=rank != 0) as bar:
-        for start, end in local:
-            path = shard_file(directory, start, end, "json")
-            if not path.exists():
-                rows = bench.queries[start:end]
-                vectors = normalized_features(model.encode_query([bench.image_paths[q.reference] for q in rows],
-                                                                 [q.caption for q in rows]))
-                records = [None] * len(rows)
-                for category in dict.fromkeys(q.category for q in rows):
-                    which = [i for i, q in enumerate(rows) if q.category == category]
-                    scores = vectors[which] @ galleries[category].T
-                    for i, score in zip(which, scores):
-                        records[i] = rank_query(rows[i], bench.galleries[category], score, indices[category])
-                write_json(path, records)
-            bar.update(end - start)
-    synchronize()
-    if rank != 0:
-        return None
+def build_static_galleries(model, pool, gallery_dict, need_hub):
+    """Precompute static gallery vectors v~_j (and hub terms) ONCE per category."""
+    rows_by_cat, pos_by_cat = pool.gallery_index(gallery_dict)
+    cache = {}
+    for cat, g_rows in rows_by_cat.items():
+        g_vec = model.gallery_vectors(
+            pool.clip_global[g_rows].to(pool.device),
+            pool.dino_cls[g_rows].to(pool.device),
+        )
+        gal_dino = pool.dino_hub_of(g_rows) if need_hub else None
+        cache[cat] = {
+            "rows": g_rows,
+            "names": gallery_dict[cat],
+            "pos": pos_by_cat[cat],
+            "vec": g_vec,
+            "dino": gal_dino,
+        }
+    return cache
+
+
+@torch.inference_mode()
+def score_block(model, pool, rows, gallery_cache, mask_ref, use_local, topk):
+    """Score one block of queries against cached static galleries + Top-K local rerank."""
+    device = pool.device
+    ref_rows = pool.rows([q.reference for q in rows])
+    word, word_mask, text_eos = model.encode_text([q.caption for q in rows], device)
+    ref_vals = pool.values_of(ref_rows) if model.flags["gate"] else None
+    query = model.encode_query(
+        pool.clip_global[ref_rows].to(device),
+        pool.dino_cls[ref_rows].to(device),
+        ref_vals, word, word_mask, text_eos,
+    )
+
     records = []
-    for start, end in shards(len(bench.queries), batch):
-        path = shard_file(directory, start, end, "json")
-        part = read_json(path)
-        expected = [(q.key, q.category) for q in bench.queries[start:end]]
-        if [(r["key"], r["category"]) for r in part] != expected:
-            raise ValueError(f"Query identities differ in {path}. Rebuild this stage with --clean.")
-        records.extend(part)
+    for cat in dict.fromkeys(q.category for q in rows):
+        idx = [i for i, q in enumerate(rows) if q.category == cat]
+        g = gallery_cache[cat]
+        sub_q = {k: v[idx] for k, v in query.items()}
+        ref_dino = pool.dino_hub_of(ref_rows[idx]) if model.flags["complement"] else None
+        s1 = model.score_first(sub_q, g["vec"], gal_dino=g["dino"], ref_dino=ref_dino)
+
+        for local_i, q_i in enumerate(idx):
+            item = rows[q_i]
+            row_score = s1[local_i]
+            if use_local and topk > 1:
+                take = min(topk, row_score.numel())
+                top_pos = torch.topk(row_score, take).indices
+                top_asset_rows = g["rows"][top_pos.cpu()]
+                u_c, u_d = pool.modes_of(top_asset_rows)
+                spaces = model.local_subspaces(u_c, u_d).unsqueeze(0)        # [1, take, d, k]
+                one_q = {k: v[local_i:local_i + 1] for k, v in sub_q.items()}
+                bonus = model.score_local(one_q, spaces)[0]                  # [take]
+                row_score = row_score.clone()
+                row_score[top_pos] = row_score[top_pos] + bonus
+            records.append(rank_query(item, g["names"], row_score.cpu(), g["pos"], mask_reference=mask_ref))
     return records
 
 
-def write_results(bench, mode, records, path, context, reproduced):
-    if len(records) != context["queries"]:
-        raise ValueError(f"Expected {context['queries']} query rankings, got {len(records)}.")
-    partial = context["partial"]
-    if bench.split == "val":
-        metrics = {**context, **summarize(bench.dataset, records)}
-        write_json(path / "metrics.json", metrics)
-    else:
-        if not partial and len(records) != CIRR_COUNTS["test1"]:
-            raise ValueError(f"Full rc2 test1 requires {CIRR_COUNTS['test1']} pairs, got {len(records)}.")
-        global_predictions, subset_predictions = cirr_submission(records)
-        prefix = "sampled_" if partial else ""
-        global_file, subset_file = f"{prefix}recall.json", f"{prefix}recall_subset.json"
-        for filename, payload in ((global_file, global_predictions), (subset_file, subset_predictions)):
-            dest = path / filename
-            write_json(dest, payload)
-            if dest.stat().st_size > 5 * 1024 ** 2:
-                raise ValueError(f"CIRR submission exceeds the official 5 MiB limit: {dest}")
-        context.update(global_file=global_file, subset_file=subset_file)
-        if not partial:
-            print(f"CIRR submissions: {path / global_file} and {path / subset_file}", flush=True)
-            print(f"Record server percentages using python report.py --run-dir {path} "
-                  "--global-recall R1 R5 R10 R50 --subset-recall RS1 RS2 RS3", flush=True)
-    write_json(path / "report_context.json", context)
-    native = matching_native(path)
-    render_report(path, context, native, reproduced)
-    if bench.split == "val":
-        native_dir = path.parents[2] / "base" / bench.split / path.name if native is not None else None
-        write_retrieval_examples(bench, mode, records, path / "retrieval_examples.png", native_dir)
+def active_protocols(dataset, requested):
+    if dataset == "cirr":
+        return [("cirr", False)]
+    if requested == "both":
+        return [("standard", False), ("combiner", True)]
+    if requested == "standard":
+        return [("standard", False)]
+    return [("combiner", True)]
 
 
-def evaluate(args, rank, world, device):
-    stage = adapter_stage(args)
-    if args.batch_size < 1:
-        raise ValueError("--batch-size must be positive.")
-    bench = load_split(args.data_root, args.dataset, args.split, args.limit, rank == 0)
-    experiment = experiment_dir(args)
-    scope = f"first-{args.limit}" if args.limit else "all"
-    stage_dir = experiment / "eval" / stage / args.split
-    path = stage_dir / scope
-    if rank == 0:
-        label = LABELS[args.mode]
-        if args.mode == "plain_lora" and args.lora_targets == "all-linear":
-            label += " (all-linear)"
-        context = {"dataset": bench.dataset, "split": bench.split, "method_label": label,
-                   "partial": len(bench.queries) < bench.total_queries, "protocol": PROTOCOL,
-                   "scope_sha256": scope_signature(bench), "queries": len(bench.queries)}
-        reproduced = matched_combiner(args.combiner_metrics, context, path)
-    sources = ("evaluate.py", "model.py", "method.py", "data.py", "gallery_cache.py",
-               "metrics.py", "report.py", "runtime.py", "visualize_retrieval.py")
-    if args.mode == "plain_lora":
-        sources += ("plain_lora.py",)
-    config = run_config(args, bench, rank, sources)
-    clean_gallery = config.pop("clean_gallery", False)
-    config.pop("combiner_metrics", None)  # A report input does not alter embeddings or rankings.
-    config["protocol"] = PROTOCOL
-    # Use the complete image split as the reusable feature index. FashionIQ scores
-    # only the official COMBINER candidate subset of those rows, in its original order.
-    feature_bench = replace(bench, galleries=bench.index_galleries or bench.galleries)
-    adapter = None
-    model_args = {"mode": args.mode}
-    if args.mode != "base":
-        checkpoint = experiment / "train" / stage / "adapter.pt"
-        # Hash exactly the bytes loaded, even if another process publishes a new checkpoint.
-        payload = checkpoint.read_bytes()
-        config["adapter_sha256"] = hashlib.sha256(payload).hexdigest()
-        adapter = torch.load(io.BytesIO(payload), weights_only=True, map_location="cpu")
-        del payload
-        model_args = adapter["model_args"]
-        if (adapter["dataset"], model_args["mode"]) != (args.dataset, args.mode):
-            raise ValueError(f"Adapter dataset/mode differs from the requested run: {checkpoint}")
-        if args.mode == "plain_lora":
-            # The original plain_lora checkpoints used attention projections exclusively.
-            targets = model_args.setdefault("lora_targets", "attention")
-            if targets != args.lora_targets:
-                raise ValueError(f"{checkpoint} uses {targets!r} projections, requested {args.lora_targets!r}.")
-        if rank == 0 and adapter["base_model"] != config["base_model"]:
-            raise ValueError(f"Base model files differ from those used to train {checkpoint}.")
-    architecture = model_args.get("architecture")
-    learned_gallery = architecture in {"joint_visual", "dual_view", "target_location", "vision_retrieval"}
-    if rank == 0:
-        if args.mode in SR_LKA_LABELS:
-            from sr_lka.provenance import package_sources
-            modules = ["encoder.py", "model.py"]
-            if architecture == "joint_visual":
-                modules.extend(["joint.py", "visual_cache.py"])
-                context["method_label"] = "SR-LKA (joint visual)"
-            elif architecture == "dual_view":
-                modules.append("dual_view.py")
-                context["method_label"] = "SR-LKA (dual view)"
-            elif architecture == "target_location":
-                modules.extend(["dual_view.py", "location.py"])
-                context["method_label"] = f"SR-LKA (target location, {model_args['variant']})"
-            elif architecture == "vision_retrieval":
-                modules.append("vision_retrieval.py")
-                context["method_label"] = f"SR-LKA (visual retrieval, {model_args['view']})"
-            config["source"].update(package_sources(*modules))
-        image_signature = gallery_inputs(feature_bench, args.data_root)
-        # Scope comparisons also include pixel bytes if an image was replaced with identical file metadata.
-        config["inputs"] = hashlib.sha256((config["inputs"] + image_signature).encode()).hexdigest()
-        manifest = path / "config.json"
-        if manifest.is_file() and not (args.clean or clean_gallery):
-            saved = read_json(manifest)
-            old_attention = (args.mode == "plain_lora" and args.lora_targets == "attention"
-                             and "lora_targets" not in saved)
-            if same_retrieval_source(saved.get("source"), config["source"], old_attention=old_attention):
-                # Resumed shards retain the source recorded when they were computed.
-                config["source"] = saved["source"]
-                if old_attention:
-                    del config["lora_targets"]
-        config["gallery"] = gallery_config(config, image_signature, device)
-        if args.mode == "plain_lora":
-            config["gallery"]["source"]["plain_lora.py"] = config["source"]["plain_lora.py"]
-        elif learned_gallery:
-            config["gallery"]["source"].update({k: v for k, v in config["source"].items()
-                                                if k.startswith("sr_lka/")})
-        elif args.mode in SR_LKA_LABELS:
-            config["gallery"].update(mode="base", adapter_sha256=None)
-    with stage_directory(path, config, args.clean or clean_gallery, rank):
-        settings = read_json(path / "config.json")
-        if adapter and settings["adapter_sha256"] != config["adapter_sha256"]:
-            raise ValueError("Workers loaded different adapter revisions. Relaunch with a stable checkpoint.")
-        if architecture == "target_location":
-            from sr_lka.location import LocationEncoder
-            encoder = LocationEncoder
-        elif architecture == "vision_retrieval":
-            from sr_lka.vision_retrieval import VisionRetrievalEncoder
-            encoder = VisionRetrievalEncoder
-        elif architecture == "dual_view":
-            from sr_lka.dual_view import DualViewEncoder
-            encoder = DualViewEncoder
-        elif args.mode in SR_LKA_LABELS:
-            from sr_lka.encoder import SRLKAEncoder
-            encoder = SRLKAEncoder
-        else:
-            encoder = PlainLoRA if args.mode == "plain_lora" else CIRModel
-        model = encoder(args.model_path, **model_args)
-        if adapter:
-            model.load_adapter_state(adapter["weights"])
-            del adapter
-        model.to(device).eval()
+def main():
+    args = parse_args()
+    run_dir = experiment_dir(args)
+    if args.tag in {"", ".", ".."} or Path(args.tag).name != args.tag:
+        raise ValueError("--tag must be a single directory name.")
+
+    label = args.tag if args.baseline == "none" else f"zs-{args.baseline}"
+    if args.baseline != "none" and args.baseline_scale != 1.0:
+        label = f"{label}-s{args.baseline_scale:g}"
+    output = run_dir / "eval" / label / args.split / (f"first-{args.limit}" if args.limit else "all")
+
+    with distributed() as runtime:
+        rank, world, device = runtime
+        bench = load_split(args.data_root, args.dataset, args.split, args.limit, rank == 0)
+        model, basis = load_eval_model(args, run_dir, device)
+        use_local = bool(model.flags["local"]) and not args.no_local
+
+        pool = FeaturePool(
+            args.assets_root, bench, device,
+            basis=basis,
+            need_hub=model.flags["complement"],
+            need_values=model.flags["gate"],
+            need_modes=use_local,
+        )
+
+        proto_list = active_protocols(bench.dataset, args.protocol)
         if rank == 0:
-            query_count = len(bench.queries)
-            subset = "sampled" if query_count < bench.total_queries else "full"
-            sizes = ", ".join(f"{c}={len(names)}" for c, names in bench.galleries.items())
-            print(model.describe(), flush=True)
-            print(f"Evaluation | {bench.dataset}/{bench.split} | {subset}: {query_count}/{bench.total_queries} "
-                  f"queries | full galleries: {sizes} | {world} GPU(s) | {path}", flush=True)
-        gallery_root = stage_dir / "gallery_cache"
-        if args.mode in SR_LKA_LABELS and not learned_gallery:
-            gallery_root = frozen_gallery_root(experiment, args.split, settings["gallery"],
-                                              clean_gallery, rank, world)
-        indexed = shared_gallery(feature_bench, model, device, gallery_root, settings["gallery"],
-                                 clean_gallery, rank, world)
-        galleries = {}
-        for category, names in bench.galleries.items():
-            matrix = indexed[category]
-            if names != feature_bench.galleries[category]:
-                locations = {name: i for i, name in enumerate(feature_bench.galleries[category])}
-                matrix = matrix[[locations[name] for name in names]]
-            galleries[category] = normalized_features(matrix)
-        records = query_rankings(bench, model, galleries, path / "rankings", args.batch_size, rank, world)
-        if rank == 0:
-            write_results(bench, args.mode, records, path, context, reproduced)
+            print(
+                f"Eval | {bench.dataset}/{bench.split} | {len(bench.queries)} queries | "
+                f"{model.variant} | local={'on' if use_local else 'off'} (top-{args.topk}) | "
+                f"protocols={[p for p, _ in proto_list]} | {output}",
+                flush=True,
+            )
+            output.mkdir(parents=True, exist_ok=True)
+        synchronize()
+
+        summary_all = {}
+        for proto_name, mask_ref in proto_list:
+            if bench.dataset == "fashioniq" and proto_name == "standard":
+                gallery_dict = bench.index_galleries
+            else:
+                gallery_dict = bench.galleries
+                if bench.dataset == "cirr":
+                    mask_ref = True
+
+            g_cache = build_static_galleries(model, pool, gallery_dict, model.flags["complement"])
+            shard_dir = output / f"rankings_{proto_name}"
+            n_blocks = (len(bench.queries) + args.block - 1) // args.block
+            my_blocks = [b for b in range(n_blocks) if b % world == rank]
+
+            elapsed = 0.0
+            for b in tqdm(my_blocks, desc=f"{proto_name} (rank 0)", unit="block", disable=rank != 0):
+                start, end = b * args.block, min((b + 1) * args.block, len(bench.queries))
+                shard = shard_dir / f"{start:06d}-{end:06d}.json"
+                expected = [q.key for q in bench.queries[start:end]]
+                if shard.is_file() and not args.clean:
+                    with shard.open(encoding="utf-8") as handle:
+                        if [r["key"] for r in json.load(handle)] != expected:
+                            raise ValueError(f"{shard} has mismatched queries; re-run with --clean.")
+                    continue
+                t0 = time.perf_counter()
+                recs = score_block(model, pool, bench.queries[start:end], g_cache, mask_ref,
+                                   use_local, args.topk)
+                elapsed += time.perf_counter() - t0
+                write_json(shard, recs)
+            synchronize()
+
+            if rank != 0:
+                continue
+
+            records = []
+            for b in range(n_blocks):
+                start, end = b * args.block, min((b + 1) * args.block, len(bench.queries))
+                with (shard_dir / f"{start:06d}-{end:06d}.json").open(encoding="utf-8") as handle:
+                    records.extend(json.load(handle))
+
+            ms_per_q = 1e3 * elapsed / max(1, len(bench.queries))
+            if bench.split == "val":
+                report = summarize(bench.dataset, records)
+                report["ms_per_query"] = round(ms_per_q, 2)
+                report["gallery_sizes"] = {k: len(v) for k, v in gallery_dict.items()}
+                report["mask_reference"] = mask_ref
+                summary_all[proto_name] = report
+                print(f"\n=== Protocol: {proto_name} (mask_ref={mask_ref}, {ms_per_q:.2f} ms/q) ===")
+                print(json.dumps(report["metrics"], indent=2), flush=True)
+            else:
+                g_sub, s_sub = cirr_submission(records)
+                write_json(output / "recall.json", g_sub)
+                write_json(output / "recall_subset.json", s_sub)
+                print(f"Wrote CIRR test1 submission: {output}/recall.json & recall_subset.json", flush=True)
+
+        if rank == 0 and bench.split == "val":
+            payload = {
+                "dataset": bench.dataset,
+                "split": bench.split,
+                "variant": model.variant,
+                "basis": basis,
+                "topk": args.topk,
+                "local": use_local,
+                "protocol_ref": PROTOCOL,
+                "scope_sha256": scope_signature(bench),
+                "results": summary_all,
+            }
+            write_json(output / "metrics.json", payload)
+            print(f"Saved metrics: {output / 'metrics.json'}", flush=True)
 
 
 if __name__ == "__main__":
-    parser = arguments(__doc__)
-    parser.add_argument("--mode", choices=tuple(LABELS), default="base")
-    add_lora_targets(parser)
-    parser.add_argument("--split", choices=("val", "test1"), default="val")
-    parser.add_argument("--batch-size", type=int, default=8, help="Number of examples per GPU forward.")
-    parser.add_argument("--combiner-metrics", type=Path,
-                        help="COMBINER validation metrics or official test1 scores for these same queries.")
-    parser.add_argument("--clean-gallery", action="store_true",
-                        help="Rebuild the matching shared gallery and this query scope.")
-    args = parser.parse_args()
-    with distributed() as runtime:
-        evaluate(args, *runtime)
+    main()
