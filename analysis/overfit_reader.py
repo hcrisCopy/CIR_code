@@ -121,8 +121,16 @@ def mine(queries, pooled, galleries, position, vectors, row, count):
         score[located[query.reference]] = -1e9
         score[located[query.target]] = -1e9
         top = torch.topk(score, min(count, len(names) - 2)).indices.cpu().tolist()
+        picked = [names[j] for j in top]
+        group = set(query.group)
         out.append({"key": query.key, "reference": query.reference,
-                    "positive": query.target, "negatives": [names[j] for j in top]})
+                    "positive": query.target, "negatives": picked,
+                    # A negative that shares the reference is the same kind of object as the
+                    # positive -- "the reference, edited" -- and can only be rejected by
+                    # understanding the instruction. Splitting the two groups is what tells a
+                    # module that reads the instruction apart from one that only measures
+                    # "how close is this to the reference".
+                    "same_group": [name in group for name in picked]})
     return out
 
 
@@ -147,7 +155,11 @@ def prepare(args, split, count, tower, device):
         words = [words[i] for i in keep]
         masks = [masks[i] for i in keep]
         pooled = [pooled[i] for i in keep]
-        rows, source = [known[query.key] for query in queries], "shortlist"
+        rows = [{**known[query.key],
+                 "same_group": [name in set(query.group)
+                                for name in known[query.key]["negatives"]]}
+                for query in queries]
+        source = "shortlist"
     else:
         directory = assets.split_dir(args.assets_root, args.dataset, "global", split)
         ids = assets.read_index(directory)
@@ -160,7 +172,9 @@ def prepare(args, split, count, tower, device):
         source = "mined"
 
     items = [{**row, "caption": query.caption, "pooled": pooled[i],
-              "negatives": row["negatives"][:args.negatives]}
+              "negatives": row["negatives"][:args.negatives],
+              "same_group": row.get("same_group",
+                                    [False] * len(row["negatives"]))[:args.negatives]}
              for i, (row, query) in enumerate(zip(rows, queries))]
     keep = [i for i, item in enumerate(items) if len(item["negatives"]) >= 2]
     items = [items[i] for i in keep]
@@ -207,6 +221,32 @@ def scores_for(reader, patches, coarse, words, masks, items, batch_size, device)
     return torch.cat(reader_out), torch.cat(coarse_out), torch.cat(ref_out)
 
 
+def fmt(value):
+    """Format a metric that may be absent (FashionIQ has no reference groups)."""
+    return "n/a" if value is None else f"{value:.2f}"
+
+
+def grouped_wins(table, items):
+    """Positive-vs-negative win rate, split by whether the negative shares the reference.
+
+    0.5 is chance. A module that only compares candidate to reference scores near 0.5 on the
+    same-group negatives and near 1.0 on the cross-group ones; a module that reads the
+    instruction has to lift both.
+    """
+    out = {}
+    for name, wanted in (("same_group", True), ("cross_group", False)):
+        wins = []
+        for row, item in zip(table, items):
+            flags = item["same_group"][:len(row) - 1]
+            pick = [i for i, flag in enumerate(flags) if flag == wanted]
+            if not pick:
+                continue
+            positive = row[0].item()
+            wins.append(float((row[1:][pick].numpy() < positive).mean()))
+        out[name] = float(np.mean(wins)) if wins else None
+    return out
+
+
 def register(table, negatives):
     values = table.numpy().reshape(-1)
     labels = np.array([1] + [0] * negatives, dtype=bool)
@@ -218,12 +258,14 @@ def evaluate(reader, patches, coarse, part, negatives, batch_size, device):
     items, words, masks = part
     table, coarse_table, ref_table = scores_for(reader, patches, coarse, words, masks,
                                                 items, batch_size, device)
-    return {"auc": register(table, negatives),
-            "coarse": register(coarse_table, negatives),
-            "refonly": register(ref_table, negatives),
-            "top1": top1(table),
-            "coarse_top1": top1(coarse_table),
-            "corr_ref": correlation(table, ref_table)}
+    stats = {"auc": register(table, negatives),
+             "coarse": register(coarse_table, negatives),
+             "refonly": register(ref_table, negatives),
+             "top1": top1(table),
+             "coarse_top1": top1(coarse_table),
+             "corr_ref": correlation(table, ref_table)}
+    stats.update(grouped_wins(table, items))
+    return stats
 
 
 def main():
@@ -290,10 +332,13 @@ def main():
             print(f"step {step + 1} | loss {loss.item():.4f} "
                   f"| train reader {train_stats['auc']:.4f} coarse {train_stats['coarse']:.4f} "
                   f"ref {train_stats['refonly']:.4f} top1 {train_stats['top1']:.3f} "
-                  f"corr {train_stats['corr_ref']:.2f}"
+                  f"corr {train_stats['corr_ref']:.2f} "
+                  f"same {fmt(train_stats['same_group'])} "
+                  f"cross {fmt(train_stats['cross_group'])}"
                   + (f" | holdout reader {held['auc']:.4f} coarse {held['coarse']:.4f} "
                      f"ref {held['refonly']:.4f} top1 {held['top1']:.3f} "
-                     f"corr {held['corr_ref']:.2f}" if held else ""), flush=True)
+                     f"corr {held['corr_ref']:.2f} same {fmt(held['same_group'])} "
+                     f"cross {fmt(held['cross_group'])}" if held else ""), flush=True)
 
     output = Path(args.output_root) / "overfit_reader" / args.dataset
     output.mkdir(parents=True, exist_ok=True)
