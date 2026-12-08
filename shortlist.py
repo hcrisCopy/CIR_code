@@ -94,7 +94,8 @@ def build(args, device):
     with target.open("w", encoding="utf-8") as handle:
         json.dump(payload, handle, ensure_ascii=False)
     print(f"Shortlist: {target} | {len(rows)} queries | {len(needed)} unique images\n"
-          f"Next: extract.py --stage part --split {args.split} --ids-from {target}", flush=True)
+          f"需要这些图的 part 资产时，先抽 raw 再派生 part；短名单本身不再决定抽哪些图。",
+          flush=True)
 
 
 def main():
