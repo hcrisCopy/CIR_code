@@ -341,9 +341,9 @@ def main():
     parser.add_argument("--what", required=True, choices=["hub", "coords", "modes", "neighbors"])
     parser.add_argument("--split", choices=["train", "val", "test1"],
                         help="Required for --what modes and --what coords.")
-    parser.add_argument("--basis", choices=["displacement", "static"], default="displacement",
+    parser.add_argument("--basis", choices=["displacement", "static"], default="static",
                         help="Which cross-covariance basis the coords table uses (Probe 1 "
-                             "chooses this; the method default is the displacement basis).")
+                             "showed static beats displacement on 4/5 pools).")
     parser.add_argument("--count", type=int, default=2, help="Neighbours per reference.")
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     parser.add_argument("--assets-root", type=Path, default=assets.DEFAULT_ASSETS)

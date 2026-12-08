@@ -50,7 +50,7 @@ def parse_args():
     parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/runs"))
     parser.add_argument("--clip-path", type=Path,
                         default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
-    parser.add_argument("--basis", choices=["displacement", "static"], default="displacement")
+    parser.add_argument("--basis", choices=["displacement", "static"], default="static")
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=128, help="Queries per GPU per step.")
     parser.add_argument("--lr-text", type=float, default=1e-4, help="Learning rate for text LoRA.")

@@ -17,7 +17,7 @@ import assets
 from derive import coords_path, hub_path, neighbors_path
 
 
-def load_hub(assets_root, dataset, basis="displacement"):
+def load_hub(assets_root, dataset, basis="static"):
     """Load whitening matrices, top-K cross-covariance basis, and tau0 init."""
     path = hub_path(assets_root, dataset)
     if not path.is_file():
@@ -45,7 +45,7 @@ def load_hub(assets_root, dataset, basis="displacement"):
 class FeaturePool:
     """In-memory globals + memmap-backed local tokens for one dataset split."""
 
-    def __init__(self, assets_root, bench, device, *, basis="displacement",
+    def __init__(self, assets_root, bench, device, *, basis="static",
                  need_hub=True, need_values=True, need_modes=True):
         self.dataset = bench.dataset
         self.split = bench.split

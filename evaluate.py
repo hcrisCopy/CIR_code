@@ -97,7 +97,7 @@ class ZeroShotCLIP:
 def load_eval_model(args, run_dir, device):
     clip = ClipTower(args.clip_path, need_text=True, need_vision=False).to(device)
     if args.baseline != "none":
-        return ZeroShotCLIP(clip, args.baseline, args.baseline_scale), "displacement"
+        return ZeroShotCLIP(clip, args.baseline, args.baseline_scale), "static"
 
     ckpt = args.checkpoint or (run_dir / "train" / "last.pt")
     if not ckpt.is_file():
@@ -105,7 +105,7 @@ def load_eval_model(args, run_dir, device):
     payload = torch.load(ckpt, map_location="cpu", weights_only=False)
     meta = payload["meta"]
     variant = meta["variant"]
-    basis = args.basis or meta.get("basis", "displacement")
+    basis = args.basis or meta.get("basis", "static")
     hub = load_hub(args.assets_root, args.dataset, basis) if VARIANT_FLAGS[variant]["complement"] else None
 
     model = CIRModel(clip, hub=hub, variant=variant)
