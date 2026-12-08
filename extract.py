@@ -41,7 +41,8 @@ import assets
 from backbone import ClipTower, DinoTower
 from data import load_split
 from runtime import distributed, synchronize
-from spec import CLIP_GRID, CLIP_TOKENS, DINO_GRID, DINO_TOKENS, MID_DEPTH, MIN_PART, PARTS
+from spec import CLIP_DIM, CLIP_GRID, CLIP_TOKENS, DINO_GRID, DINO_TOKENS, MID_DEPTH
+from spec import MIN_PART, PARTS
 
 
 def config_of(args, count, raw_config=None):
@@ -194,6 +195,10 @@ def run_backbone_stage(args, rank, world, device):
     tables = {name: assets.open_rows(directory, name, len(ids), mode="r+")
               for name in assets.shapes_for(args.stage)}
     clip = ClipTower(args.clip_path, need_text=False, need_vision=True).to(device).eval()
+    if clip.dim != CLIP_DIM:
+        raise ValueError(f"{args.clip_path} projects to {clip.dim}d but spec.CLIP_DIM is {CLIP_DIM}. "
+                         "Change spec.CLIP_DIM (and spec.CLIP_RESOLUTION if needed) and re-extract "
+                         "every stage with --clean.")
     dino = DinoTower(args.dino_path).to(device).eval()
     if rank == 0:
         print(f"Backbones | CLIP {clip.format} -> {clip.dim}d | DINOv3 {dino.dim}d, "

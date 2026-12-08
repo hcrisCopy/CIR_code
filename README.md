@@ -145,13 +145,13 @@ DINOv3 是自定义商用许可，代码要开源就换 DINOv2（`facebook/dinov
 
 | stage | 内容 | 大小/图 | 需要 GPU |
 |---|---|---|---|
-| `global` | CLIP 整图向量 768 + DINOv3 CLS 1024 | 3.5 KB | 是 |
-| `raw` | CLIP 末层 patch 256×768 + DINOv3 patch（第 18 层、末层）441×1024 | 2.2 MB | 是 |
-| `part` | 8 个部件 token（8×768）+ 8 个部件描述子（8×1024） | 28 KB | **否**，纯 CPU 派生 |
+| `global` | CLIP 整图向量 1024 + DINOv3 CLS 1024 | 4 KB | 是 |
+| `raw` | CLIP 末层 patch 256×1024 + DINOv3 patch（第 18 层、末层）441×1024 | 2.5 MB | 是 |
+| `part` | 8 个部件 token（8×1024）+ 8 个部件描述子（8×1024） | 32 KB | **否**，纯 CPU 派生 |
 
 `part` 是从 `raw` 算出来的，不跑 backbone。所以改部件数、换切法都只是几分钟的 CPU 重算，不用重新抽特征。想省空间可以不给 `raw`（`part` 直接由 backbone 算），但那样改切法就得重抽。
 
-全量抽（推荐，550G 盘够）：FashionIQ train 的 raw 约 100 G，val 约 19 G，CIRR 两个 split 合计约 42 G。
+全量抽（推荐，550G 盘够）：FashionIQ train 的 raw 约 115 G，val 约 22 G，CIRR 两个 split 合计约 48 G。
 
 ```bash
 for SPLIT in train val; do
