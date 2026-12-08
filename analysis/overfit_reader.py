@@ -1,15 +1,15 @@
-"""Can the learned reader overfit a small set? Answer that before training anything big.
+"""Can the learned reader generalise, or does it only memorise the training set?
 
-200 training queries, each with its target plus a handful of negatives, DINOv3 and the text
-tower both frozen. Only the reader is trained. If the module cannot drive the training AUC to
-~0.9 here, the architecture or the loss is wrong and no amount of data will fix it; if it can,
-the question becomes generalisation, which is a normal experiment.
+Two numbers per check point: AUC on the training queries, and AUC on a disjoint holdout of
+validation queries scored with fresh negatives. The gap is the answer. A module that reaches
+1.0 on 30 training queries and 0.55 on holdout has learned nothing transferable, and more
+training will not fix that.
 
-Negatives come from the shortlist when it exists, otherwise they are mined on the fly with the
-same proxy query the shortlist builder uses (unit(reference) + unit(text)), so this script has
-no dependency on an earlier step.
+Negatives come from the shortlist when it exists for the split, otherwise they are mined with
+the same proxy query the shortlist builder uses (unit(reference) + unit(text)).
 
   python analysis/overfit_reader.py --dataset cirr --queries 200 --steps 400
+  python analysis/overfit_reader.py --dataset cirr --queries 1000 --steps 300 --holdout 200
 """
 
 import argparse
@@ -40,6 +40,8 @@ def parse_args():
     parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/analysis"))
     parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
     parser.add_argument("--queries", type=int, default=200)
+    parser.add_argument("--holdout", type=int, default=0,
+                        help="Validation queries scored at every check point. 0 disables.")
     parser.add_argument("--negatives", type=int, default=8)
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--batch-size", type=int, default=4)
@@ -66,13 +68,6 @@ class PatchBank:
         return torch.from_numpy(np.stack([self.tokens[r] for r in rows]).astype("float32"))
 
 
-def load_global(root, dataset, split):
-    directory = assets.split_dir(root, dataset, "global", split)
-    ids = assets.read_index(directory)
-    matrix = torch.from_numpy(assets.open_rows(directory, "global", len(ids))[...].astype("float32"))
-    return F.normalize(matrix, dim=-1), assets.row_of(ids)
-
-
 def mine(queries, pooled, galleries, position, vectors, row, count):
     """Top-k gallery images by the proxy query unit(reference) + unit(text)."""
     out = []
@@ -87,6 +82,44 @@ def mine(queries, pooled, galleries, position, vectors, row, count):
         out.append({"key": query.key, "reference": query.reference,
                     "positive": query.target, "negatives": [names[j] for j in top]})
     return out
+
+
+def prepare(args, split, count, tower, device):
+    """Queries, captions and negatives for one split."""
+    bench = load_split(args.data_root, args.dataset, split, 0, True)
+    queries = [query for query in bench.queries if query.target is not None][:count]
+    with torch.inference_mode():
+        encoded = tower.encode_text([query.caption for query in queries], device)
+    words = [tensor.cpu() for tensor in encoded[0]]
+    masks = [tensor.cpu() for tensor in encoded[1]]
+    pooled = [tensor.cpu() for tensor in encoded[2]]
+
+    shortlist = Path(args.shortlist_root, args.dataset, f"{split}.json")
+    if shortlist.is_file():
+        with shortlist.open(encoding="utf-8") as handle:
+            known = {row["key"]: row for row in json.load(handle)["queries"]}
+        keep = [i for i, query in enumerate(queries) if query.key in known]
+        queries = [queries[i] for i in keep]
+        words, masks = [words[i] for i in keep], [masks[i] for i in keep]
+        rows, source = [known[query.key] for query in queries], "shortlist"
+    else:
+        directory = assets.split_dir(args.assets_root, args.dataset, "global", split)
+        ids = assets.read_index(directory)
+        row = assets.row_of(ids)
+        vectors = F.normalize(torch.from_numpy(
+            assets.open_rows(directory, "global", len(ids))[...].astype("float32")), dim=-1)
+        position = {category: {name: i for i, name in enumerate(names)}
+                    for category, names in bench.galleries.items()}
+        rows = mine(queries, pooled, bench.galleries, position, vectors, row, args.negatives)
+        source = "mined"
+
+    items = [{**row, "caption": query.caption,
+              "negatives": row["negatives"][:args.negatives]}
+             for row, query in zip(rows, queries)]
+    keep = [i for i, item in enumerate(items) if len(item["negatives"]) >= 2]
+    items = [items[i] for i in keep]
+    words, masks = [words[i] for i in keep], [masks[i] for i in keep]
+    return items, words, masks, source
 
 
 def collate(words, masks, indices):
@@ -117,44 +150,27 @@ def scores_for(reader, bank, words, masks, items, batch_size, device):
     return torch.cat(output, 0)
 
 
+def register(table, negatives):
+    values = table.numpy().reshape(-1)
+    labels = np.array([1] + [0] * negatives, dtype=bool)
+    return auc(values, np.repeat(labels[None], len(table), axis=0).reshape(-1))
+
+
 def main():
     args = parse_args()
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    bench = load_split(args.data_root, args.dataset, "train", 0, True)
-    queries = [query for query in bench.queries if query.target is not None][:args.queries]
-
     tower = ClipTower(args.clip_path, need_text=True, need_vision=False).to(device).eval()
-    with torch.inference_mode():
-        encoded = tower.encode_text([query.caption for query in queries], device)
-    words = [tensor.cpu() for tensor in encoded[0]]
-    masks = [tensor.cpu() for tensor in encoded[1]]
-    pooled = [tensor.cpu() for tensor in encoded[2]]
+    items, words, masks, source = prepare(args, "train", args.queries, tower, device)
+    holdout = prepare(args, "val", args.holdout, tower, device) if args.holdout > 0 else None
+    print(f"Reader | {args.dataset} | train {len(items)} queries | negatives from {source} | "
+          f"holdout {len(holdout[0]) if holdout else 0}", flush=True)
 
-    shortlist_path = Path(args.shortlist_root, args.dataset, "train.json")
-    if shortlist_path.is_file():
-        with shortlist_path.open(encoding="utf-8") as handle:
-            known = {row["key"]: row for row in json.load(handle)["queries"]}
-        rows = [known[query.key] for query in queries if query.key in known]
-        queries = [query for query in queries if query.key in known]
-        source = "shortlist"
-    else:
-        vectors, row = load_global(args.assets_root, args.dataset, "train")
-        position = {category: {name: i for i, name in enumerate(names)}
-                    for category, names in bench.galleries.items()}
-        rows = mine(queries, pooled, bench.galleries, position, vectors, row, args.negatives)
-        source = "mined"
-    items = [{**row, "caption": query.caption,
-              "negatives": row["negatives"][:args.negatives]}
-             for row, query in zip(rows, queries)]
-    print(f"Overfit | {args.dataset} | {len(items)} queries | negatives from {source} | "
-          f"{args.negatives} each", flush=True)
-
-    bank = PatchBank(args.assets_root, args.dataset, "train")
+    train_bank = PatchBank(args.assets_root, args.dataset, "train")
+    holdout_bank = PatchBank(args.assets_root, args.dataset, "val") if holdout else None
     reader = CoReader().to(device)
     optimizer = torch.optim.AdamW(reader.parameters(), lr=args.lr, weight_decay=0.01)
-    labels = np.array([1] + [0] * args.negatives, dtype=bool)
 
     history, best = [], 0.0
     pointer = 0
@@ -162,8 +178,8 @@ def main():
         indices = [(pointer + i) % len(items) for i in range(args.batch_size)]
         pointer = (pointer + args.batch_size) % len(items)
         block = [items[i] for i in indices]
-        reference = bank([item["reference"] for item in block]).to(device)
-        candidate = torch.stack([bank([item["positive"], *item["negatives"]])
+        reference = train_bank([item["reference"] for item in block]).to(device)
+        candidate = torch.stack([train_bank([item["positive"], *item["negatives"]])
                                  for item in block]).to(device)
         word, mask = collate(words, masks, indices)
         score = reader(reference, candidate, word.to(device), mask.to(device))
@@ -174,21 +190,26 @@ def main():
         if (step + 1) % 20 == 0:
             print(f"step {step + 1} | loss {loss.item():.4f}", flush=True)
         if (step + 1) % args.eval_every == 0 or step == args.steps - 1:
-            with torch.no_grad():
-                table = scores_for(reader, bank, words, masks, items, args.batch_size, device)
-            values = table.numpy().reshape(-1)
-            folded = np.repeat(labels[None], len(items), axis=0).reshape(-1)
-            current = auc(values, folded)
-            best = max(best, current)
+            train_auc = register(
+                scores_for(reader, train_bank, words, masks, items, args.batch_size, device),
+                args.negatives)
+            held = None
+            if holdout:
+                held = register(scores_for(reader, holdout_bank, holdout[1], holdout[2],
+                                           holdout[0], args.batch_size, device), args.negatives)
+            best = max(best, train_auc if held is None else held)
             history.append({"step": step + 1, "loss": round(loss.item(), 4),
-                            "train_auc": round(current, 4)})
-            print(f"step {step + 1} | train AUC {current:.4f}", flush=True)
+                            "train_auc": round(train_auc, 4),
+                            "holdout_auc": None if held is None else round(held, 4)})
+            print(f"step {step + 1} | train AUC {train_auc:.4f}"
+                  + (f" | holdout AUC {held:.4f}" if held is not None else ""), flush=True)
 
     output = Path(args.output_root) / "overfit_reader" / args.dataset
     output.mkdir(parents=True, exist_ok=True)
     summary = {"dataset": args.dataset, "queries": len(items), "negatives": args.negatives,
                "negatives_from": source, "steps": args.steps,
-               "best_train_auc": round(best, 4), "history": history}
+               "holdout": len(holdout[0]) if holdout else 0,
+               "best": round(best, 4), "history": history}
     with (output / "summary.json").open("w", encoding="utf-8") as handle:
         json.dump(summary, handle, ensure_ascii=False, indent=2)
     print(json.dumps({k: v for k, v in summary.items() if k != "history"}, indent=2), flush=True)
@@ -197,16 +218,20 @@ def main():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    figure, axis = plt.subplots(1, 2, figsize=(8.4, 3.2))
+    figure, axis = plt.subplots(1, 2, figsize=(8.6, 3.2))
     axis[0].plot([row["step"] for row in history], [row["loss"] for row in history], marker="o")
     axis[0].set_xlabel("step")
     axis[0].set_ylabel("loss")
     axis[0].grid(alpha=0.3)
     axis[1].plot([row["step"] for row in history], [row["train_auc"] for row in history],
-                 marker="s", color="tab:green")
-    axis[1].axhline(0.9, color="grey", ls="--", lw=1)
+                 marker="s", label="train")
+    if holdout:
+        axis[1].plot([row["step"] for row in history], [row["holdout_auc"] for row in history],
+                     marker="^", label="holdout")
+    axis[1].axhline(0.5, color="grey", ls="--", lw=1)
     axis[1].set_xlabel("step")
-    axis[1].set_ylabel("train AUC")
+    axis[1].set_ylabel("AUC")
+    axis[1].legend()
     axis[1].grid(alpha=0.3)
     figure.tight_layout()
     figure.savefig(output / "overfit.png", dpi=140)
