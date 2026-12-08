@@ -210,6 +210,9 @@ def main():
         args.rerank_weight = 0.0
     run_dir = experiment_dir(args)
     label = "ours" if args.baseline == "none" else f"clip_baseline-{args.baseline}"
+    if args.baseline != "none" and args.baseline_scale != 1.0:
+        # Sweeping the additive weight must not overwrite the alpha=1 result.
+        label = f"{label}-s{args.baseline_scale:g}"
     stage = run_dir / "eval" / label / args.split
     scope = f"first-{args.limit}" if args.limit else "all"
     output = stage / scope
