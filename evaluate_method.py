@@ -48,6 +48,10 @@ def parse_args():
     parser.add_argument("--baseline", choices=["none", "add", "text", "image"], default="none",
                         help="Score a zero-shot CLIP query instead of a checkpoint. Same "
                              "ranking code, same masking, same subset metric.")
+    parser.add_argument("--baseline-scale", type=float, default=1.0,
+                        help="Weight of the text vector in the additive query, i.e. "
+                             "unit(x_r + scale * e_t). Tune it on val so the baseline is not "
+                             "handicapped by an arbitrary 1.0.")
     parser.add_argument("--checkpoint", type=Path, help="Defaults to <run>/train/last.pt.")
     parser.add_argument("--batch-size", type=int, default=32, help="Queries per GPU forward.")
     parser.add_argument("--topk", type=int, default=100, help="Candidates that enter the rerank.")
@@ -71,9 +75,10 @@ class BaselineQuery:
     image  unit(reference)         reference only
     """
 
-    def __init__(self, tower, mode):
+    def __init__(self, tower, mode, scale=1.0):
         self.tower = tower
         self.mode = mode
+        self.scale = scale
 
     def __call__(self, reference, captions, device):
         if self.mode == "image":
@@ -81,11 +86,12 @@ class BaselineQuery:
             pooled = torch.zeros_like(reference)
         else:
             _, _, pooled = self.tower.encode_text(captions, device)
-            query = pooled if self.mode == "text" else F.normalize(reference + pooled, dim=-1)
+            query = pooled if self.mode == "text" else F.normalize(
+                reference + self.scale * pooled, dim=-1)
         return F.normalize(query, dim=-1), None, None, pooled
 
     def describe(self):
-        return f"Zero-shot CLIP | mode {self.mode} | nothing trained"
+        return f"Zero-shot CLIP | mode {self.mode} | scale {self.scale} | nothing trained"
 
 
 class Sides:
@@ -222,7 +228,7 @@ def main():
             model = OursModel(clip, train_text=payload["args"]["trainable"] == "text").to(device)
             model.load_trainable_state(payload["weights"])
         else:
-            model = BaselineQuery(clip.eval(), args.baseline)
+            model = BaselineQuery(clip.eval(), args.baseline, args.baseline_scale)
         if hasattr(model, "eval"):
             model.eval()
         if rank == 0:
@@ -262,7 +268,7 @@ def main():
         context = {"dataset": bench.dataset, "split": bench.split, "method_label": "Ours",
                    "query_scope": scope, "queries": len(records), "topk": args.topk,
                    "rerank_weight": args.rerank_weight, "chord_weight": args.chord_weight,
-                   "baseline": args.baseline,
+                   "baseline": args.baseline, "baseline_scale": args.baseline_scale,
                    "assignment": args.assignment, "propagation": args.propagation,
                    "protocol": PROTOCOL, "scope_sha256": scope_signature(bench)}
         if bench.split == "val":
