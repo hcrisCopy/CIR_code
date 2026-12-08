@@ -32,6 +32,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+import random
 import sys
 import time
 
@@ -47,8 +48,15 @@ import assets
 from backbone import ClipTower
 from data import load_split
 from metrics import rank_query, summarize
-from runtime import set_seed, write_json
+from runtime import write_json
 from spec import CLIP_GRID, DINO_GRID
+
+
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
 
 
 def parse_args():
