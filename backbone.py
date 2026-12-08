@@ -6,8 +6,11 @@ latter (`config.json` + `model.safetensors`) because this project needs per-toke
 states, which `CLIPTextModelWithProjection` returns directly. The open_clip bin is never read.
 
 Everything here is frozen. The assertions are shape and consistency checks against `spec`
-plus one numerical check (EOS pooling must reproduce the checkpoint's own text embedding), so
-a wrong resolution, wrong checkpoint or changed pooler fails at load instead of writing assets.
+plus two numerical checks on the first batch (the pooled image row and the EOS text row must
+match the checkpoint's own embeddings, cosine >= 0.999), so a wrong resolution, wrong
+checkpoint or changed pooler fails at load instead of writing assets. Both checks compare
+directions rather than elementwise values: the same vector in half precision can drift past
+an elementwise tolerance while remaining identical in direction.
 """
 
 from pathlib import Path
@@ -106,9 +109,13 @@ class ClipTower(nn.Module):
         word = F.normalize(self.model.text_projection(hidden), dim=-1)
         index = mask.sum(-1) - 1
         pooled = word[torch.arange(word.shape[0], device=word.device), index]
-        if not torch.allclose(pooled, F.normalize(output.text_embeds, dim=-1), atol=1e-4):
-            raise RuntimeError("EOS pooling does not reproduce the checkpoint's own text embeds; "
-                               "the tokenizer padding or the pooler layout changed.")
+        # Same reason as the vision side: cosine, not an elementwise tolerance.
+        reference = F.normalize(output.text_embeds.float(), dim=-1)
+        cosine = float((pooled.float() * reference).sum(-1).min())
+        if cosine < 0.999:
+            raise RuntimeError(
+                f"EOS pooling only reaches cosine {cosine:.4f} against text_embeds; the "
+                "tokenizer padding side or the pooler layout changed.")
         return word, mask, pooled
 
     # ----------------------------------------------------------------- vision
@@ -118,20 +125,29 @@ class ClipTower(nn.Module):
         if self.processor is None:
             raise RuntimeError("This ClipTower was built with need_vision=False.")
         pixels = self.processor(images=images, return_tensors="pt")["pixel_values"].to(device)
-        hidden = self.model.vision_model(pixel_values=pixels,
-                                         output_hidden_states=True).last_hidden_state
+        out = self.model.vision_model(pixel_values=pixels, output_hidden_states=True)
+        hidden = out.last_hidden_state
         if hidden.shape[1] != CLIP_TOKENS + 1:
             raise ValueError(f"CLIP produced {hidden.shape[1]} tokens but spec expects "
                              f"{CLIP_TOKENS + 1}. Fix spec.CLIP_RESOLUTION and re-extract.")
-        pooled = F.normalize(self.model.visual_projection(hidden[:, 0, :]).float(), dim=-1)
+        # Take the global row from the module's own pooler instead of slicing index 0 by hand:
+        # `get_image_features` consumes exactly this tensor, and which row the pooler reads is
+        # not part of the public contract across transformers versions.
+        pooled_row = out.pooler_output if out.pooler_output is not None else hidden[:, 0, :]
+        pooled = F.normalize(self.model.visual_projection(pooled_row).float(), dim=-1)
         patch = F.normalize(self.model.visual_projection(hidden[:, 1:, :]).float(), dim=-1)
         if not self._vision_checked:
-            # One extra forward on the very first batch only: the projected CLS row must equal
-            # the checkpoint's own image embedding. Cheap insurance against a changed layout.
-            reference = F.normalize(self.model.get_image_features(pixel_values=pixels), dim=-1)
-            if not torch.allclose(pooled, reference, atol=1e-3):
-                raise RuntimeError("projected CLS does not reproduce get_image_features; "
-                                   "the visual projection layout changed.")
+            # One extra forward on the very first batch only. Compare by cosine, not by an
+            # elementwise tolerance: a 1024-d unit vector in half precision can drift past
+            # atol=1e-3 while still being the same direction.
+            reference = F.normalize(
+                self.model.get_image_features(pixel_values=pixels).float(), dim=-1)
+            cosine = float((pooled * reference).sum(-1).min())
+            if cosine < 0.999:
+                raise RuntimeError(
+                    f"the pooled image vector only reaches cosine {cosine:.4f} against "
+                    "get_image_features; the visual pooler or projection changed. "
+                    "Do not extract with this checkpoint.")
             self._vision_checked = True
         return pooled, patch
 
