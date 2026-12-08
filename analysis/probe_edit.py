@@ -115,7 +115,7 @@ def main():
     bench = load_split(args.data_root, args.dataset, args.split, 0, True)
     reader = Reader(args, with_global=args.mining == "similar")
 
-    labels, dust_rows, delta_rows, assign_sum = [], [], [], []
+    labels, dust_rows, delta_rows, target_rows, assign_sum = [], [], [], [], []
     picked = 0
     for query in bench.queries:
         if picked >= args.queries:
@@ -138,6 +138,7 @@ def main():
 
         dust_rows.append(dust.numpy())
         delta_rows.append(delta.numpy())
+        target_rows.append(delta[0].numpy())   # PCA uses the target's change only
         assign_sum.append(pi.mean(0).numpy())
         labels.append(np.array([1] + [0] * len(others)))
         picked += 1
@@ -160,7 +161,7 @@ def main():
         "delta": [round(auc(-delta[:, k], labels), 4) for k in range(delta.shape[1])],
     }
 
-    matrix = np.stack([row for row in delta_rows])
+    matrix = np.stack(target_rows)
     centred = matrix - matrix.mean(0, keepdims=True)
     _, singular, vt = np.linalg.svd(centred, full_matrices=False)
     variance = singular ** 2
