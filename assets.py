@@ -3,12 +3,14 @@
 Layout (root defaults to ../CIR_data/assets, see README section 3):
 
     <root>/<dataset>/global/<split>/{global.f16, cls.f16, index.json, config.json}
+    <root>/<dataset>/raw   /<split>/{cpatch.f16, dpatch_mid.f16, dpatch_last.f16, index.json, config.json}
     <root>/<dataset>/part  /<split>/{ptok.f16, desc.f16, index.json, config.json}
 
 Every flat file is row aligned with index.json, so a random access is one numpy slice.
-`global` covers every image of the split; `part` may cover a subset (the ids a training
-shortlist or an evaluation run actually touches). Nothing here silently repairs a
-mismatch: a wrong shape, a missing index or a changed config raises.
+`global` covers every image of the split, `raw` keeps the backbone patch tensors so the part
+stage never has to re-run a backbone, and `part` is derived from `raw` (same index, pure CPU).
+Nothing here silently repairs a mismatch: a wrong shape, a missing index or a changed
+config raises.
 """
 
 import json
@@ -23,13 +25,17 @@ GLOBAL_SHAPES = {"global": (768,), "cls": (1024,)}
 # ptok: CLIP patch tokens pooled inside each part (CLIP space, 12 KB/image)
 # desc: DINOv3 part descriptor, used only for routing (16 KB/image)
 PART_SHAPES = {"ptok": (8, 768), "desc": (8, 1024)}
+# cpatch: CLIP last-layer patch tokens (0.88 MB/image)
+# dpatch_mid / dpatch_last: DINOv3 patch tokens at depth 18 and at the last layer (0.9 MB each)
+RAW_SHAPES = {"cpatch": (576, 768), "dpatch_mid": (441, 1024), "dpatch_last": (441, 1024)}
 
-DTYPES = {"global": np.float16, "cls": np.float16, "ptok": np.float16, "desc": np.float16}
+DTYPES = {"global": np.float16, "cls": np.float16, "ptok": np.float16, "desc": np.float16,
+          "cpatch": np.float16, "dpatch_mid": np.float16, "dpatch_last": np.float16}
 
 
 def stage_dir(root, dataset, stage):
-    if stage not in {"global", "part"}:
-        raise ValueError(f"Unknown asset stage {stage!r}; use global or part.")
+    if stage not in {"global", "raw", "part"}:
+        raise ValueError(f"Unknown asset stage {stage!r}; use global, raw or part.")
     return Path(root) / dataset / stage
 
 
@@ -40,9 +46,18 @@ def split_dir(root, dataset, stage, split):
 def shapes_for(stage):
     if stage == "global":
         return dict(GLOBAL_SHAPES)
+    if stage == "raw":
+        return dict(RAW_SHAPES)
     if stage == "part":
         return dict(PART_SHAPES)
     raise ValueError(f"Unknown asset stage {stage!r}")
+
+
+def row_shape(name):
+    for table in (GLOBAL_SHAPES, RAW_SHAPES, PART_SHAPES):
+        if name in table:
+            return table[name]
+    raise KeyError(f"Unknown asset array {name!r}")
 
 
 def flat_path(directory, name):
@@ -74,7 +89,7 @@ def open_rows(directory, name, count, mode="r"):
     path = flat_path(directory, name)
     if not path.is_file():
         raise FileNotFoundError(f"Missing asset file: {path}. Run extract.py --stage {name}.")
-    shape = (count, *PART_SHAPES[name]) if name in PART_SHAPES else (count, *GLOBAL_SHAPES[name])
+    shape = (count, *row_shape(name))
     expected = int(np.prod(shape)) * np.dtype(DTYPES[name]).itemsize
     actual = path.stat().st_size
     if actual != expected:
@@ -122,7 +137,7 @@ def write_index(directory, ids):
 def allocate(directory, name, count):
     """Pre-size a flat file so ranks can write disjoint row ranges."""
     path = flat_path(directory, name)
-    shape = (count, *PART_SHAPES[name]) if name in PART_SHAPES else (count, *GLOBAL_SHAPES[name])
+    shape = (count, *row_shape(name))
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as handle:
         handle.truncate(int(np.prod(shape)) * np.dtype(DTYPES[name]).itemsize)

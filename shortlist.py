@@ -112,7 +112,7 @@ def main():
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     parser.add_argument("--assets-root", type=Path, default=assets.DEFAULT_ASSETS)
     parser.add_argument("--shortlist-root", type=Path, default=Path("../CIR_data/shortlists"))
-    parser.add_argument("--clip-path", type=Path, default=Path("../CLIP/clip-vit-large-patch14-336"))
+    parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/clip-vit-large-patch14-336"))
     parser.add_argument("--negatives", type=int, default=16)
     parser.add_argument("--limit", type=int, default=0, help="First N queries only (debug).")
     args = parser.parse_args()

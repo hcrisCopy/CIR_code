@@ -38,7 +38,7 @@ def parse_args():
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     parser.add_argument("--assets-root", type=Path, default=assets.DEFAULT_ASSETS)
     parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/runs"))
-    parser.add_argument("--clip-path", type=Path, default=Path("../CLIP/clip-vit-large-patch14-336"))
+    parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/clip-vit-large-patch14-336"))
     parser.add_argument("--run", default="ours")
     parser.add_argument("--checkpoint", type=Path, help="Defaults to <run>/train/last.pt.")
     parser.add_argument("--batch-size", type=int, default=32, help="Queries per GPU forward.")

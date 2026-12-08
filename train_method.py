@@ -40,7 +40,7 @@ def parse_args():
     parser.add_argument("--assets-root", type=Path, default=assets.DEFAULT_ASSETS)
     parser.add_argument("--shortlist-root", type=Path, default=Path("../CIR_data/shortlists"))
     parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/runs"))
-    parser.add_argument("--clip-path", type=Path, default=Path("../CLIP/clip-vit-large-patch14-336"))
+    parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/clip-vit-large-patch14-336"))
     parser.add_argument("--run", default="ours")
     parser.add_argument("--trainable", choices=["heads", "text"], default="text")
     parser.add_argument("--epochs", type=int, default=10)
