@@ -2,13 +2,13 @@
 
 Three stages. They differ a lot in disk and compute, so they are separate commands:
 
-  --stage global   CLIP pooled image vector (768) + DINOv3 CLS (1024).      3.5 KB/image, GPU.
+  --stage global   CLIP pooled image vector (1024) + DINOv3 CLS (1024).      4 KB/image, GPU.
                    Used for recall, shortlists and the near-duplicate check.
-  --stage raw      CLIP last-layer patch tokens (576x768) and DINOv3 patch tokens at depth 18
-                   and at the last layer (441x1024 each).                     2.7 MB/image, GPU.
+  --stage raw      CLIP last-layer patch tokens (256x1024) and DINOv3 patch tokens at depth 18
+                   and at the last layer (441x1024 each).                     2.3 MB/image, GPU.
                    Kept so the part stage never has to touch a backbone again.
-  --stage part     8 part tokens (8x768, CLIP patches pooled inside each part) and
-                   8 part descriptors (8x1024, DINOv3 depth-18 space).      28 KB/image, CPU.
+  --stage part     8 part tokens (8x1024, CLIP patches pooled inside each part) and
+                   8 part descriptors (8x1024, DINOv3 depth-18 space).      32 KB/image, CPU.
                    Derived from `raw` with the same ids; run `--stage raw` first.
 
 Because `part` is a pure derivation, changing the number of parts or the partition rule is a
@@ -136,13 +136,16 @@ def parts_of(patch_dino, patch_clip, image_id):
     """
     tokens, descriptors = [], []
     for group in partition(patch_dino, image_id):
-        mask_grid = torch.zeros(DINO_GRID * DINO_GRID, dtype=torch.float32)
-        mask_grid[group] = 1.0
-        resized = F.interpolate(mask_grid.reshape(1, 1, DINO_GRID, DINO_GRID),
-                                size=(CLIP_GRID, CLIP_GRID), mode="nearest").reshape(-1) > 0.5
-        if int(resized.sum()) < 1:
-            raise RuntimeError(f"{image_id}: a part selected no CLIP patch after upsampling.")
-        tokens.append(F.normalize(patch_clip[resized].mean(0), dim=-1))
+        # Map every DINOv3 grid cell onto a CLIP grid cell by coordinate. Nearest-neighbour
+        # resizing would silently drop cells (21 -> 16 is a downsampling) and can leave a thin
+        # part with no CLIP patch at all; this mapping cannot come out empty and simply lets
+        # neighbouring parts share a boundary cell.
+        rows = torch.div(group, DINO_GRID, rounding_mode="floor")
+        cols = group - rows * DINO_GRID
+        clip_rows = torch.div(rows * CLIP_GRID, DINO_GRID, rounding_mode="floor")
+        clip_cols = torch.div(cols * CLIP_GRID, DINO_GRID, rounding_mode="floor")
+        index = torch.unique(clip_rows * CLIP_GRID + clip_cols)
+        tokens.append(F.normalize(patch_clip[index].mean(0), dim=-1))
         descriptors.append(F.normalize(patch_dino[group].mean(0), dim=-1))
     return torch.stack(tokens), torch.stack(descriptors)
 
@@ -201,7 +204,7 @@ def run_backbone_stage(args, rank, world, device):
                          "every stage with --clean.")
     dino = DinoTower(args.dino_path).to(device).eval()
     if rank == 0:
-        print(f"Backbones | CLIP {clip.format} -> {clip.dim}d | DINOv3 {dino.dim}d, "
+        print(f"Backbones | CLIP -> {clip.dim}d | DINOv3 {dino.dim}d, "
               f"1 CLS + {dino.registers} registers | CLIP {CLIP_TOKENS} patches, "
               f"DINOv3 {DINO_TOKENS} patches", flush=True)
 
@@ -233,8 +236,9 @@ def run_backbone_stage(args, rank, world, device):
 
 def run_part_stage(args, rank, world):
     """Pure CPU derivation from `raw`: no backbone is loaded here."""
-    if args.ids_from:
-        raise ValueError("--ids-from is decided by the raw stage; pass it there instead.")
+    if args.ids_from or args.limit:
+        raise ValueError("The part stage follows the raw stage's index; pass --ids-from / --limit "
+                         "to --stage raw instead.")
     raw_dir = assets.split_dir(args.assets_root, args.dataset, "raw", args.split)
     ids = assets.read_index(raw_dir)
     with (raw_dir / "config.json").open(encoding="utf-8") as handle:

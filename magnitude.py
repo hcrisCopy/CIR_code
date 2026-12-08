@@ -87,7 +87,7 @@ class OursModel(nn.Module):
     def describe(self):
         total = sum(p.numel() for p in self.parameters())
         trained = sum(p.numel() for p in self.parameters() if p.requires_grad)
-        return (f"Ours | clip={self.clip.format} dim={self.dim} | text tower "
+        return (f"Ours | dim={self.dim} | text tower "
                 f"{'trained' if self.train_text else 'frozen'} | "
                 f"params {total / 1e6:.1f}M, trainable {trained / 1e6:.1f}M")
 

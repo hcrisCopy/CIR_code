@@ -14,7 +14,7 @@ from torch import nn
 class PartRefine(nn.Module):
     """Identity-initialised linear map on the stored part tokens; starts at exact mean pooling."""
 
-    def __init__(self, dim=768):
+    def __init__(self, dim):
         super().__init__()
         self.project = nn.Linear(dim, dim)
         nn.init.eye_(self.project.weight)

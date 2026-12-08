@@ -23,11 +23,11 @@ from spec import CLIP_DIM, CLIP_TOKENS, DINO_TOKENS, PARTS
 DEFAULT_ASSETS = Path("../CIR_data/assets")
 
 # Row shapes per stage. Kept here so extraction and both consumers agree.
-GLOBAL_SHAPES = {"global": (768,), "cls": (1024,)}
+GLOBAL_SHAPES = {"global": (CLIP_DIM,), "cls": (1024,)}
 # ptok: CLIP patch tokens pooled inside each part (CLIP space, 12 KB/image)
 # desc: DINOv3 part descriptor, used only for routing (16 KB/image)
 PART_SHAPES = {"ptok": (PARTS, CLIP_DIM), "desc": (PARTS, 1024)}
-# cpatch: CLIP last-layer patch tokens (0.88 MB/image)
+# cpatch: CLIP last-layer patch tokens (0.5 MB/image at 256 patches, 1024 dims)
 # dpatch_mid / dpatch_last: DINOv3 patch tokens at depth 18 and at the last layer (0.9 MB each)
 RAW_SHAPES = {"cpatch": (CLIP_TOKENS, CLIP_DIM), "dpatch_mid": (DINO_TOKENS, 1024),
               "dpatch_last": (DINO_TOKENS, 1024)}
@@ -74,8 +74,10 @@ def read_index(directory):
         raise FileNotFoundError(f"Missing asset index: {path}. Run extract.py first.")
     with path.open(encoding="utf-8") as handle:
         ids = json.load(handle)["ids"]
-    if not isinstance(ids, list) or len(set(ids)) != len(ids):
-        raise ValueError(f"Asset index is empty or has duplicate ids: {path}")
+    if not isinstance(ids, list) or not ids:
+        raise ValueError(f"Asset index is empty: {path}")
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"Asset index has duplicate ids: {path}")
     return ids
 
 

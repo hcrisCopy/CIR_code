@@ -200,6 +200,8 @@ def main():
             if rank == 0:
                 print(f"Resume from epoch {start_epoch}", flush=True)
 
+        if not items:
+            raise ValueError("No training queries; check the shortlist and --limit.")
         per_step = args.batch_size * world
         total = math.ceil(len(items) / per_step)
         generator = torch.Generator().manual_seed(42)
@@ -233,7 +235,7 @@ def main():
                                 "epoch": epoch, "step": index + 1, "history": history},
                                save_dir / f"epoch{epoch}-step{index + 1}.pt")
             bar.close()
-            sums = (sums / total).cpu()
+            sums = (sums / max(1, total)).cpu()
             history.append({"epoch": epoch, "coarse": float(sums[0]), "rerank": float(sums[1]),
                             "rerank_weight": weight})
             if rank == 0:
