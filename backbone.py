@@ -142,7 +142,9 @@ class ClipTower(nn.Module):
                                "transformers layout changed.") from error
         handle = target.register_forward_hook(hook)
         try:
-            self.model.vision_model(pixel_values=pixels, return_dict=True)
+            # CLIPVisionTransformer.forward() does not take return_dict in every transformers
+            # release; the hook fires regardless of what the call returns.
+            self.model.vision_model(pixel_values=pixels)
         finally:
             handle.remove()
         if "value" not in capture:
