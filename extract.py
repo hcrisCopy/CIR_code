@@ -63,6 +63,10 @@ def config_of(args, count, raw_config=None):
         config["parts"] = PARTS
         config["min_part"] = MIN_PART
         config["partition"] = "recursive normalized cut"
+        # Record which raw array fed each job. Two splits derived with different layers look
+        # identical on disk otherwise, and the mismatch would only show up in the scores.
+        config["partition_layer"] = "dpatch_mid"
+        config["desc_layer"] = f"dpatch_{args.desc_layer}"
     else:
         config["clip"] = args.clip_path.name
         config["dino"] = args.dino_path.name
@@ -128,11 +132,15 @@ def partition(feature, image_id):
 
 
 @torch.inference_mode()
-def parts_of(patch_dino, patch_clip, image_id):
+def parts_of(patch_dino, patch_desc, patch_clip, image_id):
     """One CLIP-space token and one DINOv3-space descriptor per part.
 
-    The partition is computed on the DINOv3 grid, then lifted to the CLIP grid by nearest
-    neighbour so the pooled tokens stay in the CLIP space the text tower is aligned with.
+    Two different DINOv3 depths do two different jobs:
+      * the partition is cut on the mid-depth grid, where edit localisation is strongest;
+      * the descriptor comes from the depth chosen by --desc-layer, by default the last layer,
+        which is what DINOv3's own dense-correspondence evaluations (NAVI / SPair) use.
+    The partition is then lifted onto the CLIP grid so the pooled tokens stay in the CLIP
+    space the text tower is aligned with.
     """
     tokens, descriptors = [], []
     for group in partition(patch_dino, image_id):
@@ -146,7 +154,7 @@ def parts_of(patch_dino, patch_clip, image_id):
         clip_cols = torch.div(cols * CLIP_GRID, DINO_GRID, rounding_mode="floor")
         index = torch.unique(clip_rows * CLIP_GRID + clip_cols)
         tokens.append(F.normalize(patch_clip[index].mean(0), dim=-1))
-        descriptors.append(F.normalize(patch_dino[group].mean(0), dim=-1))
+        descriptors.append(F.normalize(patch_desc[group].mean(0), dim=-1))
     return torch.stack(tokens), torch.stack(descriptors)
 
 
@@ -258,7 +266,11 @@ def run_part_stage(args, rank, world):
               f"| CPU | {directory}", flush=True)
 
     clip_patches = assets.open_rows(raw_dir, "cpatch", len(ids))
-    dino_patches = assets.open_rows(raw_dir, "dpatch_mid", len(ids))
+    partition_patches = assets.open_rows(raw_dir, "dpatch_mid", len(ids))
+    if args.desc_layer == "mid":
+        desc_patches = partition_patches
+    else:
+        desc_patches = assets.open_rows(raw_dir, f"dpatch_{args.desc_layer}", len(ids))
     tables = {name: assets.open_rows(directory, name, len(ids), mode="r+")
               for name in assets.shapes_for("part")}
 
@@ -268,9 +280,14 @@ def run_part_stage(args, rank, world):
             # np.array copies out of the read-only memmap, so torch does not warn about a
             # non-writable tensor (nothing here writes back, but the warning is pure noise).
             clip_rows = torch.from_numpy(np.array(clip_patches[offset:stop])).float()
-            dino_rows = torch.from_numpy(np.array(dino_patches[offset:stop])).float()
+            part_rows = torch.from_numpy(np.array(partition_patches[offset:stop])).float()
+            if args.desc_layer == "mid":
+                desc_rows = part_rows
+            else:
+                desc_rows = torch.from_numpy(np.array(desc_patches[offset:stop])).float()
             for i in range(stop - offset):
-                token, desc = parts_of(F.normalize(dino_rows[i], dim=-1),
+                token, desc = parts_of(F.normalize(part_rows[i], dim=-1),
+                                       F.normalize(desc_rows[i], dim=-1),
                                        F.normalize(clip_rows[i], dim=-1), ids[offset + i])
                 tables["ptok"][offset + i] = token.numpy().astype(np.float16)
                 tables["desc"][offset + i] = desc.numpy().astype(np.float16)
@@ -301,9 +318,16 @@ def main():
                         help="JSON with an 'ids' list (global and raw stages only).")
     parser.add_argument("--limit", type=int, default=0, help="First N images only (debug).")
     parser.add_argument("--clean", action="store_true", help="Discard this stage and redo it.")
+    parser.add_argument("--desc-layer", choices=["mid", "last"], default="last",
+                        help="Which DINOv3 depth feeds the part descriptors (part stage only). "
+                             "last is what dense-correspondence evaluation uses; mid is the "
+                             "array the partition itself is cut on.")
     args = parser.parse_args()
     if args.batch_size < 1 or args.block < 1:
         raise ValueError("--batch-size and --block must be positive.")
+    if args.stage != "part" and args.desc_layer != "last":
+        raise ValueError("--desc-layer only affects --stage part; the raw stage always stores "
+                         "both depths.")
     with distributed() as runtime:
         rank, world, device = runtime
         if args.stage == "part":
