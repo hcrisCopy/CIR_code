@@ -71,6 +71,20 @@ python analysis/probe_dense.py --dataset cirr --split val --space clip --mining 
 
 只读 `raw`，不用重抽任何东西。
 
+## overfit_reader.py
+
+回答一个问题：**可学的读出模块能不能在 200 条三元组上过拟合。**
+
+冻结 DINOv3 与文本塔，只训 `reader.CoReader`（先读参考、再带着参考读候选、最后用文本判决）。
+如果训练集 AUC 拉不到 0.9，架构或损失就是错的，加数据没用；拉得上去，剩下的才是泛化问题。
+
+```bash
+python analysis/overfit_reader.py --dataset cirr --queries 200 --steps 400
+python analysis/overfit_reader.py --dataset fashioniq --queries 200 --steps 400
+```
+
+产物 `../CIR_data/analysis/overfit_reader/<dataset>/{summary.json, overfit.png}`。
+
 ## 约定
 
 - 每个脚本都必须有 `--output-root`，默认 `../CIR_data/analysis`，不允许写进 `runs/`；
