@@ -62,6 +62,11 @@ def parse_args():
                         help="Linear warm-up steps; a cold 2e-4 on a zero-init head is unstable.")
     parser.add_argument("--dropout", type=float, default=0.0,
                         help="0 for the memorisation test; raise it for real training.")
+    parser.add_argument("--space", choices=["dino", "clip"], default="dino",
+                        help="Which frozen patch tensor feeds the reader. 'clip' is the control: "
+                             "same code, same shapes (both project to 1024), different encoder. "
+                             "If the two score the same, DINOv3 adds nothing here and only its "
+                             "partition and instance fingerprint are worth keeping.")
     parser.add_argument("--eval-every", type=int, default=400)
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -80,16 +85,22 @@ def correlation(left, right):
 
 
 class PatchBank:
-    """Frozen DINOv3 last-layer patches, one row per image of the split."""
+    """Frozen patch tokens, one row per image of the split.
 
-    def __init__(self, root, dataset, split):
+    dino -> DINOv3 last layer, 441 tokens (finer grid, geometry-oriented)
+    clip -> CLIP last layer, 256 tokens (coarser grid, language-aligned)
+    Both are 1024-d after projection, so switching only changes the memory the reader reads.
+    """
+
+    def __init__(self, root, dataset, split, space="dino"):
         directory = assets.split_dir(root, dataset, "raw", split)
+        name = "dpatch_last" if space == "dino" else "cpatch"
         self.ids = assets.read_index(directory)
         self.row = assets.row_of(self.ids)
-        path = directory / "dpatch_last.f16"
+        path = directory / f"{name}.f16"
         if not path.is_file():
             raise FileNotFoundError(f"{path} is missing; run extract.py --stage raw first.")
-        self.tokens = assets.open_rows(directory, "dpatch_last", len(self.ids))
+        self.tokens = assets.open_rows(directory, name, len(self.ids))
 
     def __call__(self, names):
         rows = [self.row[name] for name in names]
@@ -276,15 +287,16 @@ def main():
     tower = ClipTower(args.clip_path, need_text=True, need_vision=False).to(device).eval()
     items, words, masks, source = prepare(args, "train", args.queries, tower, device)
     holdout = prepare(args, "val", args.holdout, tower, device) if args.holdout > 0 else None
-    print(f"Reader | {args.dataset} | train {len(items)} queries | negatives from {source} | "
+    print(f"Reader | {args.dataset} | space {args.space} | train {len(items)} queries | "
+          f"negatives from {source} | "
           f"holdout {len(holdout[0]) if holdout else 0} | "
           f"log(1+neg) = {np.log1p(args.negatives):.3f}", flush=True)
 
-    train_bank = PatchBank(args.assets_root, args.dataset, "train")
+    train_bank = PatchBank(args.assets_root, args.dataset, "train", args.space)
     train_coarse = CoarseBank(args.assets_root, args.dataset, "train")
     holdout_bank = holdout_coarse = None
     if holdout:
-        holdout_bank = PatchBank(args.assets_root, args.dataset, "val")
+        holdout_bank = PatchBank(args.assets_root, args.dataset, "val", args.space)
         holdout_coarse = CoarseBank(args.assets_root, args.dataset, "val")
 
     reader = CoReader(dropout=args.dropout).to(device)
@@ -340,9 +352,10 @@ def main():
                      f"corr {held['corr_ref']:.2f} same {fmt(held['same_group'])} "
                      f"cross {fmt(held['cross_group'])}" if held else ""), flush=True)
 
-    output = Path(args.output_root) / "overfit_reader" / args.dataset
+    output = Path(args.output_root) / "overfit_reader" / args.dataset / args.space
     output.mkdir(parents=True, exist_ok=True)
-    summary = {"dataset": args.dataset, "queries": len(items), "negatives": args.negatives,
+    summary = {"dataset": args.dataset, "space": args.space,
+               "queries": len(items), "negatives": args.negatives,
                "negatives_from": source, "steps": args.steps,
                "holdout": len(holdout[0]) if holdout else 0,
                "best_train": round(best_train, 4), "best_holdout": round(best_holdout, 4),
