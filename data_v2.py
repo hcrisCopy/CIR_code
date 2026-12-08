@@ -1,0 +1,241 @@
+"""Offline memmap feature store and PyTorch datasets for CIR V2.
+
+Loads already-extracted frozen features from ../CIR_data/assets/<dataset>/:
+  * global/<split>/{global.f16, cls.f16}           in-memory unit vectors
+  * raw/<split>/cpatch.f16                         memmap [N, 256, 1024] float16
+  * value/<split>/cvalue.f16                       memmap [N, 256, 1024] float16
+  * derived/<split>/umode_d.f16                    memmap [N, 12, 1024]  float16 (optional)
+  * derived/hub_svd.pt + dino_hub_coords_<split>.pt  in-memory hub tensors (optional)
+
+Every index alignment is strictly asserted; any mismatch raises immediately.
+"""
+
+from collections import OrderedDict
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import Dataset
+
+import assets
+from datapool import load_hub
+from derive import coords_path
+
+
+class V2SplitStore:
+    """Validated offline feature tables for one dataset split."""
+
+    def __init__(self, assets_root, dataset, split, *, need_dino_cls=False,
+                 need_dino_modes=False, need_hub=False, basis="static"):
+        self.assets_root = Path(assets_root)
+        self.dataset = dataset
+        self.split = split
+        self.need_dino_cls = bool(need_dino_cls)
+        self.need_dino_modes = bool(need_dino_modes)
+        self.need_hub = bool(need_hub)
+        self.basis = basis
+
+        self.global_dir = assets.split_dir(assets_root, dataset, "global", split)
+        self.raw_dir = assets.split_dir(assets_root, dataset, "raw", split)
+        self.value_dir = assets.split_dir(assets_root, dataset, "value", split)
+        self.derived_dir = assets.split_dir(assets_root, dataset, "derived", split)
+
+        self.ids = assets.read_index(self.global_dir)
+        self.count = len(self.ids)
+        self.row_of = assets.row_of(self.ids)
+
+        if assets.read_index(self.raw_dir) != self.ids:
+            raise ValueError(f"{self.raw_dir}/index.json differs from global assets.")
+        if assets.read_index(self.value_dir) != self.ids:
+            raise ValueError(f"{self.value_dir}/index.json differs from global assets.")
+        if self.need_dino_modes and assets.read_index(self.derived_dir) != self.ids:
+            raise ValueError(f"{self.derived_dir}/index.json differs from global assets.")
+
+        # Validate flat file byte sizes eagerly on main process so errors surface before training.
+        _ = assets.open_rows(self.raw_dir, "cpatch", self.count)
+        _ = assets.open_rows(self.value_dir, "cvalue", self.count)
+        if self.need_dino_modes:
+            _ = assets.open_rows(self.derived_dir, "umode_d", self.count)
+
+        # Keep compact global vectors in RAM (~90 MB max).
+        g_raw = np.array(assets.open_rows(self.global_dir, "global", self.count), dtype=np.float32)
+        self.clip_global = F.normalize(torch.from_numpy(g_raw), dim=-1)
+
+        self.dino_cls = None
+        if self.need_dino_cls or self.need_dino_modes or self.need_hub:
+            d_raw = np.array(assets.open_rows(self.global_dir, "cls", self.count), dtype=np.float32)
+            self.dino_cls = F.normalize(torch.from_numpy(d_raw), dim=-1)
+
+        self.white_d, self.z, self.norm_sq = None, None, None
+        if self.need_hub:
+            hub = load_hub(assets_root, dataset, basis=basis)
+            c_path = coords_path(assets_root, dataset, split)
+            if not c_path.is_file():
+                raise FileNotFoundError(
+                    f"Missing {c_path}. Run `python derive.py --dataset {dataset} "
+                    f"--what coords --split {split} --basis {basis}` first."
+                )
+            coords = torch.load(c_path, map_location="cpu", weights_only=False)
+            if coords["ids"] != self.ids:
+                raise ValueError(f"{c_path} lists different images than global assets.")
+            saved_basis = coords.get("config", {}).get("basis")
+            if saved_basis is not None and saved_basis != basis:
+                raise ValueError(f"{c_path} built with basis={saved_basis!r}, expected {basis!r}.")
+            self.z = coords["z"].float()
+            self.norm_sq = coords["norm_sq"].float()
+            self.white_d = (self.dino_cls - hub["mu_D"]) @ hub["W_D"]
+            if not torch.allclose(self.norm_sq, self.white_d.square().sum(-1), rtol=2e-2, atol=2e-2):
+                raise ValueError(f"{c_path} norm_sq disagrees with whitened DINOv3 norms.")
+
+        # Lazy per-process memmap handles for safe DataLoader multiprocessing.
+        self._cpatch = None
+        self._cvalue = None
+        self._umode_d = None
+
+    def _ensure_memmaps(self):
+        if self._cpatch is None:
+            self._cpatch = assets.open_rows(self.raw_dir, "cpatch", self.count)
+            self._cvalue = assets.open_rows(self.value_dir, "cvalue", self.count)
+            if self.need_dino_modes:
+                self._umode_d = assets.open_rows(self.derived_dir, "umode_d", self.count)
+
+    def read_visual_item(self, row_idx):
+        self._ensure_memmaps()
+        item = {
+            "global": self.clip_global[row_idx],
+            "patch": torch.from_numpy(np.array(self._cpatch[row_idx], dtype=np.float16)),
+            "value": torch.from_numpy(np.array(self._cvalue[row_idx], dtype=np.float16)),
+        }
+        if self.dino_cls is not None:
+            item["dino_cls"] = self.dino_cls[row_idx]
+        if self.need_dino_modes:
+            item["dino_modes"] = torch.from_numpy(np.array(self._umode_d[row_idx], dtype=np.float16))
+        if self.need_hub:
+            item["hub_white"] = self.white_d[row_idx]
+            item["hub_z"] = self.z[row_idx]
+            item["hub_norm_sq"] = self.norm_sq[row_idx]
+        return item
+
+    def gallery_index(self, gallery_dict):
+        rows_by_cat, pos_by_cat = OrderedDict(), {}
+        for cat, names in gallery_dict.items():
+            missing = [n for n in names if n not in self.row_of]
+            if missing:
+                raise ValueError(f"Gallery {cat} misses {len(missing)} ids, e.g. {missing[:3]}")
+            rows_by_cat[cat] = [self.row_of[n] for n in names]
+            pos_by_cat[cat] = {n: i for i, n in enumerate(names)}
+        return rows_by_cat, pos_by_cat
+
+    def hub_slice(self, row_indices, device):
+        idx = torch.as_tensor(row_indices, dtype=torch.long)
+        return {
+            "white": self.white_d[idx].to(device, non_blocking=True),
+            "z": self.z[idx].to(device, non_blocking=True),
+            "norm_sq": self.norm_sq[idx].to(device, non_blocking=True),
+        }
+
+
+class TrainTripletDataset(Dataset):
+    """Dataset of (ref_visual, caption, tgt_visual) backed by offline memmaps."""
+
+    def __init__(self, bench, store):
+        self.store = store
+        self.captions = []
+        self.ref_rows = []
+        self.tgt_rows = []
+        for q in bench.queries:
+            if q.target is None:
+                raise ValueError(f"Training query {q.key} has no target.")
+            self.captions.append(q.caption)
+            self.ref_rows.append(store.row_of[q.reference])
+            self.tgt_rows.append(store.row_of[q.target])
+
+    def __len__(self):
+        return len(self.captions)
+
+    def __getitem__(self, idx):
+        r = self.store.read_visual_item(self.ref_rows[idx])
+        t = self.store.read_visual_item(self.tgt_rows[idx])
+        sample = {
+            "caption": self.captions[idx],
+            "ref_global": r["global"],
+            "ref_patch": r["patch"],
+            "ref_value": r["value"],
+            "tgt_global": t["global"],
+            "tgt_patch": t["patch"],
+            "tgt_value": t["value"],
+        }
+        if "dino_cls" in r:
+            sample["ref_dino_cls"] = r["dino_cls"]
+            sample["tgt_dino_cls"] = t["dino_cls"]
+        if "dino_modes" in r:
+            sample["ref_dino_modes"] = r["dino_modes"]
+            sample["tgt_dino_modes"] = t["dino_modes"]
+        if "hub_white" in r:
+            sample["ref_hub_white"] = r["hub_white"]
+            sample["ref_hub_z"] = r["hub_z"]
+            sample["ref_hub_norm_sq"] = r["hub_norm_sq"]
+            sample["tgt_hub_white"] = t["hub_white"]
+            sample["tgt_hub_z"] = t["hub_z"]
+            sample["tgt_hub_norm_sq"] = t["hub_norm_sq"]
+        return sample
+
+
+class ImageRowDataset(Dataset):
+    """Dataset for batched offline gallery or query-reference visual feature loading."""
+
+    def __init__(self, store, row_indices):
+        self.store = store
+        self.row_indices = list(row_indices)
+
+    def __len__(self):
+        return len(self.row_indices)
+
+    def __getitem__(self, idx):
+        return self.store.read_visual_item(self.row_indices[idx])
+
+
+def collate_train_batch(items):
+    """Collate list of sample dicts into a clean tensor dict ready for move_batch_to_device."""
+    out = {
+        "captions": [x["caption"] for x in items],
+        "ref_global": torch.stack([x["ref_global"] for x in items], dim=0),
+        "ref_patch": torch.stack([x["ref_patch"] for x in items], dim=0),
+        "ref_value": torch.stack([x["ref_value"] for x in items], dim=0),
+        "tgt_global": torch.stack([x["tgt_global"] for x in items], dim=0),
+        "tgt_patch": torch.stack([x["tgt_patch"] for x in items], dim=0),
+        "tgt_value": torch.stack([x["tgt_value"] for x in items], dim=0),
+    }
+    for key in ("ref_dino_cls", "tgt_dino_cls", "ref_dino_modes", "tgt_dino_modes"):
+        if key in items[0]:
+            out[key] = torch.stack([x[key] for x in items], dim=0)
+    if "ref_hub_white" in items[0]:
+        out["ref_hub"] = {
+            "white": torch.stack([x["ref_hub_white"] for x in items], dim=0),
+            "z": torch.stack([x["ref_hub_z"] for x in items], dim=0),
+            "norm_sq": torch.stack([x["ref_hub_norm_sq"] for x in items], dim=0),
+        }
+        out["tgt_hub"] = {
+            "white": torch.stack([x["tgt_hub_white"] for x in items], dim=0),
+            "z": torch.stack([x["tgt_hub_z"] for x in items], dim=0),
+            "norm_sq": torch.stack([x["tgt_hub_norm_sq"] for x in items], dim=0),
+        }
+    return out
+
+
+def move_batch(batch, device, dtype=torch.bfloat16):
+    """Transfer collated training batch to GPU with normalized float32/bf16 visual tensors."""
+    moved = {"captions": batch["captions"]}
+    for key, val in batch.items():
+        if key == "captions":
+            continue
+        if isinstance(val, dict):
+            moved[key] = {k: v.to(device, non_blocking=True) for k, v in val.items()}
+        else:
+            # Cast float16 patch memmaps cleanly to target compute dtype on GPU.
+            t = val.to(device, non_blocking=True)
+            if t.is_floating_point():
+                t = t.to(dtype)
+            moved[key] = t
+    return moved

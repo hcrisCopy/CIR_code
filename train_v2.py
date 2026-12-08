@@ -1,0 +1,445 @@
+"""Train CIR V2 on offline frozen CLIP-ViT-H + DINOv3-ViT-L features.
+
+Single-stage end-to-end training with:
+  * 100% frozen vision towers (reads offline global + cpatch + cvalue + DINOv3 memmaps).
+  * Full CLIP text tower fine-tuning (including text_projection) at low LR (`--text-lr`).
+  * Symmetric multi-grain prototype composition + explicit reference hard negative.
+  * Target-to-query soft relational KL distillation (CLIP or Dual-Space CLIP+DINOv3).
+  * Optional WRF/SAM flat-minima perturbation (`--wrf-rho`, zero inference overhead).
+  * Per-epoch full validation (FashionIQ dual protocol / CIRR val) saving `best.pt`,
+    resumable `last.pt`, `--clean` reset, and `curves.png` training plots.
+  * Seamless single-GPU and single-node multi-GPU DDP parity.
+
+Examples (run from CIR_code/):
+  python train_v2.py --dataset fashioniq --variant v2_base --run fiq-v2-base
+  python -m torch.distributed.run --standalone --nproc_per_node=8 -- train_v2.py \
+    --dataset fashioniq --variant v2_ours --run fiq-v2-ours
+"""
+
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
+from tqdm import tqdm
+
+import assets
+from backbone import ClipTower
+from data import load_split
+from data_v2 import TrainTripletDataset, V2SplitStore, collate_train_batch, move_batch
+from eval_v2 import evaluate_in_memory
+from model_v2 import CIRModelV2, VARIANT_CONFIG
+from runtime import (
+    distributed,
+    experiment_dir,
+    run_config,
+    save_tensor,
+    stage_directory,
+    synchronize,
+    write_json,
+)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr"])
+    parser.add_argument("--variant", default="v2_base", choices=sorted(VARIANT_CONFIG))
+    parser.add_argument("--run", required=True, help="Experiment run name under runs_v2/<dataset>/.")
+    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--batch-size", type=int, default=64,
+                        help="Per-GPU batch size (matches single-GPU and DDP per-rank batch).")
+    parser.add_argument("--text-lr", type=float, default=1.5e-5,
+                        help="Learning rate for full CLIP text tower.")
+    parser.add_argument("--head-lr", type=float, default=1e-4,
+                        help="Learning rate for prototype encoder, composer, and adapters.")
+    parser.add_argument("--weight-decay", type=float, default=1e-2)
+    parser.add_argument("--warmup-epochs", type=int, default=2,
+                        help="Linear LR warmup epochs (WRF perturbation also starts after warmup).")
+    parser.add_argument("--dropout", type=float, default=0.3)
+    parser.add_argument("--kl-temp", type=float, default=0.1)
+    parser.add_argument("--kl-weight", type=float, default=0.5)
+    parser.add_argument("--dino-kl-weight", type=float, default=0.35,
+                        help="DINOv3 share in dual-space soft KL teacher (used when dual_kl=True).")
+    parser.add_argument("--dino-alpha-max", type=float, default=0.15,
+                        help="Hard upper bound on BoundedDinoAdapter residual magnitude.")
+    parser.add_argument("--hub-gamma-max", type=float, default=0.15,
+                        help="Hard upper bound on StaticHubScorer P_perp gate.")
+    parser.add_argument("--phi-weight", type=float, default=0.2,
+                        help="Weight on displacement alignment loss L_phi (used in v2_ours).")
+    parser.add_argument("--wrf-rho", type=float, default=0.01,
+                        help="WRF/SAM adversarial weight perturbation radius (0 disables WRF).")
+    parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--basis", choices=["static", "displacement"], default="static")
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--val-batch-size", type=int, default=256)
+    parser.add_argument("--limit", type=int, default=0,
+                        help="Limit training queries for quick debug (0 = all).")
+    parser.add_argument("--val-limit", type=int, default=0,
+                        help="Limit validation queries for quick debug (0 = all).")
+    parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
+    parser.add_argument("--assets-root", type=Path, default=assets.DEFAULT_ASSETS)
+    parser.add_argument("--output-root", type=Path, default=Path("../CIR_data/runs_v2"))
+    parser.add_argument("--clip-path", type=Path,
+                        default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
+    parser.add_argument("--clean", action="store_true")
+    return parser.parse_args()
+
+
+def build_scheduler(optimizer, total_steps, warmup_steps):
+    """Linear warmup followed by cosine decay down to 5% of peak LR."""
+    def lr_lambda(step):
+        if warmup_steps > 0 and step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def step_with_optional_wrf(ddp_model, batch, optimizer, grad_clip, wrf_rho, active_wrf):
+    """Run one optimization step with optional DDP-safe two-pass WRF/SAM weight perturbation."""
+    optimizer.zero_grad(set_to_none=True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        loss, metrics = ddp_model(batch)
+    loss.backward()
+
+    trainable = [p for p in ddp_model.parameters() if p.requires_grad and p.grad is not None]
+    if active_wrf and wrf_rho > 0.0 and trainable:
+        # Step 1: ascend to worst-case neighborhood theta + e_w (grads already synced by DDP).
+        grad_norm = torch.norm(torch.stack([p.grad.detach().float().norm(2) for p in trainable]), 2)
+        scale = wrf_rho / (grad_norm + 1e-12)
+        eps_list = []
+        with torch.no_grad():
+            for p in trainable:
+                e_w = (p.grad.detach() * scale).to(p.dtype)
+                p.add_(e_w)
+                eps_list.append(e_w)
+
+        # Step 2: compute gradient at perturbed weights, restore original weights, and step.
+        optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            loss_adv, _ = ddp_model(batch)
+        loss_adv.backward()
+        with torch.no_grad():
+            for p, e_w in zip(trainable, eps_list):
+                p.sub_(e_w)
+
+    if grad_clip > 0.0:
+        torch.nn.utils.clip_grad_norm_(ddp_model.parameters(), grad_clip)
+    optimizer.step()
+    return metrics
+
+
+def primary_val_score(dataset, val_summary):
+    """Single scalar for best.pt selection + compact logging dict."""
+    if dataset == "fashioniq":
+        s_m = val_summary["standard"]["metrics"]
+        c_m = val_summary["combiner"]["metrics"]
+        score = float(s_m["mean(R@10,R@50)"])
+        brief = {
+            "fiq_std_r10": round(s_m["R@10"], 2),
+            "fiq_std_r50": round(s_m["R@50"], 2),
+            "fiq_std_mean": round(s_m["mean(R@10,R@50)"], 2),
+            "fiq_comb_r10": round(c_m["R@10"], 2),
+            "fiq_comb_r50": round(c_m["R@50"], 2),
+            "fiq_comb_mean": round(c_m["mean(R@10,R@50)"], 2),
+        }
+        return score, brief
+
+    m = val_summary["cirr"]["metrics"]
+    score = float(m["mean(R@5,Rs@1)"])
+    brief = {
+        "cirr_r1": round(m["R@1"], 2),
+        "cirr_r5": round(m["R@5"], 2),
+        "cirr_rs1": round(m["Rs@1"], 2),
+        "cirr_avg": round(m["mean(R@5,Rs@1)"], 2),
+    }
+    return score, brief
+
+
+def save_curves(history, out_path, dataset):
+    """Save clean training loss, validation recall, and gallery geometry preservation curves."""
+    if not history:
+        return
+    epochs = [h["epoch"] for h in history]
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4))
+
+    axes[0].plot(epochs, [h["train"]["total"] for h in history], marker="o", label="total")
+    axes[0].plot(epochs, [h["train"]["nce"] for h in history], marker="s", label="nce")
+    axes[0].plot(epochs, [h["train"]["kl"] for h in history], marker="^", label="kl")
+    axes[0].set_title("Training Losses")
+    axes[0].set_xlabel("Epoch")
+    axes[0].legend()
+    axes[0].grid(True, alpha=0.3)
+
+    if dataset == "fashioniq":
+        axes[1].plot(epochs, [h["val"]["fiq_std_mean"] for h in history], marker="o", label="15.4k std mean")
+        axes[1].plot(epochs, [h["val"]["fiq_comb_mean"] for h in history], marker="s", label="8.6k comb mean")
+    else:
+        axes[1].plot(epochs, [h["val"]["cirr_avg"] for h in history], marker="o", label="Avg(R@5,Rs@1)")
+        axes[1].plot(epochs, [h["val"]["cirr_r1"] for h in history], marker="s", label="R@1")
+        axes[1].plot(epochs, [h["val"]["cirr_rs1"] for h in history], marker="^", label="Rs@1")
+    axes[1].set_title("Validation Recall (%)")
+    axes[1].set_xlabel("Epoch")
+    axes[1].legend()
+    axes[1].grid(True, alpha=0.3)
+
+    axes[2].plot(epochs, [h["train"]["gal_cos"] for h in history], marker="o", label="cos(v_tgt, clip)")
+    axes[2].set_ylim(0.0, 1.05)
+    axes[2].set_title("Gallery Geometry Fidelity")
+    axes[2].set_xlabel("Epoch")
+    axes[2].legend()
+    axes[2].grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def reduce_epoch_metrics(sums, count, device):
+    """Average epoch loss/diagnostic sums identically across all DDP ranks."""
+    keys = sorted(sums.keys())
+    vec = torch.tensor([sums[k] for k in keys] + [float(count)], dtype=torch.float64, device=device)
+    if dist.is_initialized():
+        dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+    total_n = max(1.0, float(vec[-1].item()))
+    return {k: round(float(vec[i].item() / total_n), 4) for i, k in enumerate(keys)}
+
+
+def build_meta(args, epoch, best_score):
+    return {
+        "dataset": args.dataset,
+        "variant": args.variant,
+        "epoch": epoch,
+        "best_score": best_score,
+        "dropout": args.dropout,
+        "kl_temp": args.kl_temp,
+        "kl_weight": args.kl_weight,
+        "dino_kl_weight": args.dino_kl_weight,
+        "dino_alpha_max": args.dino_alpha_max,
+        "hub_gamma_max": args.hub_gamma_max,
+        "phi_weight": args.phi_weight,
+        "wrf_rho": args.wrf_rho,
+        "basis": args.basis,
+        "seed": 42,
+    }
+
+
+def main():
+    args = parse_args()
+    if args.epochs < 1 or args.batch_size < 2:
+        raise ValueError("--epochs must be >= 1 and --batch-size >= 2.")
+    run_dir = experiment_dir(args)
+    train_dir = run_dir / "train"
+
+    with distributed() as runtime:
+        rank, world, device = runtime
+        # Use combiner_training=True so train and val apply identical official text cleaning.
+        train_bench = load_split(args.data_root, args.dataset, "train", args.limit,
+                                 show_progress=(rank == 0), combiner_training=True)
+        val_bench = load_split(args.data_root, args.dataset, "val", args.val_limit,
+                               show_progress=(rank == 0), combiner_training=True)
+
+        cfg = run_config(
+            args, train_bench, rank,
+            sources=("model_v2.py", "data_v2.py", "train_v2.py", "eval_v2.py", "data.py", "metrics.py"),
+            model_dir=args.clip_path,
+        )
+
+        with stage_directory(train_dir, cfg, args.clean, rank):
+            flags = VARIANT_CONFIG[args.variant]
+            need_dino_cls = flags["dual_kl"] or flags["dino_proto"] or flags["hub_phi"]
+            train_store = V2SplitStore(
+                args.assets_root, args.dataset, "train",
+                need_dino_cls=need_dino_cls,
+                need_dino_modes=flags["dino_proto"],
+                need_hub=flags["hub_phi"],
+                basis=args.basis,
+            )
+            val_store = (
+                V2SplitStore(
+                    args.assets_root, args.dataset, "val",
+                    need_dino_cls=need_dino_cls,
+                    need_dino_modes=flags["dino_proto"],
+                    need_hub=flags["hub_phi"],
+                    basis=args.basis,
+                )
+                if rank == 0 else None
+            )
+
+            train_ds = TrainTripletDataset(train_bench, train_store)
+            sampler = (
+                DistributedSampler(train_ds, num_replicas=world, rank=rank, shuffle=True, seed=42, drop_last=True)
+                if world > 1 else None
+            )
+            train_loader = DataLoader(
+                train_ds,
+                batch_size=args.batch_size,
+                shuffle=(sampler is None),
+                sampler=sampler,
+                drop_last=True,
+                num_workers=args.num_workers,
+                pin_memory=True,
+                persistent_workers=(args.num_workers > 0),
+                collate_fn=collate_train_batch,
+            )
+            if len(train_loader) == 0:
+                raise ValueError(f"Training set ({len(train_ds)}) is smaller than batch size ({args.batch_size * world}).")
+
+            clip = ClipTower(args.clip_path, need_text=True, need_vision=False).to(device)
+            raw_model = CIRModelV2(
+                clip,
+                variant=args.variant,
+                dropout=args.dropout,
+                kl_temp=args.kl_temp,
+                kl_weight=args.kl_weight,
+                dino_kl_weight=args.dino_kl_weight,
+                dino_alpha_max=args.dino_alpha_max,
+                hub_gamma_max=args.hub_gamma_max,
+                phi_weight=args.phi_weight,
+            ).to(device)
+
+            ddp_model = (
+                DDP(raw_model, device_ids=[device.index], find_unused_parameters=False)
+                if world > 1 else raw_model
+            )
+
+            optimizer = torch.optim.AdamW(
+                raw_model.parameter_groups(args.text_lr, args.head_lr, args.weight_decay)
+            )
+            total_steps = args.epochs * len(train_loader)
+            warmup_steps = args.warmup_epochs * len(train_loader)
+            scheduler = build_scheduler(optimizer, total_steps, warmup_steps)
+
+            start_epoch = 1
+            best_score = float("-inf")
+            history = []
+            last_ckpt = train_dir / "last.pt"
+            if last_ckpt.is_file() and not args.clean:
+                saved = torch.load(last_ckpt, map_location="cpu", weights_only=False)
+                raw_model.load_exported_state(saved["weights"])
+                optimizer.load_state_dict(saved["optimizer"])
+                scheduler.load_state_dict(saved["scheduler"])
+                start_epoch = int(saved["meta"]["epoch"]) + 1
+                best_score = float(saved["meta"]["best_score"])
+                history = list(saved.get("history", []))
+                if rank == 0:
+                    print(f"Resumed from {last_ckpt} -> starting at epoch {start_epoch} (best={best_score:.2f})",
+                          flush=True)
+
+            if rank == 0:
+                n_text = sum(p.numel() for p in raw_model.clip.text_parameters if p.requires_grad)
+                n_head = sum(p.numel() for p in raw_model.parameters() if p.requires_grad) - n_text
+                print(
+                    f"Train CIR V2 | {args.dataset} | variant={args.variant} | "
+                    f"queries={len(train_ds)} | bs={args.batch_size}x{world} | epochs={args.epochs} | "
+                    f"text_lr={args.text_lr:g} head_lr={args.head_lr:g} wrf={args.wrf_rho:g} | "
+                    f"params: text={n_text/1e6:.1f}M head={n_head/1e6:.2f}M (vision=0M frozen) | {train_dir}",
+                    flush=True,
+                )
+
+            for epoch in range(start_epoch, args.epochs + 1):
+                t_ep = time.perf_counter()
+                if sampler is not None:
+                    sampler.set_epoch(epoch)
+                ddp_model.train()
+                active_wrf = (args.wrf_rho > 0.0) and (epoch > args.warmup_epochs)
+
+                metric_sums = {}
+                steps = 0
+                bar = tqdm(
+                    train_loader,
+                    desc=f"Epoch {epoch:02d}/{args.epochs:02d}{' [WRF]' if active_wrf else ''}",
+                    disable=(rank != 0),
+                )
+                for raw_batch in bar:
+                    batch = move_batch(raw_batch, device, dtype=torch.bfloat16)
+                    m = step_with_optional_wrf(
+                        ddp_model, batch, optimizer, args.grad_clip, args.wrf_rho, active_wrf
+                    )
+                    scheduler.step()
+                    for k, v in m.items():
+                        metric_sums[k] = metric_sums.get(k, 0.0) + v
+                    steps += 1
+                    if rank == 0:
+                        bar.set_postfix(loss=f"{m['total']:.3f}", cos=f"{m['gal_cos']:.3f}",
+                                        tau=f"{m['scale']:.1f}")
+
+                train_metrics = reduce_epoch_metrics(metric_sums, steps, device)
+                train_sec = time.perf_counter() - t_ep
+
+                # Evaluate on rank 0 at the end of every epoch (takes ~6-10s on cached features).
+                synchronize()
+                if rank == 0:
+                    val_summary, val_sec = evaluate_in_memory(
+                        raw_model, val_bench, val_store, device,
+                        protocol="both", batch_size=args.val_batch_size,
+                        num_workers=args.num_workers, show_progress=False,
+                    )
+                    score, val_brief = primary_val_score(args.dataset, val_summary)
+                    improved = score > best_score
+                    if improved:
+                        best_score = score
+
+                    entry = {
+                        "epoch": epoch,
+                        "wrf": active_wrf,
+                        "lr_text": round(optimizer.param_groups[0]["lr"], 8),
+                        "lr_head": round(optimizer.param_groups[1]["lr"], 8),
+                        "train_sec": round(train_sec, 1),
+                        "val_sec": round(val_sec, 1),
+                        "train": train_metrics,
+                        "val": val_brief,
+                        "is_best": improved,
+                    }
+                    history.append(entry)
+
+                    payload = {
+                        "meta": build_meta(args, epoch, best_score),
+                        "weights": raw_model.export_state(),
+                        "optimizer": optimizer.state_dict(),
+                        "scheduler": scheduler.state_dict(),
+                        "history": history,
+                    }
+                    save_tensor(last_ckpt, payload)
+                    if improved:
+                        best_payload = {
+                            "meta": build_meta(args, epoch, best_score),
+                            "weights": raw_model.export_state(),
+                            "val_summary": val_summary,
+                        }
+                        save_tensor(train_dir / "best.pt", best_payload)
+
+                    write_json(train_dir / "history.json", history)
+                    save_curves(history, train_dir / "curves.png", args.dataset)
+
+                    val_str = " | ".join(f"{k}={v:.2f}" for k, v in val_brief.items())
+                    mark = " ★ NEW BEST" if improved else ""
+                    print(
+                        f"[Ep {epoch:02d}/{args.epochs:02d}] "
+                        f"loss={train_metrics['total']:.3f} (nce={train_metrics['nce']:.3f} kl={train_metrics['kl']:.3f} phi={train_metrics['phi']:.3f}) | "
+                        f"gal_cos={train_metrics['gal_cos']:.3f} tau={train_metrics['scale']:.1f} "
+                        f"alpha={train_metrics['dino_alpha']:.3f} gamma={train_metrics['hub_gamma']:.3f} | "
+                        f"{val_str} | {train_sec:.0f}s+{val_sec:.0f}s{mark}",
+                        flush=True,
+                    )
+                synchronize()
+
+            if rank == 0:
+                print(f"\n训练完成 (Training finished) | best_score={best_score:.2f} | ckpt={train_dir / 'best.pt'}",
+                      flush=True)
+
+
+if __name__ == "__main__":
+    main()
