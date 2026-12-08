@@ -226,9 +226,13 @@ def run_backbone_stage(args, rank, world, device):
     # The value stage only needs the CLIP tower; skipping DINOv3 halves its cost.
     dino = None if args.stage == "value" else DinoTower(args.dino_path).to(device).eval()
     if rank == 0:
-        print(f"Backbones | CLIP -> {clip.dim}d | DINOv3 {dino.dim}d, "
-              f"1 CLS + {dino.registers} registers | CLIP {CLIP_TOKENS} patches, "
-              f"DINOv3 {DINO_TOKENS} patches", flush=True)
+        if dino is None:
+            print(f"Backbones | CLIP -> {clip.dim}d | values only, "
+                  f"{CLIP_TOKENS} tokens", flush=True)
+        else:
+            print(f"Backbones | CLIP -> {clip.dim}d | DINOv3 {dino.dim}d, "
+                  f"1 CLS + {dino.registers} registers | CLIP {CLIP_TOKENS} patches, "
+                  f"DINOv3 {DINO_TOKENS} patches", flush=True)
 
     @torch.inference_mode()
     def handle(start, end):
