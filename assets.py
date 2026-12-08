@@ -123,7 +123,7 @@ def write_config(directory, config, clean):
         if saved != config:
             differing = sorted(k for k in set(saved) | set(config) if saved.get(k) != config.get(k))
             raise ValueError(f"Extraction settings differ in {directory}: {differing}. "
-                             "Use another --assets-tag or pass --clean.")
+                             "Pass --clean to redo this stage.")
         return
     if directory.exists() and any(p.name != "index.json" for p in directory.iterdir()):
         raise ValueError(f"Asset stage has files but no config.json: {directory}. Use --clean.")
