@@ -265,8 +265,10 @@ def run_part_stage(args, rank, world):
     def handle(start, end):
         for offset in range(start, end, args.batch_size):
             stop = min(offset + args.batch_size, end)
-            clip_rows = torch.from_numpy(np.ascontiguousarray(clip_patches[offset:stop])).float()
-            dino_rows = torch.from_numpy(np.ascontiguousarray(dino_patches[offset:stop])).float()
+            # np.array copies out of the read-only memmap, so torch does not warn about a
+            # non-writable tensor (nothing here writes back, but the warning is pure noise).
+            clip_rows = torch.from_numpy(np.array(clip_patches[offset:stop])).float()
+            dino_rows = torch.from_numpy(np.array(dino_patches[offset:stop])).float()
             for i in range(stop - offset):
                 token, desc = parts_of(F.normalize(dino_rows[i], dim=-1),
                                        F.normalize(clip_rows[i], dim=-1), ids[offset + i])
