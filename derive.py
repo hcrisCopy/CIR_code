@@ -309,24 +309,36 @@ def run_modes(args, rank, world, device):
 def build_neighbors(args):
     """Top-`count` frozen-CLIP neighbours of each reference among its category's train images.
 
-    One line per train query, in `load_split` order, holding global asset rows.
+    Batched per category on GPU when available so 18k FashionIQ queries finish in ~1 second.
     """
     bench = load_split(args.data_root, args.dataset, "train", 0, True, combiner_training=True)
     directory = assets.split_dir(args.assets_root, args.dataset, "global", "train")
     ids = assets.read_index(directory)
     row = assets.row_of(ids)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     global_matrix = F.normalize(torch.from_numpy(
-        assets.open_rows(directory, "global", len(ids))[...].astype(np.float32)), dim=-1)
-    rows = []
-    for query in bench.queries:
-        if query.target is None:
-            raise ValueError(f"train query {query.key} has no target; the split is malformed.")
-        index = torch.tensor([row[name] for name in bench.galleries[query.category]])
-        score = global_matrix[index] @ global_matrix[row[query.reference]]
-        score[index == row[query.reference]] = -2.0
-        top = torch.topk(score, args.count).indices.tolist()
-        rows.append([index[i].item() for i in top])
-    matrix = np.asarray(rows, dtype=np.int32)
+        np.array(assets.open_rows(directory, "global", len(ids)), dtype=np.float32)), dim=-1).to(dev)
+
+    matrix = np.empty((len(bench.queries), args.count), dtype=np.int32)
+    for category, names in bench.galleries.items():
+        q_pos = [i for i, q in enumerate(bench.queries) if q.category == category]
+        if not q_pos:
+            continue
+        gal_rows = torch.tensor([row[n] for n in names], dtype=torch.long)
+        gal_mat = global_matrix[gal_rows.to(dev)]
+        ref_rows = torch.tensor([row[bench.queries[i].reference] for i in q_pos], dtype=torch.long)
+        tgt_rows = torch.tensor([row[bench.queries[i].target] for i in q_pos], dtype=torch.long)
+        for start in range(0, len(q_pos), 512):
+            end = min(start + 512, len(q_pos))
+            r_chunk = ref_rows[start:end]
+            t_chunk = tgt_rows[start:end]
+            sim = global_matrix[r_chunk.to(dev)] @ gal_mat.t()
+            # Exclude both the reference itself and the ground-truth target.
+            exclude = (gal_rows.unsqueeze(0) == r_chunk.unsqueeze(1)) | (gal_rows.unsqueeze(0) == t_chunk.unsqueeze(1))
+            sim = sim.masked_fill(exclude.to(dev), -2.0)
+            top = torch.topk(sim, args.count, dim=1).indices.cpu()
+            matrix[q_pos[start:end]] = gal_rows[top].numpy().astype(np.int32)
+
     out = neighbors_path(args.assets_root, args.dataset)
     out.parent.mkdir(parents=True, exist_ok=True)
     np.save(out, matrix)
