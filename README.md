@@ -6,8 +6,8 @@ All commands below assume working directory `CIR_code/` and active conda environ
 
 ## Directory Layout
 
-- `CIR_code/`: main V2 pipeline (`model_v2.py`, `data_v2.py`, `train_v2.py`, `eval_v2.py`) plus shared data/asset/metric base (`extract.py`, `derive.py`, `data.py`, `assets.py`, `backbone.py`, `metrics.py`, `runtime.py`, `spec.py`).
-- `CIR_code/probes/`: unit tests and diagnostic probes (`probes/selftest_v2.py`, `probes/probe_geometry.py`, `probes/probe_keep_edit.py`).
+- `CIR_code/`: main pipeline (`model_v21.py`, `model_v2.py`, `data_v2.py`, `train_v2.py`, `eval_v2.py`) plus shared data/asset/metric base (`extract.py`, `derive.py`, `data.py`, `assets.py`, `backbone.py`, `metrics.py`, `runtime.py`, `spec.py`).
+- `CIR_code/probes/`: unit tests and diagnostic probes (`probes/selftest_v21.py`, `probes/selftest_v2.py`, `probes/probe_geometry.py`, `probes/probe_keep_edit.py`, `probes/probe_pperp_rerank.py`).
 - `../CIR_data/assets/`: offline frozen features (`global`, `raw`, `value`, `derived`).
 - `../CIR_data/analysis/`: probe outputs (strictly separated from formal runs).
 - `../CIR_data/runs_v2/`: formal V2 checkpoints (`best.pt`, `last.pt`), `history.json`, `curves.png`, and eval metrics.
@@ -60,61 +60,67 @@ python derive.py --dataset fashioniq --what modes  --split val
 ## 3. Unit Test & Probes (< 5 min)
 
 ```bash
-python probes/selftest_v2.py
+python probes/selftest_v21.py
 python probes/probe_geometry.py --dataset fashioniq --split val --pool all
 python probes/probe_keep_edit.py --dataset cirr
+python probes/probe_pperp_rerank.py --dataset fashioniq --run fiq-v2-base-reg
 ```
 
-Outputs: `../CIR_data/analysis/probe_geometry/` and `../CIR_data/analysis/probe_keep_edit/`.
+Outputs: `../CIR_data/analysis/probe_geometry/`, `../CIR_data/analysis/probe_keep_edit/`, and `../CIR_data/analysis/probe_pperp_rerank/`.
 
-## 4. Formal Training (Single GPU & 8-GPU DDP)
+## 4. Formal Training (V2.1, Single GPU & 8-GPU DDP)
 
 Four clean ablation variants via `--variant`:
-- `v2_base`: frozen CLIP-H (`global + cpatch + cvalue`) symmetric prototypes + full text FT + CLIP `L_klp` + WRF.
-- `v2_dual_kl`: `v2_base` + dual-space (`CLIP + DINOv3`) soft relational teacher `L_klp`.
-- `v2_dino_proto`: `v2_dual_kl` + norm-bounded DINOv3 prototype residual (`alpha <= 0.15`).
-- `v2_ours`: `v2_dino_proto` + static Hub `P_perp` scorer + displacement alignment `L_phi`.
+- `v21_base`: Full 256-Patch (`cpatch+cvalue`) + CLS direct CrossAttn + GeoPMA symmetric `[NULL]` gallery + unchained query gate + ref margin (`0.05`) + sharp `logit_scale` (`init=18, wd=0, 10x LR`) + CLIP `L_klp` + visual-neighborhood hard-batch sampling (`--hard-cluster-size 32`; set `0` for random shuffle).
+- `v21_dino_comp`: `v21_base` + text-complement DINOv3 visual preservation reader (`umode_c -> umode_d` + `dino_cls`, bounded `alpha <= 0.15`).
+- `v21_dual_kl`: `v21_dino_comp` + dual-space (`CLIP + DINOv3`) soft relational teacher `L_klp`.
+- `v21_ours`: `v21_dual_kl` + bug-fixed static Hub `P_perp` preservation scorer (candidate targets only).
 
 Outputs: `../CIR_data/runs_v2/<dataset>/<run>/train/{best.pt, last.pt, history.json, curves.png}`.  
-Pass `--limit 256 --val-limit 256 --epochs 2` for quick debug; omit `--clean` to resume from `last.pt`.
+Pass `--limit 256 --val-limit 256 --epochs 2 --batch-size 32 --hard-cluster-size 8` for quick debug; omit `--clean` to resume from `last.pt`.
 
 ### Single GPU
 
 ```bash
-# FashionIQ (step 1: verify strong base; step 2: full ours)
-python train_v2.py --dataset fashioniq --variant v2_base --run fiq-v2-base-reg \
+# FashionIQ (step 1: V2.1 base; step 2: full V2.1 ours)
+python train_v2.py --dataset fashioniq --variant v21_base --run fiq-v21-base \
   --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
   --dropout 0.5 --patch-drop 0.4 --feat-noise 0.02 --label-smoothing 0.05 \
-  --kl-weight 1.0 --wrf-rho 0.03 --warmup-epochs 1 --limit 0 --val-limit 0
+  --ref-margin 0.05 --hard-cluster-size 32 --kl-weight 1.0 --wrf-rho 0.03 \
+  --warmup-epochs 1 --limit 0 --val-limit 0
 
-python train_v2.py --dataset fashioniq --variant v2_ours --run fiq-v2-ours-reg \
+python train_v2.py --dataset fashioniq --variant v21_ours --run fiq-v21-ours \
   --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
   --dropout 0.5 --patch-drop 0.4 --feat-noise 0.02 --label-smoothing 0.05 \
-  --kl-weight 1.0 --dino-kl-weight 0.35 --dino-alpha-max 0.15 --hub-gamma-max 0.15 \
-  --phi-weight 0.2 --wrf-rho 0.03 --warmup-epochs 1 --limit 0 --val-limit 0
+  --ref-margin 0.05 --hard-cluster-size 32 --kl-weight 1.0 --dino-kl-weight 0.35 \
+  --dino-alpha-max 0.15 --hub-gamma-max 0.15 --wrf-rho 0.03 \
+  --warmup-epochs 1 --limit 0 --val-limit 0
 
-# CIRR
-python train_v2.py --dataset cirr --variant v2_base --run cirr-v2-base-reg \
+# CIRR (identical algorithm & hyperparameters)
+python train_v2.py --dataset cirr --variant v21_base --run cirr-v21-base \
   --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
   --dropout 0.5 --patch-drop 0.4 --feat-noise 0.02 --label-smoothing 0.05 \
-  --kl-weight 1.0 --wrf-rho 0.03 --warmup-epochs 1 --limit 0 --val-limit 0
+  --ref-margin 0.05 --hard-cluster-size 32 --kl-weight 1.0 --wrf-rho 0.03 \
+  --warmup-epochs 1 --limit 0 --val-limit 0
 
-python train_v2.py --dataset cirr --variant v2_ours --run cirr-v2-ours-reg \
+python train_v2.py --dataset cirr --variant v21_ours --run cirr-v21-ours \
   --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
   --dropout 0.5 --patch-drop 0.4 --feat-noise 0.02 --label-smoothing 0.05 \
-  --kl-weight 1.0 --dino-kl-weight 0.35 --dino-alpha-max 0.15 --hub-gamma-max 0.15 \
-  --phi-weight 0.2 --wrf-rho 0.03 --warmup-epochs 1 --limit 0 --val-limit 0
+  --ref-margin 0.05 --hard-cluster-size 32 --kl-weight 1.0 --dino-kl-weight 0.35 \
+  --dino-alpha-max 0.15 --hub-gamma-max 0.15 --wrf-rho 0.03 \
+  --warmup-epochs 1 --limit 0 --val-limit 0
 ```
 
 ### Single-Node 8-GPU DDP (identical logic; change `8` to `1` for 1-GPU debug)
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train_v2.py \
-  --dataset fashioniq --variant v2_ours --run fiq-v2-ours-reg \
+  --dataset fashioniq --variant v21_ours --run fiq-v21-ours \
   --epochs 12 --batch-size 64 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
   --dropout 0.5 --patch-drop 0.4 --feat-noise 0.02 --label-smoothing 0.05 \
-  --kl-weight 1.0 --dino-kl-weight 0.35 --dino-alpha-max 0.15 --hub-gamma-max 0.15 \
-  --phi-weight 0.2 --wrf-rho 0.03 --warmup-epochs 1 --limit 0 --val-limit 0
+  --ref-margin 0.05 --hard-cluster-size 32 --kl-weight 1.0 --dino-kl-weight 0.35 \
+  --dino-alpha-max 0.15 --hub-gamma-max 0.15 --wrf-rho 0.03 \
+  --warmup-epochs 1 --limit 0 --val-limit 0
 ```
 
 ## 5. Formal Evaluation
@@ -123,9 +129,9 @@ Evaluates `best.pt` by default (outputs: `../CIR_data/runs_v2/<dataset>/<run>/ev
 
 ```bash
 # FashionIQ (both 15.4k standard and 8.6k combiner protocols in one pass)
-python eval_v2.py --dataset fashioniq --split val --run fiq-v2-ours --tag best --protocol both --limit 0
+python eval_v2.py --dataset fashioniq --split val --run fiq-v21-ours --tag best --protocol both --limit 0
 
 # CIRR val and official test1 submission (recall.json + recall_subset.json)
-python eval_v2.py --dataset cirr --split val   --run cirr-v2-ours --tag best --limit 0
-python eval_v2.py --dataset cirr --split test1 --run cirr-v2-ours --tag best --limit 0
+python eval_v2.py --dataset cirr --split val   --run cirr-v21-ours --tag best --limit 0
+python eval_v2.py --dataset cirr --split test1 --run cirr-v21-ours --tag best --limit 0
 ```

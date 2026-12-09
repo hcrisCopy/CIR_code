@@ -25,7 +25,10 @@ from data import load_split
 from data_v2 import ImageRowDataset, V2SplitStore
 from metrics import PROTOCOL, cirr_submission, rank_query, scope_signature, summarize
 from model_v2 import CIRModelV2, VARIANT_CONFIG
+from model_v21 import CIRModelV21, VARIANT_CONFIG_V21
 from runtime import distributed, experiment_dir, synchronize, write_json
+
+ALL_VARIANTS = {**VARIANT_CONFIG, **VARIANT_CONFIG_V21}
 
 
 def parse_args():
@@ -112,6 +115,7 @@ def encode_all_queries(model, store, queries, device, batch_size=256, num_worker
 
     q_vecs, gammas = [], []
     use_dino_proto = model.flags["dino_proto"]
+    use_dino_comp = model.flags.get("dino_comp", False)
     offset = 0
     for batch in tqdm(loader, desc="Encoding queries", disable=not show_progress, leave=False):
         bs = batch["global"].shape[0]
@@ -123,7 +127,11 @@ def encode_all_queries(model, store, queries, device, batch_size=256, num_worker
             v = batch["value"].to(device, dtype=torch.bfloat16, non_blocking=True)
             d_cls = batch["dino_cls"].to(device, dtype=torch.bfloat16, non_blocking=True) if use_dino_proto else None
             d_mod = batch["dino_modes"].to(device, dtype=torch.bfloat16, non_blocking=True) if use_dino_proto else None
-            qv, gam = model.encode_query_batch(caps, g, p, v, d_cls, d_mod)
+            if use_dino_comp:
+                c_mod = batch["clip_modes"].to(device, dtype=torch.bfloat16, non_blocking=True)
+                qv, gam = model.encode_query_batch(caps, g, p, v, d_cls, d_mod, c_mod)
+            else:
+                qv, gam = model.encode_query_batch(caps, g, p, v, d_cls, d_mod)
         q_vecs.append(qv.float().cpu())
         if gam is not None:
             gammas.append(gam.float().cpu())
@@ -179,8 +187,15 @@ def evaluate_in_memory(model, bench, store, device, protocol="both",
                 sub = q_idx[s:s + batch_size]
                 qv = q_all[sub].to(device)
                 gam = g_all[sub].to(device) if g_all is not None else None
-                rhub = store.hub_slice([ref_rows[i] for i in sub], device) if need_hub else None
-                scores = model.score_queries(qv, g["vec"], gamma=gam, ref_hub=rhub, gal_hub=g["hub"]).cpu()
+                sub_ref_rows = [ref_rows[i] for i in sub]
+                rhub = store.hub_slice(sub_ref_rows, device) if need_hub else None
+                if isinstance(model, CIRModelV21):
+                    scores = model.score_queries(
+                        qv, g["vec"], gamma=gam, ref_hub=rhub, gal_hub=g["hub"],
+                        ref_rows=sub_ref_rows, gal_rows=g["rows"],
+                    ).cpu()
+                else:
+                    scores = model.score_queries(qv, g["vec"], gamma=gam, ref_hub=rhub, gal_hub=g["hub"]).cpu()
                 for local_i, qi in enumerate(sub):
                     records.append(rank_query(bench.queries[qi], g["names"], scores[local_i],
                                               g["pos"], mask_reference=mask_ref))
@@ -193,30 +208,52 @@ def evaluate_in_memory(model, bench, store, device, protocol="both",
     return summary, elapsed
 
 
+def build_v2_model(clip, variant, meta):
+    """Unified factory supporting both V2.0 (`v2_*`) and V2.1 (`v21_*`) variants."""
+    if variant in VARIANT_CONFIG_V21:
+        return CIRModelV21(
+            clip,
+            variant=variant,
+            dropout=meta.get("dropout", 0.5),
+            patch_drop=meta.get("patch_drop", 0.4),
+            feat_noise=meta.get("feat_noise", 0.02),
+            label_smoothing=meta.get("label_smoothing", 0.05),
+            kl_temp=meta.get("kl_temp", 0.1),
+            kl_weight=meta.get("kl_weight", 1.0),
+            dino_kl_weight=meta.get("dino_kl_weight", 0.35),
+            dino_alpha_max=meta.get("dino_alpha_max", 0.15),
+            hub_gamma_max=meta.get("hub_gamma_max", 0.15),
+            ref_margin=meta.get("ref_margin", 0.05),
+        )
+    if variant in VARIANT_CONFIG:
+        return CIRModelV2(
+            clip,
+            variant=variant,
+            dropout=meta.get("dropout", 0.5),
+            patch_drop=meta.get("patch_drop", 0.4),
+            feat_noise=meta.get("feat_noise", 0.02),
+            label_smoothing=meta.get("label_smoothing", 0.05),
+            kl_temp=meta.get("kl_temp", 0.1),
+            kl_weight=meta.get("kl_weight", 1.0),
+            dino_kl_weight=meta.get("dino_kl_weight", 0.35),
+            dino_alpha_max=meta.get("dino_alpha_max", 0.15),
+            hub_gamma_max=meta.get("hub_gamma_max", 0.15),
+            phi_weight=meta.get("phi_weight", 0.2),
+        )
+    raise ValueError(f"Unsupported variant {variant!r}; choose from {sorted(ALL_VARIANTS)}.")
+
+
 def load_v2_checkpoint(ckpt_path, clip_path, device):
     if not ckpt_path.is_file():
         raise FileNotFoundError(f"Missing V2 checkpoint: {ckpt_path}")
     payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     meta = payload["meta"]
     variant = meta["variant"]
-    if variant not in VARIANT_CONFIG:
+    if variant not in ALL_VARIANTS:
         raise ValueError(f"Unsupported variant {variant!r} in {ckpt_path}.")
 
     clip = ClipTower(clip_path, need_text=True, need_vision=False).to(device)
-    model = CIRModelV2(
-        clip,
-        variant=variant,
-        dropout=meta.get("dropout", 0.5),
-        patch_drop=meta.get("patch_drop", 0.4),
-        feat_noise=meta.get("feat_noise", 0.02),
-        label_smoothing=meta.get("label_smoothing", 0.05),
-        kl_temp=meta.get("kl_temp", 0.1),
-        kl_weight=meta.get("kl_weight", 1.0),
-        dino_kl_weight=meta.get("dino_kl_weight", 0.35),
-        dino_alpha_max=meta.get("dino_alpha_max", 0.15),
-        hub_gamma_max=meta.get("hub_gamma_max", 0.15),
-        phi_weight=meta.get("phi_weight", 0.2),
-    )
+    model = build_v2_model(clip, variant, meta)
     model.load_exported_state(payload["weights"])
     model.to(device).eval()
     return model, meta
@@ -241,6 +278,7 @@ def main():
             args.assets_root, args.dataset, args.split,
             need_dino_cls=(flags["dual_kl"] or flags["dino_proto"] or flags["hub_phi"]),
             need_dino_modes=flags["dino_proto"],
+            need_clip_modes=flags.get("dino_comp", False),
             need_hub=flags["hub_phi"],
             basis=meta.get("basis", "static"),
         )
@@ -307,8 +345,15 @@ def main():
                     g = g_cache[cat]
                     qv = q_all[idx].to(device)
                     gam = g_all[idx].to(device) if g_all is not None else None
-                    rhub = store.hub_slice([ref_rows[i] for i in idx], device) if need_hub else None
-                    scores = model.score_queries(qv, g["vec"], gamma=gam, ref_hub=rhub, gal_hub=g["hub"]).cpu()
+                    sub_ref_rows = [ref_rows[i] for i in idx]
+                    rhub = store.hub_slice(sub_ref_rows, device) if need_hub else None
+                    if isinstance(model, CIRModelV21):
+                        scores = model.score_queries(
+                            qv, g["vec"], gamma=gam, ref_hub=rhub, gal_hub=g["hub"],
+                            ref_rows=sub_ref_rows, gal_rows=g["rows"],
+                        ).cpu()
+                    else:
+                        scores = model.score_queries(qv, g["vec"], gamma=gam, ref_hub=rhub, gal_hub=g["hub"]).cpu()
                     for local_i, qi in enumerate(idx):
                         recs.append(rank_query(sub_queries[qi], g["names"], scores[local_i],
                                                g["pos"], mask_reference=mask_ref))

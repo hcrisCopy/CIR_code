@@ -27,12 +27,13 @@ class V2SplitStore:
     """Validated offline feature tables for one dataset split."""
 
     def __init__(self, assets_root, dataset, split, *, need_dino_cls=False,
-                 need_dino_modes=False, need_hub=False, basis="static"):
+                 need_dino_modes=False, need_clip_modes=False, need_hub=False, basis="static"):
         self.assets_root = Path(assets_root)
         self.dataset = dataset
         self.split = split
         self.need_dino_cls = bool(need_dino_cls)
         self.need_dino_modes = bool(need_dino_modes)
+        self.need_clip_modes = bool(need_clip_modes)
         self.need_hub = bool(need_hub)
         self.basis = basis
 
@@ -49,7 +50,7 @@ class V2SplitStore:
             raise ValueError(f"{self.raw_dir}/index.json differs from global assets.")
         if assets.read_index(self.value_dir) != self.ids:
             raise ValueError(f"{self.value_dir}/index.json differs from global assets.")
-        if self.need_dino_modes and assets.read_index(self.derived_dir) != self.ids:
+        if (self.need_dino_modes or self.need_clip_modes) and assets.read_index(self.derived_dir) != self.ids:
             raise ValueError(f"{self.derived_dir}/index.json differs from global assets.")
 
         # Validate flat file byte sizes eagerly on main process so errors surface before training.
@@ -57,6 +58,8 @@ class V2SplitStore:
         _ = assets.open_rows(self.value_dir, "cvalue", self.count)
         if self.need_dino_modes:
             _ = assets.open_rows(self.derived_dir, "umode_d", self.count)
+        if self.need_clip_modes:
+            _ = assets.open_rows(self.derived_dir, "umode_c", self.count)
 
         # Keep compact global vectors in RAM (~90 MB max).
         g_raw = np.array(assets.open_rows(self.global_dir, "global", self.count), dtype=np.float32)
@@ -92,6 +95,7 @@ class V2SplitStore:
         self._cpatch = None
         self._cvalue = None
         self._umode_d = None
+        self._umode_c = None
 
     def _ensure_memmaps(self):
         if self._cpatch is None:
@@ -99,6 +103,8 @@ class V2SplitStore:
             self._cvalue = assets.open_rows(self.value_dir, "cvalue", self.count)
             if self.need_dino_modes:
                 self._umode_d = assets.open_rows(self.derived_dir, "umode_d", self.count)
+            if self.need_clip_modes:
+                self._umode_c = assets.open_rows(self.derived_dir, "umode_c", self.count)
 
     def read_visual_item(self, row_idx):
         self._ensure_memmaps()
@@ -111,6 +117,8 @@ class V2SplitStore:
             item["dino_cls"] = self.dino_cls[row_idx]
         if self.need_dino_modes:
             item["dino_modes"] = torch.from_numpy(np.array(self._umode_d[row_idx], dtype=np.float16))
+        if self.need_clip_modes:
+            item["clip_modes"] = torch.from_numpy(np.array(self._umode_c[row_idx], dtype=np.float16))
         if self.need_hub:
             item["hub_white"] = self.white_d[row_idx]
             item["hub_z"] = self.z[row_idx]
@@ -172,6 +180,9 @@ class TrainTripletDataset(Dataset):
         if "dino_modes" in r:
             sample["ref_dino_modes"] = r["dino_modes"]
             sample["tgt_dino_modes"] = t["dino_modes"]
+        if "clip_modes" in r:
+            sample["ref_clip_modes"] = r["clip_modes"]
+            sample["tgt_clip_modes"] = t["clip_modes"]
         if "hub_white" in r:
             sample["ref_hub_white"] = r["hub_white"]
             sample["ref_hub_z"] = r["hub_z"]
@@ -207,7 +218,8 @@ def collate_train_batch(items):
         "tgt_patch": torch.stack([x["tgt_patch"] for x in items], dim=0),
         "tgt_value": torch.stack([x["tgt_value"] for x in items], dim=0),
     }
-    for key in ("ref_dino_cls", "tgt_dino_cls", "ref_dino_modes", "tgt_dino_modes"):
+    for key in ("ref_dino_cls", "tgt_dino_cls", "ref_dino_modes", "tgt_dino_modes",
+                "ref_clip_modes", "tgt_clip_modes"):
         if key in items[0]:
             out[key] = torch.stack([x[key] for x in items], dim=0)
     if "ref_hub_white" in items[0]:
@@ -239,3 +251,93 @@ def move_batch(batch, device, dtype=torch.bfloat16):
                 t = t.to(dtype)
             moved[key] = t
     return moved
+
+
+class VisualNeighborhoodBatchSampler:
+    """Dataset-agnostic, unsupervised visual-neighborhood hard-batch sampler (DDP-safe).
+
+    Every epoch, partitions training queries into spherical Voronoi neighborhoods using ONLY frozen
+    CLIP target vectors (no category labels), splits them into chunks of `cluster_size` (e.g. 32),
+    and assembles each mini-batch of `batch_size` (e.g. 128) from `batch_size // cluster_size`
+    distinct neighborhood chunks. This packs ~31 crowded visual confusers alongside ~96 diverse
+    global negatives inside every batch, identically on FashionIQ and CIRR.
+    """
+
+    def __init__(self, target_features, batch_size, cluster_size=32, world=1, rank=0, seed=42):
+        self.feats = F.normalize(target_features.float().cpu(), dim=-1)
+        self.n = int(self.feats.shape[0])
+        self.batch_size = int(batch_size)
+        self.cluster_size = int(cluster_size)
+        self.world = int(world)
+        self.rank = int(rank)
+        self.seed = int(seed)
+        self.epoch = 0
+
+        if self.n < self.batch_size * self.world:
+            raise ValueError(
+                f"Dataset size ({self.n}) cannot fill {self.world} rank(s) x batch_size={self.batch_size}."
+            )
+        if self.cluster_size > 0 and self.batch_size % self.cluster_size != 0:
+            raise ValueError(
+                f"--batch-size ({self.batch_size}) must be divisible by --hard-cluster-size ({self.cluster_size})."
+            )
+
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
+
+    def _build_global_batches(self):
+        gen = torch.Generator().manual_seed(self.seed + 1000 * self.epoch)
+        if self.cluster_size <= 0:
+            order = torch.randperm(self.n, generator=gen).tolist()
+            return [order[i:i + self.batch_size] for i in range(0, self.n - self.batch_size + 1, self.batch_size)]
+
+        n_anchors = max(8, self.n // self.cluster_size)
+        anchor_idx = torch.randperm(self.n, generator=gen)[:n_anchors]
+        anchors = self.feats[anchor_idx]  # [K, D]
+
+        # Assign every query to its nearest spherical anchor in chunks to keep RAM tiny (< 50 MB).
+        assign = torch.empty(self.n, dtype=torch.long)
+        for s in range(0, self.n, 4096):
+            e = min(s + 4096, self.n)
+            assign[s:e] = (self.feats[s:e] @ anchors.t()).argmax(dim=-1)
+
+        # Group indices by anchor, shuffle inside each group, and flatten in random cluster order.
+        buckets = [[] for _ in range(n_anchors)]
+        for qi, cid in enumerate(assign.tolist()):
+            buckets[cid].append(qi)
+
+        cluster_order = torch.randperm(n_anchors, generator=gen).tolist()
+        flat = []
+        for cid in cluster_order:
+            members = buckets[cid]
+            if len(members) > 1:
+                perm = torch.randperm(len(members), generator=gen).tolist()
+                members = [members[i] for i in perm]
+            flat.extend(members)
+
+        # Slice contiguous neighborhood chunks of size `cluster_size` and mix chunks across batches.
+        n_chunks = len(flat) // self.cluster_size
+        chunks = [flat[i * self.cluster_size:(i + 1) * self.cluster_size] for i in range(n_chunks)]
+        chunk_perm = torch.randperm(len(chunks), generator=gen).tolist()
+        chunks = [chunks[i] for i in chunk_perm]
+
+        per_batch = self.batch_size // self.cluster_size
+        n_batches = len(chunks) // per_batch
+        batches = []
+        for bi in range(n_batches):
+            merged = []
+            for ci in range(bi * per_batch, (bi + 1) * per_batch):
+                merged.extend(chunks[ci])
+            batches.append(merged)
+        return batches
+
+    def __iter__(self):
+        batches = self._build_global_batches()
+        usable = (len(batches) // self.world) * self.world
+        for b in batches[:usable][self.rank::self.world]:
+            yield b
+
+    def __len__(self):
+        total = self.n // self.batch_size
+        return (total // self.world)
+

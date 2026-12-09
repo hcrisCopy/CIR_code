@@ -36,9 +36,14 @@ from tqdm import tqdm
 import assets
 from backbone import ClipTower
 from data import load_split
-from data_v2 import TrainTripletDataset, V2SplitStore, collate_train_batch, move_batch
-from eval_v2 import evaluate_in_memory
-from model_v2 import CIRModelV2, VARIANT_CONFIG
+from data_v2 import (
+    TrainTripletDataset,
+    V2SplitStore,
+    VisualNeighborhoodBatchSampler,
+    collate_train_batch,
+    move_batch,
+)
+from eval_v2 import ALL_VARIANTS, build_v2_model, evaluate_in_memory
 from runtime import (
     distributed,
     experiment_dir,
@@ -54,7 +59,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr"])
-    parser.add_argument("--variant", default="v2_base", choices=sorted(VARIANT_CONFIG))
+    parser.add_argument("--variant", default="v21_base", choices=sorted(ALL_VARIANTS))
     parser.add_argument("--run", required=True, help="Experiment run name under runs_v2/<dataset>/.")
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--batch-size", type=int, default=128,
@@ -81,7 +86,11 @@ def parse_args():
     parser.add_argument("--hub-gamma-max", type=float, default=0.15,
                         help="Hard upper bound on StaticHubScorer P_perp gate.")
     parser.add_argument("--phi-weight", type=float, default=0.2,
-                        help="Weight on displacement alignment loss L_phi (used in v2_ours).")
+                        help="Weight on displacement alignment loss L_phi (used in V2.0 v2_ours).")
+    parser.add_argument("--ref-margin", type=float, default=0.05,
+                        help="Explicit repulsion margin added to reference hard negative (V2.1).")
+    parser.add_argument("--hard-cluster-size", type=int, default=32,
+                        help="Visual-neighborhood chunk size for hard-batch sampling (0 = random shuffle).")
     parser.add_argument("--wrf-rho", type=float, default=0.03,
                         help="WRF/SAM adversarial weight perturbation radius (0 disables WRF).")
     parser.add_argument("--grad-clip", type=float, default=1.0)
@@ -238,6 +247,8 @@ def build_meta(args, epoch, best_score):
         "dino_alpha_max": args.dino_alpha_max,
         "hub_gamma_max": args.hub_gamma_max,
         "phi_weight": args.phi_weight,
+        "ref_margin": args.ref_margin,
+        "hard_cluster_size": args.hard_cluster_size,
         "wrf_rho": args.wrf_rho,
         "basis": args.basis,
         "seed": 42,
@@ -261,65 +272,76 @@ def main():
 
         cfg = run_config(
             args, train_bench, rank,
-            sources=("model_v2.py", "data_v2.py", "train_v2.py", "eval_v2.py", "data.py", "metrics.py"),
+            sources=("model_v2.py", "model_v21.py", "data_v2.py", "train_v2.py", "eval_v2.py", "data.py", "metrics.py"),
             model_dir=args.clip_path,
         )
 
         with stage_directory(train_dir, cfg, args.clean, rank):
-            flags = VARIANT_CONFIG[args.variant]
-            need_dino_cls = flags["dual_kl"] or flags["dino_proto"] or flags["hub_phi"]
+            raw_flags = ALL_VARIANTS[args.variant]
+            need_dino_modes = raw_flags.get("dino_proto", False) or raw_flags.get("dino_comp", False)
+            need_clip_modes = raw_flags.get("dino_comp", False)
+            need_hub = raw_flags.get("hub_phi", False) or raw_flags.get("pperp", False)
+            need_dino_cls = raw_flags.get("dual_kl", False) or need_dino_modes or need_hub
             train_store = V2SplitStore(
                 args.assets_root, args.dataset, "train",
                 need_dino_cls=need_dino_cls,
-                need_dino_modes=flags["dino_proto"],
-                need_hub=flags["hub_phi"],
+                need_dino_modes=need_dino_modes,
+                need_clip_modes=need_clip_modes,
+                need_hub=need_hub,
                 basis=args.basis,
             )
             val_store = (
                 V2SplitStore(
                     args.assets_root, args.dataset, "val",
                     need_dino_cls=need_dino_cls,
-                    need_dino_modes=flags["dino_proto"],
-                    need_hub=flags["hub_phi"],
+                    need_dino_modes=need_dino_modes,
+                    need_clip_modes=need_clip_modes,
+                    need_hub=need_hub,
                     basis=args.basis,
                 )
                 if rank == 0 else None
             )
 
             train_ds = TrainTripletDataset(train_bench, train_store)
-            sampler = (
-                DistributedSampler(train_ds, num_replicas=world, rank=rank, shuffle=True, seed=42, drop_last=True)
-                if world > 1 else None
-            )
-            train_loader = DataLoader(
-                train_ds,
-                batch_size=args.batch_size,
-                shuffle=(sampler is None),
-                sampler=sampler,
-                drop_last=True,
-                num_workers=args.num_workers,
-                pin_memory=True,
-                persistent_workers=(args.num_workers > 0),
-                collate_fn=collate_train_batch,
-            )
+            if args.hard_cluster_size > 0:
+                tgt_feats = train_store.clip_global[torch.tensor(train_ds.tgt_rows, dtype=torch.long)]
+                sampler = VisualNeighborhoodBatchSampler(
+                    tgt_feats,
+                    batch_size=args.batch_size,
+                    cluster_size=args.hard_cluster_size,
+                    world=world,
+                    rank=rank,
+                    seed=42,
+                )
+                train_loader = DataLoader(
+                    train_ds,
+                    batch_sampler=sampler,
+                    num_workers=args.num_workers,
+                    pin_memory=True,
+                    persistent_workers=(args.num_workers > 0),
+                    collate_fn=collate_train_batch,
+                )
+            else:
+                sampler = (
+                    DistributedSampler(train_ds, num_replicas=world, rank=rank, shuffle=True, seed=42, drop_last=True)
+                    if world > 1 else None
+                )
+                train_loader = DataLoader(
+                    train_ds,
+                    batch_size=args.batch_size,
+                    shuffle=(sampler is None),
+                    sampler=sampler,
+                    drop_last=True,
+                    num_workers=args.num_workers,
+                    pin_memory=True,
+                    persistent_workers=(args.num_workers > 0),
+                    collate_fn=collate_train_batch,
+                )
             if len(train_loader) == 0:
                 raise ValueError(f"Training set ({len(train_ds)}) is smaller than batch size ({args.batch_size * world}).")
 
             clip = ClipTower(args.clip_path, need_text=True, need_vision=False).to(device)
-            raw_model = CIRModelV2(
-                clip,
-                variant=args.variant,
-                dropout=args.dropout,
-                patch_drop=args.patch_drop,
-                feat_noise=args.feat_noise,
-                label_smoothing=args.label_smoothing,
-                kl_temp=args.kl_temp,
-                kl_weight=args.kl_weight,
-                dino_kl_weight=args.dino_kl_weight,
-                dino_alpha_max=args.dino_alpha_max,
-                hub_gamma_max=args.hub_gamma_max,
-                phi_weight=args.phi_weight,
-            ).to(device)
+            raw_model = build_v2_model(clip, args.variant, vars(args)).to(device)
 
             ddp_model = (
                 DDP(raw_model, device_ids=[device.index], find_unused_parameters=False)
@@ -356,7 +378,8 @@ def main():
                     f"Train CIR V2 | {args.dataset} | variant={args.variant} | "
                     f"queries={len(train_ds)} | bs={args.batch_size}x{world} | epochs={args.epochs} | "
                     f"text_lr={args.text_lr:g} head_lr={args.head_lr:g} drop={args.dropout:g} "
-                    f"pdrop={args.patch_drop:g} wrf={args.wrf_rho:g} | "
+                    f"pdrop={args.patch_drop:g} wrf={args.wrf_rho:g} hcluster={args.hard_cluster_size} "
+                    f"m_ref={args.ref_margin:g} | "
                     f"params: text={n_text/1e6:.1f}M head={n_head/1e6:.2f}M (vision=0M frozen) | {train_dir}",
                     flush=True,
                 )
@@ -437,12 +460,16 @@ def main():
                     save_curves(history, train_dir / "curves.png", args.dataset)
 
                     val_str = " | ".join(f"{k}={v:.2f}" for k, v in val_brief.items())
+                    gate_str = (
+                        f" w_r={train_metrics['w_ref']:.2f} w_t={train_metrics['w_txt']:.2f}"
+                        if "w_ref" in train_metrics else ""
+                    )
                     mark = " ★ NEW BEST" if improved else ""
                     print(
                         f"[Ep {epoch:02d}/{args.epochs:02d}] "
                         f"loss={train_metrics['total']:.3f} (nce={train_metrics['nce']:.3f} kl={train_metrics['kl']:.3f} phi={train_metrics['phi']:.3f}) | "
                         f"gal_cos={train_metrics['gal_cos']:.3f} tau={train_metrics['scale']:.1f} "
-                        f"alpha={train_metrics['dino_alpha']:.3f} gamma={train_metrics['hub_gamma']:.3f} | "
+                        f"alpha={train_metrics['dino_alpha']:.3f} gamma={train_metrics['hub_gamma']:.3f}{gate_str} | "
                         f"{val_str} | {train_sec:.0f}s+{val_sec:.0f}s{mark}",
                         flush=True,
                     )
