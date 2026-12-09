@@ -125,7 +125,8 @@ def test_v21_variants(device):
         dup_rows = batch["tgt_row"].clone()
         dup_rows[1] = dup_rows[0]
         dup_batch["tgt_row"] = dup_rows
-        dup_loss, dup_metrics = model(dup_batch)
+        with torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
+            dup_loss, dup_metrics = model(dup_batch)
         assert torch.isfinite(dup_loss) and dup_metrics["nce"] < 15.0, \
             f"{variant} duplicate-target masking failed: nce={dup_metrics['nce']}"
         dup_loss.backward()
