@@ -41,6 +41,10 @@ class MockClipOnlineTower(MockClipTextTower):
         self.unfrozen_k = 0
 
     @property
+    def text_parameters(self):
+        return [*self.embed.parameters(), *self.proj.parameters()]
+
+    @property
     def vision_trainable_parameters(self):
         return [p for p in (*self.vis_proj.parameters(), *self.val_proj.parameters()) if p.requires_grad]
 
