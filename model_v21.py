@@ -524,9 +524,9 @@ class CIRModelV21(nn.Module):
                 })
 
         groups = []
-        _append_tower_groups(
-            groups, text_named, text_lr, int(getattr(self.clip, "text_num_layers", 0)), "clip_text",
-        )
+        # Keep text tower at uniform text_lr (applying 0.90**23 LLRD across 24 text layers
+        # shrinks bottom text LR by 11x and underfits by -1.65 pp); apply LLRD to vision only.
+        _append_tower_groups(groups, text_named, text_lr, 0, "clip_text")
         _append_tower_groups(
             groups, vision_named, vision_lr, int(getattr(self.clip, "vision_num_layers", 0)), "clip_vision",
         )
