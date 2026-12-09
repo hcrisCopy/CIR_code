@@ -37,6 +37,7 @@ import assets
 from backbone import ClipTower
 from data import load_split
 from data_v2 import (
+    OnlineTrainTripletDataset,
     TrainTripletDataset,
     V2SplitStore,
     VisualNeighborhoodBatchSampler,
@@ -44,6 +45,7 @@ from data_v2 import (
     move_batch,
 )
 from eval_v2 import ALL_VARIANTS, build_v2_model, evaluate_in_memory
+from model_v21 import CIRModelV21
 from runtime import (
     distributed,
     experiment_dir,
@@ -66,8 +68,16 @@ def parse_args():
                         help="Per-GPU batch size (matches single-GPU and DDP per-rank batch).")
     parser.add_argument("--text-lr", type=float, default=3e-6,
                         help="Learning rate for full CLIP text tower.")
+    parser.add_argument("--vision-lr", type=float, default=1e-5,
+                        help="Learning rate for unfrozen top-K CLIP vision layers (--online-vision).")
     parser.add_argument("--head-lr", type=float, default=1e-4,
                         help="Learning rate for prototype encoder, composer, and adapters.")
+    parser.add_argument("--online-vision", action="store_true",
+                        help="Run CLIP-ViT-H vision online on augmented RGB images (DINOv3 stays 100% frozen offline).")
+    parser.add_argument("--unfreeze-vision-layers", type=int, default=8,
+                        help="Number of top ViT-H blocks to unfreeze under --online-vision (8 = top 25%, 32 = full).")
+    parser.add_argument("--grad-checkpoint", action="store_true",
+                        help="Enable gradient checkpointing on CLIP vision model (recommended for >= 16 unfrozen layers).")
     parser.add_argument("--weight-decay", type=float, default=5e-2)
     parser.add_argument("--warmup-epochs", type=int, default=1,
                         help="Linear LR warmup epochs (WRF perturbation starts right after warmup).")
@@ -253,6 +263,9 @@ def build_meta(args, epoch, best_score):
         "ref_margin": args.ref_margin,
         "hard_cluster_size": args.hard_cluster_size,
         "wrf_rho": args.wrf_rho,
+        "online_vision": args.online_vision,
+        "unfreeze_vision_layers": args.unfreeze_vision_layers if args.online_vision else 0,
+        "grad_checkpoint": args.grad_checkpoint if args.online_vision else False,
         "basis": args.basis,
         "seed": 42,
     }
@@ -287,6 +300,7 @@ def main():
             need_dino_cls = raw_flags.get("dual_kl", False) or need_dino_modes or need_hub
             train_store = V2SplitStore(
                 args.assets_root, args.dataset, "train",
+                need_clip_cache=not args.online_vision,
                 need_dino_cls=need_dino_cls,
                 need_dino_modes=need_dino_modes,
                 need_clip_modes=need_clip_modes,
@@ -296,6 +310,7 @@ def main():
             val_store = (
                 V2SplitStore(
                     args.assets_root, args.dataset, "val",
+                    need_clip_cache=not args.online_vision,
                     need_dino_cls=need_dino_cls,
                     need_dino_modes=need_dino_modes,
                     need_clip_modes=need_clip_modes,
@@ -305,7 +320,10 @@ def main():
                 if rank == 0 else None
             )
 
-            train_ds = TrainTripletDataset(train_bench, train_store)
+            train_ds = (
+                OnlineTrainTripletDataset(train_bench, train_store)
+                if args.online_vision else TrainTripletDataset(train_bench, train_store)
+            )
             if args.hard_cluster_size > 0:
                 tgt_feats = train_store.clip_global[torch.tensor(train_ds.tgt_rows, dtype=torch.long)]
                 sampler = VisualNeighborhoodBatchSampler(
@@ -343,7 +361,9 @@ def main():
             if len(train_loader) == 0:
                 raise ValueError(f"Training set ({len(train_ds)}) is smaller than batch size ({args.batch_size * world}).")
 
-            clip = ClipTower(args.clip_path, need_text=True, need_vision=False).to(device)
+            if args.online_vision and not args.variant.startswith("v21_"):
+                raise ValueError("--online-vision is only supported for V2.1 (`v21_*`) variants.")
+            clip = ClipTower(args.clip_path, need_text=True, need_vision=args.online_vision).to(device)
             raw_model = build_v2_model(clip, args.variant, vars(args)).to(device)
 
             ddp_model = (
@@ -351,9 +371,13 @@ def main():
                 if world > 1 else raw_model
             )
 
-            optimizer = torch.optim.AdamW(
-                raw_model.parameter_groups(args.text_lr, args.head_lr, args.weight_decay)
-            )
+            if isinstance(raw_model, CIRModelV21):
+                param_groups = raw_model.parameter_groups(
+                    args.text_lr, args.head_lr, args.weight_decay, vision_lr=args.vision_lr
+                )
+            else:
+                param_groups = raw_model.parameter_groups(args.text_lr, args.head_lr, args.weight_decay)
+            optimizer = torch.optim.AdamW(param_groups)
             total_steps = args.epochs * len(train_loader)
             warmup_steps = args.warmup_epochs * len(train_loader)
             scheduler = build_scheduler(optimizer, total_steps, warmup_steps)
@@ -376,14 +400,19 @@ def main():
 
             if rank == 0:
                 n_text = sum(p.numel() for p in raw_model.clip.text_parameters if p.requires_grad)
-                n_head = sum(p.numel() for p in raw_model.parameters() if p.requires_grad) - n_text
+                n_vis = sum(p.numel() for p in raw_model.clip.vision_trainable_parameters) if args.online_vision else 0
+                n_head = sum(p.numel() for p in raw_model.parameters() if p.requires_grad) - n_text - n_vis
+                vis_info = (
+                    f"vision={n_vis/1e6:.1f}M (top-{args.unfreeze_vision_layers} online, dino=0M frozen)"
+                    if args.online_vision else "vision=0M frozen"
+                )
                 print(
                     f"Train CIR V2 | {args.dataset} | variant={args.variant} | "
                     f"queries={len(train_ds)} | bs={args.batch_size}x{world} | epochs={args.epochs} | "
-                    f"text_lr={args.text_lr:g} head_lr={args.head_lr:g} drop={args.dropout:g} "
-                    f"pdrop={args.patch_drop:g} wrf={args.wrf_rho:g} hcluster={args.hard_cluster_size} "
-                    f"m_ref={args.ref_margin:g} | "
-                    f"params: text={n_text/1e6:.1f}M head={n_head/1e6:.2f}M (vision=0M frozen) | {train_dir}",
+                    f"text_lr={args.text_lr:g} vis_lr={args.vision_lr:g} head_lr={args.head_lr:g} "
+                    f"drop={args.dropout:g} pdrop={args.patch_drop:g} fnoise={args.feat_noise:g} "
+                    f"wrf={args.wrf_rho:g} | "
+                    f"params: text={n_text/1e6:.1f}M {vis_info} head={n_head/1e6:.2f}M | {train_dir}",
                     flush=True,
                 )
 
@@ -430,11 +459,13 @@ def main():
                     if improved:
                         best_score = score
 
+                    lrs = {g["name"]: g["lr"] for g in optimizer.param_groups}
                     entry = {
                         "epoch": epoch,
                         "wrf": active_wrf,
-                        "lr_text": round(optimizer.param_groups[0]["lr"], 8),
-                        "lr_head": round(optimizer.param_groups[1]["lr"], 8),
+                        "lr_text": round(lrs["clip_text"], 8),
+                        "lr_vision": round(lrs.get("clip_vision", 0.0), 8),
+                        "lr_head": round(lrs["head"], 8),
                         "train_sec": round(train_sec, 1),
                         "val_sec": round(val_sec, 1),
                         "train": train_metrics,

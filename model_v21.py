@@ -367,11 +367,14 @@ class CIRModelV21(nn.Module):
                  patch_drop=0.4, feat_noise=0.25, label_smoothing=0.05,
                  kl_temp=0.1, kl_weight=1.0, dino_kl_weight=0.35,
                  dino_alpha_max=0.25, hub_gamma_max=0.18, ref_margin=0.0,
-                 dino_aux_weight=0.3):
+                 dino_aux_weight=0.3, online_vision=False,
+                 unfreeze_vision_layers=0, grad_checkpoint=False):
         super().__init__()
         if variant not in VARIANT_CONFIG_V21:
             raise ValueError(f"Unknown V2.1 variant {variant!r}; choose from {sorted(VARIANT_CONFIG_V21)}.")
         self.variant = variant
+        self.online_vision = bool(online_vision)
+        self.unfreeze_vision_layers = int(unfreeze_vision_layers) if self.online_vision else 0
         raw_flags = VARIANT_CONFIG_V21[variant]
         self.flags = {
             "dual_kl": raw_flags["dual_kl"],
@@ -390,6 +393,10 @@ class CIRModelV21(nn.Module):
 
         self.clip = clip_tower
         self.clip.set_text_trainable(True)
+        if self.online_vision:
+            self.clip.set_vision_top_k_trainable(
+                self.unfreeze_vision_layers, grad_checkpoint=bool(grad_checkpoint)
+            )
 
         self.visual = DualGrainVisualEncoder(
             dim=CLIP_DIM, p_glob=4, q_patch=4, q_val=4, dropout=dropout,
@@ -416,26 +423,39 @@ class CIRModelV21(nn.Module):
     def scale(self):
         return self.logit_scale.exp().clamp(8.0, 20.0)
 
-    def parameter_groups(self, text_lr, head_lr, weight_decay):
-        """Three param groups: CLIP text (low LR), scales (2x head_lr, wd=0), head."""
+    def parameter_groups(self, text_lr, head_lr, weight_decay, vision_lr=1e-5):
+        """Clean param groups: CLIP text, optional top-K CLIP vision, head, and scales (wd=0)."""
         text_params = [p for p in self.clip.text_parameters if p.requires_grad]
-        text_ids = {id(p) for p in text_params}
+        vision_params = (
+            [p for p in self.clip.vision_trainable_parameters if p.requires_grad]
+            if self.online_vision else []
+        )
+        backbone_ids = {id(p) for p in text_params} | {id(p) for p in vision_params}
         scale_params = [self.logit_scale]
         if self.dino_head is not None:
             scale_params.append(self.dino_head.dino_scale)
         scale_ids = {id(p) for p in scale_params}
         head_params = [
             p for p in self.parameters()
-            if p.requires_grad and id(p) not in text_ids and id(p) not in scale_ids
+            if p.requires_grad and id(p) not in backbone_ids and id(p) not in scale_ids
         ]
-        return [
+        groups = [
             {"params": text_params, "lr": text_lr, "weight_decay": weight_decay, "name": "clip_text"},
+        ]
+        if vision_params:
+            groups.append(
+                {"params": vision_params, "lr": vision_lr, "weight_decay": weight_decay, "name": "clip_vision"}
+            )
+        groups.extend([
             {"params": head_params, "lr": head_lr, "weight_decay": weight_decay, "name": "head"},
             {"params": scale_params, "lr": head_lr * 2.0, "weight_decay": 0.0, "name": "logit_scale"},
-        ]
+        ])
+        return groups
 
-    def encode_gallery_batch(self, clip_global, clip_patch, clip_value,
-                             dino_cls=None, dino_modes=None):
+    def encode_gallery_batch(self, clip_global=None, clip_patch=None, clip_value=None,
+                             dino_cls=None, dino_modes=None, pixel_values=None):
+        if pixel_values is not None:
+            clip_global, clip_patch, clip_value = self.clip.encode_images_online(pixel_values)
         f_vis, g = self.visual(clip_global, clip_patch, clip_value, return_spatial=False)
         v_c, slots = self.composer.encode_gallery(f_vis, g)
         if self.dino_head is not None:
@@ -445,9 +465,14 @@ class CIRModelV21(nn.Module):
             return (v_c, v_d), slots
         return v_c, slots
 
-    def encode_query_batch(self, captions, ref_global, ref_patch, ref_value,
-                           ref_dino_cls=None, ref_dino_modes=None, ref_clip_modes=None):
-        device = ref_global.device
+    def encode_query_batch(self, captions, ref_global=None, ref_patch=None, ref_value=None,
+                           ref_dino_cls=None, ref_dino_modes=None, ref_clip_modes=None,
+                           ref_pixel=None):
+        if ref_pixel is not None:
+            device = ref_pixel.device
+            ref_global, ref_patch, ref_value = self.clip.encode_images_online(ref_pixel)
+        else:
+            device = ref_global.device
         text_words, text_mask, text_eos = self.clip.encode_text(captions, device)
         f_ref, g, spatial_256, patch_mask = self.visual(
             ref_global, ref_patch, ref_value, return_spatial=True,
@@ -516,8 +541,22 @@ class CIRModelV21(nn.Module):
 
     def forward(self, batch):
         """Training forward pass with bidirectional [targets|refs] InfoNCE + decoupled Space-2."""
-        device = batch["ref_global"].device
-        b = batch["ref_global"].shape[0]
+        if "ref_pixel" in batch:
+            device = batch["ref_pixel"].device
+            b = batch["ref_pixel"].shape[0]
+            # Single concatenated ViT-H forward pass maximizes GPU throughput & is DDP-checkpoint safe.
+            all_g, all_p, all_v = self.clip.encode_images_online(
+                torch.cat([batch["ref_pixel"], batch["tgt_pixel"]], dim=0)
+            )
+            ref_global, tgt_global = all_g.chunk(2, dim=0)
+            ref_patch, tgt_patch = all_p.chunk(2, dim=0)
+            ref_value, tgt_value = all_v.chunk(2, dim=0)
+        else:
+            device = batch["ref_global"].device
+            b = batch["ref_global"].shape[0]
+            ref_global, ref_patch, ref_value = batch["ref_global"], batch["ref_patch"], batch["ref_value"]
+            tgt_global, tgt_patch, tgt_value = batch["tgt_global"], batch["tgt_patch"], batch["tgt_value"]
+
         labels = torch.arange(b, device=device)
         eye = torch.eye(b, dtype=torch.bool, device=device)
 
@@ -532,10 +571,10 @@ class CIRModelV21(nn.Module):
         text_words, text_mask, text_eos = self.clip.encode_text(batch["captions"], device)
 
         f_ref, r_g, r_sp256, r_pmask = self.visual(
-            batch["ref_global"], batch["ref_patch"], batch["ref_value"], return_spatial=True,
+            ref_global, ref_patch, ref_value, return_spatial=True,
         )
         f_tgt, t_g = self.visual(
-            batch["tgt_global"], batch["tgt_patch"], batch["tgt_value"], return_spatial=False,
+            tgt_global, tgt_patch, tgt_value, return_spatial=False,
         )
         f_mod = self.text_enc(text_eos, text_words, text_mask)
 
@@ -604,7 +643,7 @@ class CIRModelV21(nn.Module):
         total = loss_nce + self.kl_weight * loss_kl + self.dino_aux_weight * loss_dino
 
         with torch.no_grad():
-            gal_clip_cos = float((v_tgt.float() * batch["tgt_global"].float()).sum(dim=-1).mean().item())
+            gal_clip_cos = float((v_tgt.float() * tgt_global.detach().float()).sum(dim=-1).mean().item())
 
         metrics = {
             "total": float(total.detach().item()),

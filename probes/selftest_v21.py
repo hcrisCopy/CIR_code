@@ -26,8 +26,120 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from data_v2 import VisualNeighborhoodBatchSampler
 from model_v21 import CIRModelV21, VARIANT_CONFIG_V21
 from probes.selftest_v2 import MockClipTextTower, make_synthetic_batch
-from spec import CLIP_DIM, LOCAL_MODES
+from spec import CLIP_DIM, CLIP_TOKENS, LOCAL_MODES
 from train_v2 import step_with_optional_wrf
+
+
+class MockClipOnlineTower(MockClipTextTower):
+    """Lightweight stand-in matching ClipTower(need_text=True, need_vision=True)."""
+
+    def __init__(self, dim=CLIP_DIM):
+        super().__init__(dim=dim)
+        self.vis_proj = nn.Linear(3 * 4 * 4, dim)
+        self.val_proj = nn.Linear(3 * 4 * 4, dim)
+        self.unfrozen_k = 0
+
+    @property
+    def vision_trainable_parameters(self):
+        return [p for p in (*self.vis_proj.parameters(), *self.val_proj.parameters()) if p.requires_grad]
+
+    def set_vision_top_k_trainable(self, num_layers, grad_checkpoint=False):
+        self.unfrozen_k = int(num_layers)
+        flag = self.unfrozen_k > 0
+        for p in (*self.vis_proj.parameters(), *self.val_proj.parameters()):
+            p.requires_grad = flag
+
+    def encode_images_online(self, pixel_values):
+        b = pixel_values.shape[0]
+        pooled = F.adaptive_avg_pool2d(pixel_values.float(), (4, 4)).flatten(1)
+        g = F.normalize(self.vis_proj(pooled), dim=-1)
+        p = g.unsqueeze(1).expand(b, CLIP_TOKENS, -1).contiguous()
+        v = F.normalize(self.val_proj(pooled), dim=-1).unsqueeze(1).expand(b, CLIP_TOKENS, -1).contiguous()
+        return g, p, v
+
+
+def test_online_vision(device):
+    dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+    base = make_synthetic_batch(4, device, dtype)
+    batch = {
+        "captions": base["captions"],
+        "ref_row": base["ref_row"],
+        "tgt_row": base["tgt_row"],
+        "ref_pixel": torch.randn(4, 3, 224, 224, device=device, dtype=dtype),
+        "tgt_pixel": torch.randn(4, 3, 224, 224, device=device, dtype=dtype),
+        "ref_dino_cls": base["ref_dino_cls"],
+        "tgt_dino_cls": base["tgt_dino_cls"],
+        "ref_dino_modes": base["ref_dino_modes"],
+        "tgt_dino_modes": base["tgt_dino_modes"],
+        "ref_clip_modes": F.normalize(torch.randn(4, LOCAL_MODES, CLIP_DIM, device=device), dim=-1).to(dtype),
+        "tgt_clip_modes": F.normalize(torch.randn(4, LOCAL_MODES, CLIP_DIM, device=device), dim=-1).to(dtype),
+        "ref_hub": base["ref_hub"],
+        "tgt_hub": base["tgt_hub"],
+    }
+    for variant in ("v21_base", "v21_ours"):
+        torch.manual_seed(42)
+        model = CIRModelV21(
+            MockClipOnlineTower().to(device), variant=variant, dropout=0.2,
+            patch_drop=0.15, feat_noise=0.0, online_vision=True, unfreeze_vision_layers=8,
+        ).to(device)
+        groups = model.parameter_groups(text_lr=5e-6, head_lr=1e-4, weight_decay=2e-2, vision_lr=1e-5)
+        names = {g["name"] for g in groups}
+        assert {"clip_text", "clip_vision", "head", "logit_scale"} <= names
+        opt = torch.optim.AdamW(groups)
+        opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
+            loss, metrics = model(batch)
+        loss.backward()
+        unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+        assert not unused, f"online {variant} has unused trainable params: {unused[:5]}"
+        opt.step()
+
+        model.eval()
+        with torch.inference_mode():
+            q1, aux1 = model.encode_query_batch(
+                batch["captions"], ref_dino_cls=batch["ref_dino_cls"].float(),
+                ref_dino_modes=batch["ref_dino_modes"].float(),
+                ref_clip_modes=batch["ref_clip_modes"].float(),
+                ref_pixel=batch["ref_pixel"].float(),
+            )
+            v1_raw, _ = model.encode_gallery_batch(
+                dino_cls=batch["tgt_dino_cls"].float(),
+                dino_modes=batch["tgt_dino_modes"].float(),
+                pixel_values=batch["tgt_pixel"].float(),
+            )
+            v1, vd1 = v1_raw if isinstance(v1_raw, tuple) else (v1_raw, None)
+            s1 = model.score_queries(
+                q1, v1, aux=aux1, ref_hub=batch["ref_hub"], gal_hub=batch["tgt_hub"],
+                ref_rows=list(range(4)), gal_rows=list(range(4, 8)), gal_dino=vd1,
+            )
+        state = model.export_state()
+        model2 = CIRModelV21(
+            MockClipOnlineTower().to(device), variant=variant, dropout=0.2,
+            patch_drop=0.15, feat_noise=0.0, online_vision=True, unfreeze_vision_layers=8,
+        ).to(device)
+        model2.load_exported_state(state)
+        model2.eval()
+        with torch.inference_mode():
+            q2, aux2 = model2.encode_query_batch(
+                batch["captions"], ref_dino_cls=batch["ref_dino_cls"].float(),
+                ref_dino_modes=batch["ref_dino_modes"].float(),
+                ref_clip_modes=batch["ref_clip_modes"].float(),
+                ref_pixel=batch["ref_pixel"].float(),
+            )
+            v2_raw, _ = model2.encode_gallery_batch(
+                dino_cls=batch["tgt_dino_cls"].float(),
+                dino_modes=batch["tgt_dino_modes"].float(),
+                pixel_values=batch["tgt_pixel"].float(),
+            )
+            v2, vd2 = v2_raw if isinstance(v2_raw, tuple) else (v2_raw, None)
+            s2 = model2.score_queries(
+                q2, v2, aux=aux2, ref_hub=batch["ref_hub"], gal_hub=batch["tgt_hub"],
+                ref_rows=list(range(4)), gal_rows=list(range(4, 8)), gal_dino=vd2,
+            )
+        diff = float((s1 - s2).abs().max().item())
+        assert diff < 1e-5, f"online {variant} reload drift {diff}"
+        print(f"[PASS] online={variant:12s} | loss={metrics['total']:.3f} gal_cos={metrics['gal_cos']:.3f} "
+              f"unused=0 reload_err={diff:.2e}")
 
 
 def test_hard_batch_sampler():
@@ -192,6 +304,7 @@ def main():
     print(f"Running CIR V2.1 selftest on {device} ...")
     test_hard_batch_sampler()
     test_v21_variants(device)
+    test_online_vision(device)
     print("ALL CIR V2.1 SELFTESTS PASSED!")
 
 

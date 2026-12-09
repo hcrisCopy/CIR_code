@@ -111,6 +111,30 @@ python train_v2.py --dataset cirr --variant v21_ours --run cirr-v21-ours \
   --warmup-epochs 1 --limit 0 --val-limit 0
 ```
 
+### Online Top-K Vision Adaptation (Recommended for SOTA — 75% ViT-H Frozen + 100% Frozen DINOv3)
+
+Unfreezes top-8 ViT-H blocks (`--unfreeze-vision-layers 8`, or `32 --grad-checkpoint` for full fine-tuning) with online `RandomResizedCrop` augmentation while keeping 336px DINOv3 100% frozen offline:
+
+```bash
+# FashionIQ (online top-8 ViT-H + 100% frozen DINOv3 decoupled dual-space)
+python train_v2.py --dataset fashioniq --variant v21_ours --run fiq-v21-top8-ours \
+  --online-vision --unfreeze-vision-layers 8 --epochs 10 --batch-size 64 \
+  --vision-lr 1e-5 --text-lr 5e-6 --head-lr 1e-4 --weight-decay 2e-2 \
+  --dropout 0.3 --patch-drop 0.15 --feat-noise 0.0 --label-smoothing 0.05 \
+  --ref-margin 0.0 --hard-cluster-size 0 --kl-weight 1.0 --dino-kl-weight 0.35 \
+  --dino-alpha-max 0.25 --dino-aux-weight 0.3 --hub-gamma-max 0.18 --wrf-rho 0.0 \
+  --warmup-epochs 1 --num-workers 8 --limit 0 --val-limit 0
+
+# CIRR (identical algorithm & hyperparameters)
+python train_v2.py --dataset cirr --variant v21_ours --run cirr-v21-top8-ours \
+  --online-vision --unfreeze-vision-layers 8 --epochs 10 --batch-size 64 \
+  --vision-lr 1e-5 --text-lr 5e-6 --head-lr 1e-4 --weight-decay 2e-2 \
+  --dropout 0.3 --patch-drop 0.15 --feat-noise 0.0 --label-smoothing 0.05 \
+  --ref-margin 0.0 --hard-cluster-size 0 --kl-weight 1.0 --dino-kl-weight 0.35 \
+  --dino-alpha-max 0.25 --dino-aux-weight 0.3 --hub-gamma-max 0.18 --wrf-rho 0.0 \
+  --warmup-epochs 1 --num-workers 8 --limit 0 --val-limit 0
+```
+
 ### Single-Node 8-GPU DDP (identical logic; change `8` to `1` for 1-GPU debug)
 
 ```bash

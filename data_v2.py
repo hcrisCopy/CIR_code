@@ -14,12 +14,45 @@ from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
+from torchvision import transforms
+from torchvision.transforms import InterpolationMode
 
 import assets
 from derive import coords_path, hub_path
+from spec import CLIP_RESOLUTION
+
+CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
+CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
+
+
+def build_clip_transform(is_train=False):
+    """Exact CLIP-ViT-H-14 image transform.
+
+    Training uses mild RandomResizedCrop (scale 0.85..1.0, no horizontal flip or color jitter so
+    CIR spatial/color edit semantics remain 100% intact). Eval uses deterministic center crop.
+    """
+    if is_train:
+        return transforms.Compose([
+            transforms.RandomResizedCrop(
+                CLIP_RESOLUTION,
+                scale=(0.85, 1.0),
+                ratio=(0.9, 1.1),
+                interpolation=InterpolationMode.BICUBIC,
+                antialias=True,
+            ),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=CLIP_MEAN, std=CLIP_STD),
+        ])
+    return transforms.Compose([
+        transforms.Resize(CLIP_RESOLUTION, interpolation=InterpolationMode.BICUBIC, antialias=True),
+        transforms.CenterCrop(CLIP_RESOLUTION),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=CLIP_MEAN, std=CLIP_STD),
+    ])
 
 
 def load_hub(assets_root, dataset, basis="static"):
@@ -50,11 +83,12 @@ def load_hub(assets_root, dataset, basis="static"):
 class V2SplitStore:
     """Validated offline feature tables for one dataset split."""
 
-    def __init__(self, assets_root, dataset, split, *, need_dino_cls=False,
+    def __init__(self, assets_root, dataset, split, *, need_clip_cache=True, need_dino_cls=False,
                  need_dino_modes=False, need_clip_modes=False, need_hub=False, basis="static"):
         self.assets_root = Path(assets_root)
         self.dataset = dataset
         self.split = split
+        self.need_clip_cache = bool(need_clip_cache)
         self.need_dino_cls = bool(need_dino_cls)
         self.need_dino_modes = bool(need_dino_modes)
         self.need_clip_modes = bool(need_clip_modes)
@@ -70,16 +104,17 @@ class V2SplitStore:
         self.count = len(self.ids)
         self.row_of = assets.row_of(self.ids)
 
-        if assets.read_index(self.raw_dir) != self.ids:
-            raise ValueError(f"{self.raw_dir}/index.json differs from global assets.")
-        if assets.read_index(self.value_dir) != self.ids:
-            raise ValueError(f"{self.value_dir}/index.json differs from global assets.")
+        if self.need_clip_cache:
+            if assets.read_index(self.raw_dir) != self.ids:
+                raise ValueError(f"{self.raw_dir}/index.json differs from global assets.")
+            if assets.read_index(self.value_dir) != self.ids:
+                raise ValueError(f"{self.value_dir}/index.json differs from global assets.")
+            # Validate flat file byte sizes eagerly on main process so errors surface before training.
+            _ = assets.open_rows(self.raw_dir, "cpatch", self.count)
+            _ = assets.open_rows(self.value_dir, "cvalue", self.count)
+
         if (self.need_dino_modes or self.need_clip_modes) and assets.read_index(self.derived_dir) != self.ids:
             raise ValueError(f"{self.derived_dir}/index.json differs from global assets.")
-
-        # Validate flat file byte sizes eagerly on main process so errors surface before training.
-        _ = assets.open_rows(self.raw_dir, "cpatch", self.count)
-        _ = assets.open_rows(self.value_dir, "cvalue", self.count)
         if self.need_dino_modes:
             _ = assets.open_rows(self.derived_dir, "umode_d", self.count)
         if self.need_clip_modes:
@@ -122,21 +157,17 @@ class V2SplitStore:
         self._umode_c = None
 
     def _ensure_memmaps(self):
-        if self._cpatch is None:
+        if self.need_clip_cache and self._cpatch is None:
             self._cpatch = assets.open_rows(self.raw_dir, "cpatch", self.count)
             self._cvalue = assets.open_rows(self.value_dir, "cvalue", self.count)
-            if self.need_dino_modes:
-                self._umode_d = assets.open_rows(self.derived_dir, "umode_d", self.count)
-            if self.need_clip_modes:
-                self._umode_c = assets.open_rows(self.derived_dir, "umode_c", self.count)
+        if self.need_dino_modes and self._umode_d is None:
+            self._umode_d = assets.open_rows(self.derived_dir, "umode_d", self.count)
+        if self.need_clip_modes and self._umode_c is None:
+            self._umode_c = assets.open_rows(self.derived_dir, "umode_c", self.count)
 
-    def read_visual_item(self, row_idx):
+    def read_dino_item(self, row_idx):
         self._ensure_memmaps()
-        item = {
-            "global": self.clip_global[row_idx],
-            "patch": torch.from_numpy(np.array(self._cpatch[row_idx], dtype=np.float16)),
-            "value": torch.from_numpy(np.array(self._cvalue[row_idx], dtype=np.float16)),
-        }
+        item = {}
         if self.dino_cls is not None:
             item["dino_cls"] = self.dino_cls[row_idx]
         if self.need_dino_modes:
@@ -147,6 +178,16 @@ class V2SplitStore:
             item["hub_white"] = self.white_d[row_idx]
             item["hub_z"] = self.z[row_idx]
             item["hub_norm_sq"] = self.norm_sq[row_idx]
+        return item
+
+    def read_visual_item(self, row_idx):
+        self._ensure_memmaps()
+        item = {
+            "global": self.clip_global[row_idx],
+            "patch": torch.from_numpy(np.array(self._cpatch[row_idx], dtype=np.float16)),
+            "value": torch.from_numpy(np.array(self._cvalue[row_idx], dtype=np.float16)),
+        }
+        item.update(self.read_dino_item(row_idx))
         return item
 
     def gallery_index(self, gallery_dict):
@@ -219,6 +260,64 @@ class TrainTripletDataset(Dataset):
         return sample
 
 
+class OnlineTrainTripletDataset(Dataset):
+    """Online RGB image triplet dataset paired with 100% frozen offline DINOv3 assets."""
+
+    def __init__(self, bench, store, transform=None):
+        self.store = store
+        self.transform = transform or build_clip_transform(is_train=True)
+        self.captions = []
+        self.ref_rows = []
+        self.tgt_rows = []
+        self.ref_paths = []
+        self.tgt_paths = []
+        for q in bench.queries:
+            if q.target is None:
+                raise ValueError(f"Training query {q.key} has no target.")
+            if q.reference not in bench.image_paths or q.target not in bench.image_paths:
+                raise FileNotFoundError(f"Missing image path for query {q.key}.")
+            self.captions.append(q.caption)
+            self.ref_rows.append(store.row_of[q.reference])
+            self.tgt_rows.append(store.row_of[q.target])
+            self.ref_paths.append(bench.image_paths[q.reference])
+            self.tgt_paths.append(bench.image_paths[q.target])
+
+    def __len__(self):
+        return len(self.captions)
+
+    def _load_rgb(self, path):
+        with Image.open(path) as img:
+            return self.transform(img.convert("RGB"))
+
+    def __getitem__(self, idx):
+        r = self.store.read_dino_item(self.ref_rows[idx])
+        t = self.store.read_dino_item(self.tgt_rows[idx])
+        sample = {
+            "caption": self.captions[idx],
+            "ref_row": self.ref_rows[idx],
+            "tgt_row": self.tgt_rows[idx],
+            "ref_pixel": self._load_rgb(self.ref_paths[idx]),
+            "tgt_pixel": self._load_rgb(self.tgt_paths[idx]),
+        }
+        if "dino_cls" in r:
+            sample["ref_dino_cls"] = r["dino_cls"]
+            sample["tgt_dino_cls"] = t["dino_cls"]
+        if "dino_modes" in r:
+            sample["ref_dino_modes"] = r["dino_modes"]
+            sample["tgt_dino_modes"] = t["dino_modes"]
+        if "clip_modes" in r:
+            sample["ref_clip_modes"] = r["clip_modes"]
+            sample["tgt_clip_modes"] = t["clip_modes"]
+        if "hub_white" in r:
+            sample["ref_hub_white"] = r["hub_white"]
+            sample["ref_hub_z"] = r["hub_z"]
+            sample["ref_hub_norm_sq"] = r["hub_norm_sq"]
+            sample["tgt_hub_white"] = t["hub_white"]
+            sample["tgt_hub_z"] = t["hub_z"]
+            sample["tgt_hub_norm_sq"] = t["hub_norm_sq"]
+        return sample
+
+
 class ImageRowDataset(Dataset):
     """Dataset for batched offline gallery or query-reference visual feature loading."""
 
@@ -233,18 +332,48 @@ class ImageRowDataset(Dataset):
         return self.store.read_visual_item(self.row_indices[idx])
 
 
+class OnlineImageRowDataset(Dataset):
+    """Dataset for batched online RGB image loading paired with frozen offline DINOv3 assets."""
+
+    def __init__(self, store, image_paths_by_id, row_indices, transform=None):
+        self.store = store
+        self.transform = transform or build_clip_transform(is_train=False)
+        self.row_indices = list(row_indices)
+        self.paths = []
+        for r in self.row_indices:
+            img_id = store.ids[r]
+            if img_id not in image_paths_by_id:
+                raise FileNotFoundError(f"Missing image path for asset id {img_id!r}.")
+            self.paths.append(image_paths_by_id[img_id])
+
+    def __len__(self):
+        return len(self.row_indices)
+
+    def __getitem__(self, idx):
+        with Image.open(self.paths[idx]) as img:
+            px = self.transform(img.convert("RGB"))
+        item = {"pixel": px}
+        item.update(self.store.read_dino_item(self.row_indices[idx]))
+        return item
+
+
 def collate_train_batch(items):
-    """Collate list of sample dicts into a clean tensor dict ready for move_batch_to_device."""
+    """Collate list of sample dicts (offline cached or online pixel) into a clean tensor dict."""
     out = {
         "captions": [x["caption"] for x in items],
         "ref_row": torch.tensor([x["ref_row"] for x in items], dtype=torch.long),
         "tgt_row": torch.tensor([x["tgt_row"] for x in items], dtype=torch.long),
-        "ref_global": torch.stack([x["ref_global"] for x in items], dim=0),
-        "ref_patch": torch.stack([x["ref_patch"] for x in items], dim=0),
-        "ref_value": torch.stack([x["ref_value"] for x in items], dim=0),
-        "tgt_global": torch.stack([x["tgt_global"] for x in items], dim=0),
-        "tgt_patch": torch.stack([x["tgt_patch"] for x in items], dim=0),
-        "tgt_value": torch.stack([x["tgt_value"] for x in items], dim=0),
+    }
+    if "ref_pixel" in items[0]:
+        out["ref_pixel"] = torch.stack([x["ref_pixel"] for x in items], dim=0)
+        out["tgt_pixel"] = torch.stack([x["tgt_pixel"] for x in items], dim=0)
+    else:
+        out["ref_global"] = torch.stack([x["ref_global"] for x in items], dim=0)
+        out["ref_patch"] = torch.stack([x["ref_patch"] for x in items], dim=0)
+        out["ref_value"] = torch.stack([x["ref_value"] for x in items], dim=0)
+        out["tgt_global"] = torch.stack([x["tgt_global"] for x in items], dim=0)
+        out["tgt_patch"] = torch.stack([x["tgt_patch"] for x in items], dim=0)
+        out["tgt_value"] = torch.stack([x["tgt_value"] for x in items], dim=0)
     }
     for key in ("ref_dino_cls", "tgt_dino_cls", "ref_dino_modes", "tgt_dino_modes",
                 "ref_clip_modes", "tgt_clip_modes"):

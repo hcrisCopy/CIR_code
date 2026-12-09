@@ -24,7 +24,7 @@ from tqdm import tqdm
 import assets
 from backbone import ClipTower
 from data import load_split
-from data_v2 import ImageRowDataset, V2SplitStore
+from data_v2 import ImageRowDataset, OnlineImageRowDataset, V2SplitStore
 from metrics import PROTOCOL, cirr_submission, rank_query, scope_signature, summarize
 from model_v2 import CIRModelV2, VARIANT_CONFIG
 from model_v21 import CIRModelV21, VARIANT_CONFIG_V21
@@ -68,24 +68,34 @@ def active_protocols(dataset, requested):
 
 @torch.inference_mode()
 def encode_unique_gallery(model, store, gallery_dict, device, batch_size=256, num_workers=4,
-                          show_progress=False):
+                          show_progress=False, image_paths=None):
     """Precompute static gallery embeddings ONCE across all unique images in gallery_dict."""
     unique_rows = sorted({store.row_of[name] for names in gallery_dict.values() for name in names})
     row_to_pos = {r: i for i, r in enumerate(unique_rows)}
 
-    ds = ImageRowDataset(store, unique_rows)
+    online = bool(getattr(model, "online_vision", False))
+    if online:
+        if image_paths is None:
+            raise ValueError("online_vision evaluation requires image_paths.")
+        ds = OnlineImageRowDataset(store, image_paths, unique_rows)
+    else:
+        ds = ImageRowDataset(store, unique_rows)
     loader = DataLoader(ds, batch_size=batch_size, shuffle=False,
                         num_workers=num_workers, pin_memory=True)
     vecs, dino_vecs = [], []
     use_dino_proto = model.flags["dino_proto"]
     for batch in tqdm(loader, desc="Encoding gallery", disable=not show_progress, leave=False):
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            g = batch["global"].to(device, dtype=torch.bfloat16, non_blocking=True)
-            p = batch["patch"].to(device, dtype=torch.bfloat16, non_blocking=True)
-            v = batch["value"].to(device, dtype=torch.bfloat16, non_blocking=True)
             d_cls = batch["dino_cls"].to(device, dtype=torch.bfloat16, non_blocking=True) if use_dino_proto else None
             d_mod = batch["dino_modes"].to(device, dtype=torch.bfloat16, non_blocking=True) if use_dino_proto else None
-            emb, _ = model.encode_gallery_batch(g, p, v, d_cls, d_mod)
+            if online:
+                px = batch["pixel"].to(device, dtype=torch.bfloat16, non_blocking=True)
+                emb, _ = model.encode_gallery_batch(dino_cls=d_cls, dino_modes=d_mod, pixel_values=px)
+            else:
+                g = batch["global"].to(device, dtype=torch.bfloat16, non_blocking=True)
+                p = batch["patch"].to(device, dtype=torch.bfloat16, non_blocking=True)
+                v = batch["value"].to(device, dtype=torch.bfloat16, non_blocking=True)
+                emb, _ = model.encode_gallery_batch(g, p, v, d_cls, d_mod)
         if isinstance(emb, tuple):
             vecs.append(F.normalize(emb[0].float(), dim=-1).cpu())
             dino_vecs.append(F.normalize(emb[1].float(), dim=-1).cpu())
@@ -115,10 +125,16 @@ def encode_unique_gallery(model, store, gallery_dict, device, batch_size=256, nu
 
 @torch.inference_mode()
 def encode_all_queries(model, store, queries, device, batch_size=256, num_workers=4,
-                       show_progress=False):
-    """Encode all query embeddings (and optional hub gamma gates) in batches."""
+                       show_progress=False, image_paths=None):
+    """Encode all query embeddings (and optional Space-2 / hub gates) in batches."""
     ref_rows = [store.row_of[q.reference] for q in queries]
-    ds = ImageRowDataset(store, ref_rows)
+    online = bool(getattr(model, "online_vision", False))
+    if online:
+        if image_paths is None:
+            raise ValueError("online_vision evaluation requires image_paths.")
+        ds = OnlineImageRowDataset(store, image_paths, ref_rows)
+    else:
+        ds = ImageRowDataset(store, ref_rows)
     loader = DataLoader(ds, batch_size=batch_size, shuffle=False,
                         num_workers=num_workers, pin_memory=True)
 
@@ -127,20 +143,26 @@ def encode_all_queries(model, store, queries, device, batch_size=256, num_worker
     use_dino_comp = model.flags.get("dino_comp", False)
     offset = 0
     for batch in tqdm(loader, desc="Encoding queries", disable=not show_progress, leave=False):
-        bs = batch["global"].shape[0]
+        bs = batch["pixel"].shape[0] if online else batch["global"].shape[0]
         caps = [queries[offset + i].caption for i in range(bs)]
         offset += bs
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            g = batch["global"].to(device, dtype=torch.bfloat16, non_blocking=True)
-            p = batch["patch"].to(device, dtype=torch.bfloat16, non_blocking=True)
-            v = batch["value"].to(device, dtype=torch.bfloat16, non_blocking=True)
             d_cls = batch["dino_cls"].to(device, dtype=torch.bfloat16, non_blocking=True) if use_dino_proto else None
             d_mod = batch["dino_modes"].to(device, dtype=torch.bfloat16, non_blocking=True) if use_dino_proto else None
-            if use_dino_comp:
-                c_mod = batch["clip_modes"].to(device, dtype=torch.bfloat16, non_blocking=True)
-                qv, aux = model.encode_query_batch(caps, g, p, v, d_cls, d_mod, c_mod)
+            c_mod = batch["clip_modes"].to(device, dtype=torch.bfloat16, non_blocking=True) if use_dino_comp else None
+            if online:
+                px = batch["pixel"].to(device, dtype=torch.bfloat16, non_blocking=True)
+                qv, aux = model.encode_query_batch(
+                    caps, ref_dino_cls=d_cls, ref_dino_modes=d_mod, ref_clip_modes=c_mod, ref_pixel=px,
+                )
             else:
-                qv, aux = model.encode_query_batch(caps, g, p, v, d_cls, d_mod)
+                g = batch["global"].to(device, dtype=torch.bfloat16, non_blocking=True)
+                p = batch["patch"].to(device, dtype=torch.bfloat16, non_blocking=True)
+                v = batch["value"].to(device, dtype=torch.bfloat16, non_blocking=True)
+                if use_dino_comp:
+                    qv, aux = model.encode_query_batch(caps, g, p, v, d_cls, d_mod, c_mod)
+                else:
+                    qv, aux = model.encode_query_batch(caps, g, p, v, d_cls, d_mod)
         q_vecs.append(F.normalize(qv.float(), dim=-1).cpu())
         if aux is not None:
             if isinstance(aux, dict):
@@ -168,14 +190,16 @@ def evaluate_in_memory(model, bench, store, device, protocol="both",
     model.eval()
     t0 = time.perf_counter()
     q_all, g_all, ref_rows = encode_all_queries(
-        model, store, bench.queries, device, batch_size, num_workers, show_progress=show_progress
+        model, store, bench.queries, device, batch_size, num_workers,
+        show_progress=show_progress, image_paths=bench.image_paths,
     )
 
     proto_list = active_protocols(bench.dataset, protocol)
     # Encode union of all protocol galleries once (FashionIQ combiner gallery is subset of standard).
     union_gal = bench.index_galleries if (bench.dataset == "fashioniq" and bench.index_galleries) else bench.galleries
     gal_union = encode_unique_gallery(
-        model, store, union_gal, device, batch_size, num_workers, show_progress=show_progress
+        model, store, union_gal, device, batch_size, num_workers,
+        show_progress=show_progress, image_paths=bench.image_paths,
     )
 
     summary = {}
@@ -254,6 +278,9 @@ def build_v2_model(clip, variant, meta):
             hub_gamma_max=meta.get("hub_gamma_max", 0.18),
             ref_margin=meta.get("ref_margin", 0.0),
             dino_aux_weight=meta.get("dino_aux_weight", 0.3),
+            online_vision=meta.get("online_vision", False),
+            unfreeze_vision_layers=meta.get("unfreeze_vision_layers", 0),
+            grad_checkpoint=meta.get("grad_checkpoint", False),
         )
     if variant in VARIANT_CONFIG:
         return CIRModelV2(
@@ -282,7 +309,8 @@ def load_v2_checkpoint(ckpt_path, clip_path, device):
     if variant not in ALL_VARIANTS:
         raise ValueError(f"Unsupported variant {variant!r} in {ckpt_path}.")
 
-    clip = ClipTower(clip_path, need_text=True, need_vision=False).to(device)
+    need_vision = bool(meta.get("online_vision", False))
+    clip = ClipTower(clip_path, need_text=True, need_vision=need_vision).to(device)
     model = build_v2_model(clip, variant, meta)
     model.load_exported_state(payload["weights"])
     model.to(device).eval()
@@ -304,8 +332,10 @@ def main():
         model, meta = load_v2_checkpoint(ckpt, args.clip_path, device)
         flags = model.flags
 
+        online = bool(getattr(model, "online_vision", False))
         store = V2SplitStore(
             args.assets_root, args.dataset, args.split,
+            need_clip_cache=not online,
             need_dino_cls=(flags["dual_kl"] or flags["dino_proto"] or flags["hub_phi"]),
             need_dino_modes=flags["dino_proto"],
             need_clip_modes=flags.get("dino_comp", False),
@@ -317,7 +347,7 @@ def main():
         if rank == 0:
             print(
                 f"Eval V2 | {bench.dataset}/{bench.split} | {len(bench.queries)} queries | "
-                f"variant={model.variant} | ckpt={ckpt.name} (ep={meta.get('epoch', '?')}) | "
+                f"variant={model.variant} | online_vis={online} | ckpt={ckpt.name} (ep={meta.get('epoch', '?')}) | "
                 f"protocols={[p for p, _ in proto_list]} | {output}",
                 flush=True,
             )
@@ -328,7 +358,8 @@ def main():
 
         union_gal = bench.index_galleries if (bench.dataset == "fashioniq" and bench.index_galleries) else bench.galleries
         gal_union = encode_unique_gallery(
-            model, store, union_gal, device, args.batch_size, args.num_workers, show_progress=(rank == 0)
+            model, store, union_gal, device, args.batch_size, args.num_workers,
+            show_progress=(rank == 0), image_paths=bench.image_paths,
         )
 
         summary_all = {}
@@ -373,7 +404,8 @@ def main():
                     continue
                 t0 = time.perf_counter()
                 q_all, g_all, ref_rows = encode_all_queries(
-                    model, store, sub_queries, device, args.batch_size, num_workers=0, show_progress=False
+                    model, store, sub_queries, device, args.batch_size, num_workers=0,
+                    show_progress=False, image_paths=bench.image_paths,
                 )
                 recs = []
                 for cat in dict.fromkeys(q.category for q in sub_queries):

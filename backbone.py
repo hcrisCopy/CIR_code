@@ -53,11 +53,17 @@ class ClipTower(nn.Module):
             self.processor = CLIPImageProcessor.from_pretrained(self.path)
             self.processor.size = {"height": CLIP_RESOLUTION, "width": CLIP_RESOLUTION}
             self.processor.crop_size = {"height": CLIP_RESOLUTION, "width": CLIP_RESOLUTION}
+            # Freeze everything initially (including unused CLIPModel.logit_scale) so DDP never
+            # sees unexpected trainable parameters; callers opt in via set_*_trainable().
+            for param in self.model.parameters():
+                param.requires_grad = False
         else:
             from transformers import CLIPTextModelWithProjection
 
             self.model = CLIPTextModelWithProjection.from_pretrained(self.path)
             self.processor = None
+            for param in self.model.parameters():
+                param.requires_grad = False
         self._vision_checked = False
         self.dim = int(self.model.config.projection_dim)
         if self.dim != CLIP_DIM:
@@ -81,9 +87,12 @@ class ClipTower(nn.Module):
 
     @property
     def vision_parameters(self):
-        prefix = "vision_model" if hasattr(self.model, "vision_model") else "visual"
         return [param for name, param in self.model.named_parameters()
-                if name.startswith(prefix)]
+                if name.startswith("vision_model") or name.startswith("visual_projection")]
+
+    @property
+    def vision_trainable_parameters(self):
+        return [p for p in self.vision_parameters if p.requires_grad]
 
     def set_text_trainable(self, flag):
         for param in self.text_parameters:
@@ -92,6 +101,71 @@ class ClipTower(nn.Module):
     def set_vision_trainable(self, flag):
         for param in self.vision_parameters:
             param.requires_grad = bool(flag)
+
+    def set_vision_top_k_trainable(self, num_layers, grad_checkpoint=False):
+        """Freeze bottom (L - k) ViT blocks and unfreeze top k blocks + post_layernorm + visual_projection."""
+        if not hasattr(self.model, "vision_model"):
+            raise RuntimeError("set_vision_top_k_trainable requires ClipTower(need_vision=True).")
+        self.set_vision_trainable(False)
+        k = int(num_layers)
+        if k <= 0:
+            return
+        layers = self.model.vision_model.encoder.layers
+        total = len(layers)
+        if k >= total:
+            self.set_vision_trainable(True)
+        else:
+            for layer in layers[total - k:]:
+                for p in layer.parameters():
+                    p.requires_grad = True
+            for p in self.model.vision_model.post_layernorm.parameters():
+                p.requires_grad = True
+            for p in self.model.visual_projection.parameters():
+                p.requires_grad = True
+        if grad_checkpoint:
+            try:
+                self.model.vision_model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
+            except TypeError:
+                self.model.vision_model.gradient_checkpointing_enable()
+
+    def encode_images_online(self, pixel_values):
+        """Differentiable single-pass CLIP vision encoding returning (global, cpatch, cvalue).
+
+        Runs vision_model ONCE with a forward hook on the last self-attention v_proj so gradients
+        flow cleanly into all unfrozen top-K ViT blocks, post_layernorm, and visual_projection.
+        """
+        if not hasattr(self.model, "vision_model"):
+            raise RuntimeError("This ClipTower was built with need_vision=False.")
+        capture = {}
+
+        def hook(module, inputs, output):
+            capture["value"] = output
+
+        try:
+            target = self.model.vision_model.encoder.layers[-1].self_attn.v_proj
+        except AttributeError as error:
+            raise RuntimeError("Cannot find the last vision attention value projection.") from error
+        handle = target.register_forward_hook(hook)
+        try:
+            out = self.model.vision_model(pixel_values=pixel_values)
+        finally:
+            handle.remove()
+        if "value" not in capture:
+            raise RuntimeError("The value projection hook did not fire.")
+
+        hidden = out.last_hidden_state
+        if hidden.shape[1] != CLIP_TOKENS + 1:
+            raise ValueError(f"CLIP produced {hidden.shape[1]} tokens, expected {CLIP_TOKENS + 1}.")
+        pooled_row = out.pooler_output if out.pooler_output is not None else hidden[:, 0, :]
+        val_tokens = capture["value"][:, 1:, :]
+
+        proj = self.model.visual_projection
+        clip_global = F.normalize(proj(pooled_row).float(), dim=-1)
+        clip_patch = F.normalize(proj(hidden[:, 1:, :]).float(), dim=-1)
+        clip_value = F.normalize(proj(val_tokens).float(), dim=-1)
+        return clip_global, clip_patch, clip_value
 
     # ------------------------------------------------------------------- text
     def encode_text(self, captions, device):
