@@ -44,7 +44,7 @@ VARIANT_CONFIG_V21 = {
 class DualGrainTokenBuilder(nn.Module):
     """Build full 257-token visual sequences [CLS, 256 fused(cpatch + cvalue)] without pre-pooling."""
 
-    def __init__(self, dim=CLIP_DIM, patch_drop=0.4, feat_noise=0.02, dropout=0.4):
+    def __init__(self, dim=CLIP_DIM, patch_drop=0.4, feat_noise=0.1, dropout=0.4):
         super().__init__()
         self.dim = dim
         self.patch_drop = float(patch_drop)
@@ -65,7 +65,9 @@ class DualGrainTokenBuilder(nn.Module):
 
     def _jitter(self, x):
         if self.training and self.feat_noise > 0.0:
-            noise = torch.randn_like(x) * self.feat_noise
+            # Scale by 1/sqrt(D) so `feat_noise` equals the expected L2 spherical perturbation norm.
+            scale = self.feat_noise / math.sqrt(x.shape[-1])
+            noise = torch.randn_like(x) * scale
             return F.normalize(x.float() + noise.float(), dim=-1).to(x.dtype)
         return x
 
@@ -197,8 +199,8 @@ class PatchCrossAttnComposer(nn.Module):
         nn.init.zeros_(self.query_gate[-1].weight)
         nn.init.zeros_(self.query_gate[-1].bias)  # starts symmetrically at w_r=0.5, w_t=0.5
 
-        self.q_pool_logit = nn.Parameter(torch.tensor(0.0))  # maps to ~0.8 in [0.1, 1.5]
-        self.g_pool_logit = nn.Parameter(torch.tensor(0.0))  # maps to ~0.8 in [0.1, 1.5]
+        self.q_pool_logit = nn.Parameter(torch.tensor(0.0))   # maps to ~0.8 in [0.1, 1.5]
+        self.g_pool_logit = nn.Parameter(torch.tensor(-2.0))  # gentle step-0 gallery residual (~0.27 in [0.1, 1.5])
         self.skip_gal_logit = nn.Parameter(torch.tensor(0.0))  # maps to 1.2 in [0.6, 1.8]
 
     @property
@@ -255,7 +257,7 @@ class ComplementDinoReader(nn.Module):
     and inject them through a zero-initialised, norm-bounded residual (alpha <= alpha_max).
     """
 
-    def __init__(self, dim=CLIP_DIM, dropout=0.4, alpha_max=0.15, feat_noise=0.02):
+    def __init__(self, dim=CLIP_DIM, dropout=0.4, alpha_max=0.15, feat_noise=0.1):
         super().__init__()
         self.alpha_max = float(alpha_max)
         self.feat_noise = float(feat_noise)
@@ -284,9 +286,11 @@ class ComplementDinoReader(nn.Module):
         return 0.05 + 0.45 * torch.sigmoid(self.tau_logit)
 
     def _jitter(self, x):
+        unit = F.normalize(x.float(), dim=-1)
         if self.training and self.feat_noise > 0.0:
-            return F.normalize(x.float() + torch.randn_like(x).float() * self.feat_noise, dim=-1)
-        return F.normalize(x.float(), dim=-1)
+            scale = self.feat_noise / math.sqrt(x.shape[-1])
+            return F.normalize(unit + torch.randn_like(unit) * scale, dim=-1)
+        return unit
 
     def _apply_residual(self, base_vec, dino_vec):
         joint = torch.cat([
@@ -339,7 +343,7 @@ class CIRModelV21(nn.Module):
     """Full CIR V2.1 model (DDP-safe, zero unused parameters, clean per-variant instantiation)."""
 
     def __init__(self, clip_tower, variant="v21_base", dropout=0.5,
-                 patch_drop=0.4, feat_noise=0.02, label_smoothing=0.05,
+                 patch_drop=0.4, feat_noise=0.1, label_smoothing=0.05,
                  kl_temp=0.1, kl_weight=1.0, dino_kl_weight=0.35,
                  dino_alpha_max=0.15, hub_gamma_max=0.15, ref_margin=0.05):
         super().__init__()

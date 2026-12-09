@@ -74,8 +74,8 @@ def parse_args():
     parser.add_argument("--dropout", type=float, default=0.5)
     parser.add_argument("--patch-drop", type=float, default=0.4,
                         help="Random spatial patch token dropout on cached CLIP patches during training.")
-    parser.add_argument("--feat-noise", type=float, default=0.02,
-                        help="Mild Gaussian jitter on cached visual features during training.")
+    parser.add_argument("--feat-noise", type=float, default=0.1,
+                        help="L2-scaled spherical Gaussian jitter norm on cached visual features during training.")
     parser.add_argument("--label-smoothing", type=float, default=0.05)
     parser.add_argument("--kl-temp", type=float, default=0.1)
     parser.add_argument("--kl-weight", type=float, default=1.0)
