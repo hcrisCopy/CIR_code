@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset
 from torchvision import transforms
 from torchvision.transforms import InterpolationMode
+import torchvision.transforms.functional as TF
 
 import assets
 from derive import coords_path, hub_path
@@ -29,18 +30,40 @@ CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
 CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
 
 
-def build_clip_transform(is_train=False):
-    """Exact CLIP-ViT-H-14 image transform.
+class TargetPad:
+    """Pad tall/wide images down to a target aspect ratio before square resize/crop.
 
-    Training uses mild RandomResizedCrop (scale 0.85..1.0, no horizontal flip or color jitter so
-    CIR spatial/color edit semantics remain 100% intact). Eval uses deterministic center crop.
+    Matches the standard CIR preprocessing (CLIP4CIR / TIP26-COMBINER) so 1:2 portrait FashionIQ
+    dress images keep their neckline, sleeves, and skirt hem intact instead of losing 50% to CenterCrop.
+    """
+
+    def __init__(self, target_ratio=1.25):
+        self.target_ratio = float(target_ratio)
+
+    def __call__(self, image):
+        w, h = image.size
+        actual_ratio = max(w, h) / max(1, min(w, h))
+        if actual_ratio <= self.target_ratio:
+            return image
+        scaled_max = max(w, h) / self.target_ratio
+        hp = max(int((scaled_max - w) / 2), 0)
+        vp = max(int((scaled_max - h) / 2), 0)
+        return TF.pad(image, [hp, vp, hp, vp], 0, "constant")
+
+
+def build_clip_transform(is_train=False):
+    """CIR-standard CLIP-ViT-H-14 transform with TargetPad(1.25).
+
+    Preserves full garment silhouettes (especially 1:2 portrait dresses) while giving mild
+    scale/position jitter during training without horizontal flip or color jitter.
     """
     if is_train:
         return transforms.Compose([
+            TargetPad(1.25),
             transforms.RandomResizedCrop(
                 CLIP_RESOLUTION,
-                scale=(0.88, 1.0),
-                ratio=(0.9, 1.1),
+                scale=(0.90, 1.0),
+                ratio=(0.92, 1.08),
                 interpolation=InterpolationMode.BICUBIC,
                 antialias=True,
             ),
@@ -48,6 +71,7 @@ def build_clip_transform(is_train=False):
             transforms.Normalize(mean=CLIP_MEAN, std=CLIP_STD),
         ])
     return transforms.Compose([
+        TargetPad(1.25),
         transforms.Resize(CLIP_RESOLUTION, interpolation=InterpolationMode.BICUBIC, antialias=True),
         transforms.CenterCrop(CLIP_RESOLUTION),
         transforms.ToTensor(),

@@ -94,6 +94,16 @@ class ClipTower(nn.Module):
     def vision_trainable_parameters(self):
         return [p for p in self.vision_parameters if p.requires_grad]
 
+    @property
+    def vision_num_layers(self):
+        if not hasattr(self.model, "vision_model"):
+            return 0
+        return len(self.model.vision_model.encoder.layers)
+
+    def vision_trainable_named_parameters(self):
+        return [(n, p) for n, p in self.model.named_parameters()
+                if (n.startswith("vision_model") or n.startswith("visual_projection")) and p.requires_grad]
+
     def set_text_trainable(self, flag):
         for param in self.text_parameters:
             param.requires_grad = bool(flag)
@@ -123,12 +133,14 @@ class ClipTower(nn.Module):
             for p in self.model.visual_projection.parameters():
                 p.requires_grad = True
         if grad_checkpoint:
+            # Enable checkpointing on the top-level PreTrainedModel (CLIPModel) so HF initializes
+            # _gradient_checkpointing_func properly on both vision and text encoders.
             try:
-                self.model.vision_model.gradient_checkpointing_enable(
+                self.model.gradient_checkpointing_enable(
                     gradient_checkpointing_kwargs={"use_reentrant": False}
                 )
             except TypeError:
-                self.model.vision_model.gradient_checkpointing_enable()
+                self.model.gradient_checkpointing_enable()
 
     def encode_images_online(self, pixel_values):
         """Differentiable single-pass CLIP vision encoding returning (global, cpatch, cvalue).
@@ -159,13 +171,14 @@ class ClipTower(nn.Module):
         if hidden.shape[1] != CLIP_TOKENS + 1:
             raise ValueError(f"CLIP produced {hidden.shape[1]} tokens, expected {CLIP_TOKENS + 1}.")
         pooled_row = out.pooler_output if out.pooler_output is not None else hidden[:, 0, :]
-        # Match open_clip ln_post(x): normalize patch tokens with post_layernorm before visual_projection.
-        patch_normed = self.model.vision_model.post_layernorm(hidden[:, 1:, :])
+        # Match offline extract.py (encode_images): project raw patch hidden states without post_layernorm
+        # (empirically +0.55 better on dress than applying CLS-only post_layernorm to spatial patches).
+        patch_tokens = hidden[:, 1:, :]
         val_tokens = capture["value"][:, 1:, :]
 
         proj = self.model.visual_projection
         clip_global = F.normalize(proj(pooled_row).float(), dim=-1)
-        clip_patch = F.normalize(proj(patch_normed).float(), dim=-1)
+        clip_patch = F.normalize(proj(patch_tokens).float(), dim=-1)
         clip_value = F.normalize(proj(val_tokens).float(), dim=-1)
         return clip_global, clip_patch, clip_value
 

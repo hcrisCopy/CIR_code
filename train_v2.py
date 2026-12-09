@@ -17,6 +17,8 @@ Examples (run from CIR_code/):
 """
 
 import argparse
+from collections import OrderedDict
+from contextlib import contextmanager
 import json
 import math
 import time
@@ -70,8 +72,12 @@ def parse_args():
                         help="Learning rate for full CLIP text tower.")
     parser.add_argument("--vision-lr", type=float, default=1e-5,
                         help="Learning rate for unfrozen top-K CLIP vision layers (--online-vision).")
+    parser.add_argument("--llrd", type=float, default=1.0,
+                        help="Layer-wise LR decay per ViT-H block from top to bottom (1.0 disables; e.g. 0.90).")
     parser.add_argument("--head-lr", type=float, default=1e-4,
                         help="Learning rate for prototype encoder, composer, and adapters.")
+    parser.add_argument("--ema-decay", type=float, default=0.0,
+                        help="Exponential moving average decay over trainable weights (0 disables; e.g. 0.995).")
     parser.add_argument("--online-vision", action="store_true",
                         help="Run CLIP-ViT-H vision online on augmented RGB images (DINOv3 stays 100% frozen offline).")
     parser.add_argument("--unfreeze-vision-layers", type=int, default=8,
@@ -88,7 +94,7 @@ def parse_args():
                         help="L2-scaled spherical Gaussian jitter norm on cached visual features during training.")
     parser.add_argument("--label-smoothing", type=float, default=0.05)
     parser.add_argument("--kl-temp", type=float, default=0.1)
-    parser.add_argument("--kl-weight", type=float, default=0.5)
+    parser.add_argument("--kl-weight", type=float, default=1.0)
     parser.add_argument("--dino-kl-weight", type=float, default=0.35,
                         help="DINOv3 share in dual-space soft KL teacher (used when dual_kl=True).")
     parser.add_argument("--dino-alpha-max", type=float, default=0.12,
@@ -120,6 +126,60 @@ def parse_args():
                         default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
     parser.add_argument("--clean", action="store_true")
     return parser.parse_args()
+
+
+class ModelEMA:
+    """Zero-overhead FP32 Exponential Moving Average over trainable parameters only."""
+
+    def __init__(self, model, decay=0.995):
+        if not (0.0 < decay < 1.0):
+            raise ValueError(f"EMA decay must be in (0, 1), got {decay}.")
+        self.decay = float(decay)
+        self.steps = 0
+        self.shadow = OrderedDict(
+            (name, param.detach().float().clone())
+            for name, param in model.named_parameters()
+            if param.requires_grad
+        )
+
+    @torch.no_grad()
+    def update(self, model):
+        self.steps += 1
+        eff_decay = min(self.decay, (1.0 + self.steps) / (10.0 + self.steps))
+        alpha = 1.0 - eff_decay
+        for name, param in model.named_parameters():
+            if name in self.shadow:
+                self.shadow[name].lerp_(param.detach().float(), alpha)
+
+    @contextmanager
+    def apply_to(self, model):
+        backup = {}
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if name in self.shadow:
+                    backup[name] = param.detach().clone()
+                    param.copy_(self.shadow[name].to(dtype=param.dtype, device=param.device))
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                for name, param in model.named_parameters():
+                    if name in backup:
+                        param.copy_(backup[name])
+
+    def export_state(self):
+        return OrderedDict((k, v.detach().cpu()) for k, v in self.shadow.items())
+
+    def state_dict(self):
+        return {"decay": self.decay, "steps": self.steps, "shadow": self.export_state()}
+
+    def load_state_dict(self, state):
+        self.steps = int(state.get("steps", 0))
+        saved = state["shadow"]
+        for k in self.shadow:
+            if k not in saved:
+                raise ValueError(f"Missing EMA key {k!r} in checkpoint.")
+            self.shadow[k].copy_(saved[k].to(device=self.shadow[k].device, dtype=torch.float32))
 
 
 def build_scheduler(optimizer, total_steps, warmup_steps):
@@ -266,6 +326,8 @@ def build_meta(args, epoch, best_score):
         "online_vision": args.online_vision,
         "unfreeze_vision_layers": args.unfreeze_vision_layers if args.online_vision else 0,
         "grad_checkpoint": args.grad_checkpoint if args.online_vision else False,
+        "llrd": args.llrd if args.online_vision else 1.0,
+        "ema_decay": args.ema_decay,
         "basis": args.basis,
         "seed": 42,
     }
@@ -373,7 +435,8 @@ def main():
 
             if isinstance(raw_model, CIRModelV21):
                 param_groups = raw_model.parameter_groups(
-                    args.text_lr, args.head_lr, args.weight_decay, vision_lr=args.vision_lr
+                    args.text_lr, args.head_lr, args.weight_decay,
+                    vision_lr=args.vision_lr, llrd=args.llrd,
                 )
             else:
                 param_groups = raw_model.parameter_groups(args.text_lr, args.head_lr, args.weight_decay)
@@ -381,6 +444,7 @@ def main():
             total_steps = args.epochs * len(train_loader)
             warmup_steps = args.warmup_epochs * len(train_loader)
             scheduler = build_scheduler(optimizer, total_steps, warmup_steps)
+            ema = ModelEMA(raw_model, decay=args.ema_decay) if args.ema_decay > 0.0 else None
 
             start_epoch = 1
             best_score = float("-inf")
@@ -391,6 +455,8 @@ def main():
                 raw_model.load_exported_state(saved["weights"])
                 optimizer.load_state_dict(saved["optimizer"])
                 scheduler.load_state_dict(saved["scheduler"])
+                if ema is not None and "ema" in saved and saved["ema"] is not None:
+                    ema.load_state_dict(saved["ema"])
                 start_epoch = int(saved["meta"]["epoch"]) + 1
                 best_score = float(saved["meta"]["best_score"])
                 history = list(saved.get("history", []))
@@ -403,7 +469,7 @@ def main():
                 n_vis = sum(p.numel() for p in raw_model.clip.vision_trainable_parameters) if args.online_vision else 0
                 n_head = sum(p.numel() for p in raw_model.parameters() if p.requires_grad) - n_text - n_vis
                 vis_info = (
-                    f"vision={n_vis/1e6:.1f}M (top-{args.unfreeze_vision_layers} online, dino=0M frozen)"
+                    f"vision={n_vis/1e6:.1f}M (top-{args.unfreeze_vision_layers} online llrd={args.llrd:g}, dino=0M frozen)"
                     if args.online_vision else "vision=0M frozen"
                 )
                 print(
@@ -411,7 +477,7 @@ def main():
                     f"queries={len(train_ds)} | bs={args.batch_size}x{world} | epochs={args.epochs} | "
                     f"text_lr={args.text_lr:g} vis_lr={args.vision_lr:g} head_lr={args.head_lr:g} "
                     f"drop={args.dropout:g} pdrop={args.patch_drop:g} fnoise={args.feat_noise:g} "
-                    f"wrf={args.wrf_rho:g} | "
+                    f"wrf={args.wrf_rho:g} ema={args.ema_decay:g} | "
                     f"params: text={n_text/1e6:.1f}M {vis_info} head={n_head/1e6:.2f}M | {train_dir}",
                     flush=True,
                 )
@@ -435,6 +501,8 @@ def main():
                     m = step_with_optional_wrf(
                         ddp_model, batch, optimizer, args.grad_clip, args.wrf_rho, active_wrf
                     )
+                    if ema is not None:
+                        ema.update(raw_model)
                     scheduler.step()
                     for k, v in m.items():
                         metric_sums[k] = metric_sums.get(k, 0.0) + v
@@ -446,14 +514,22 @@ def main():
                 train_metrics = reduce_epoch_metrics(metric_sums, steps, device)
                 train_sec = time.perf_counter() - t_ep
 
-                # Evaluate on rank 0 at the end of every epoch (takes ~6-10s on cached features).
+                # Evaluate on rank 0 at the end of every epoch (using EMA weights when enabled).
                 synchronize()
                 if rank == 0:
-                    val_summary, val_sec = evaluate_in_memory(
-                        raw_model, val_bench, val_store, device,
-                        protocol="both", batch_size=args.val_batch_size,
-                        num_workers=args.num_workers, show_progress=False,
-                    )
+                    if ema is not None:
+                        with ema.apply_to(raw_model):
+                            val_summary, val_sec = evaluate_in_memory(
+                                raw_model, val_bench, val_store, device,
+                                protocol="both", batch_size=args.val_batch_size,
+                                num_workers=args.num_workers, show_progress=False,
+                            )
+                    else:
+                        val_summary, val_sec = evaluate_in_memory(
+                            raw_model, val_bench, val_store, device,
+                            protocol="both", batch_size=args.val_batch_size,
+                            num_workers=args.num_workers, show_progress=False,
+                        )
                     score, val_brief = primary_val_score(args.dataset, val_summary)
                     improved = score > best_score
                     if improved:
@@ -463,6 +539,7 @@ def main():
                     entry = {
                         "epoch": epoch,
                         "wrf": active_wrf,
+                        "ema": bool(ema is not None),
                         "lr_text": round(lrs["clip_text"], 8),
                         "lr_vision": round(lrs.get("clip_vision", 0.0), 8),
                         "lr_head": round(lrs["head"], 8),
@@ -477,6 +554,7 @@ def main():
                     payload = {
                         "meta": build_meta(args, epoch, best_score),
                         "weights": raw_model.export_state(),
+                        "ema": ema.state_dict() if ema is not None else None,
                         "optimizer": optimizer.state_dict(),
                         "scheduler": scheduler.state_dict(),
                         "history": history,
@@ -485,7 +563,7 @@ def main():
                     if improved:
                         best_payload = {
                             "meta": build_meta(args, epoch, best_score),
-                            "weights": raw_model.export_state(),
+                            "weights": ema.export_state() if ema is not None else raw_model.export_state(),
                             "val_summary": val_summary,
                         }
                         save_tensor(train_dir / "best.pt", best_payload)

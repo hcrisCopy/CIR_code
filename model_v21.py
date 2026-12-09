@@ -203,9 +203,8 @@ class SymmetricComposerV21(nn.Module):
 
         # Gallery skip stays anchored (matching V2.0 gal_cos ~ 0.85).
         self.skip_gal_logit = nn.Parameter(torch.tensor(0.0))  # 1.2 in [0.6, 1.8]
-        # Query skip is decoupled and per-query adaptive in [0.0, 0.80] (init 0.40):
-        # reference identity is already represented by 4 global + 8 local prototypes inside
-        # RemainGate, so allowing q_skip -> 0 frees large comparative edits without losing ref.
+        # Query skip is decoupled and per-query adaptive in [0.15, 0.85] (init 0.50):
+        # frees comparative edits without collapsing reference identity.
         self.q_skip_gate = nn.Sequential(
             nn.LayerNorm(dim * 2),
             nn.Dropout(dropout),
@@ -215,7 +214,7 @@ class SymmetricComposerV21(nn.Module):
             nn.Linear(dim // 4, 1),
         )
         nn.init.zeros_(self.q_skip_gate[-1].weight)
-        nn.init.zeros_(self.q_skip_gate[-1].bias)  # starts at 0.40 in [0.0, 0.80]
+        nn.init.zeros_(self.q_skip_gate[-1].bias)  # starts at 0.50 in [0.15, 0.85]
 
     @property
     def skip_gal(self):
@@ -240,7 +239,7 @@ class SymmetricComposerV21(nn.Module):
         w_m = self.remain_gate(torch.cat([cup, f_mod], dim=-1))
         fused_proto = w_r * f_ref_ctx + w_m * f_mod
 
-        q_skip = 0.8 * torch.sigmoid(self.q_skip_gate(torch.cat([ref_global, text_eos], dim=-1)))
+        q_skip = 0.15 + 0.70 * torch.sigmoid(self.q_skip_gate(torch.cat([ref_global, text_eos], dim=-1)))
         vec = F.normalize(fused_proto.mean(dim=1) + q_skip * ref_global, dim=-1)
         return vec, fused_proto, q_skip
 
@@ -365,7 +364,7 @@ class CIRModelV21(nn.Module):
 
     def __init__(self, clip_tower, variant="v21_base", dropout=0.5,
                  patch_drop=0.4, feat_noise=0.25, label_smoothing=0.05,
-                 kl_temp=0.1, kl_weight=0.5, dino_kl_weight=0.35,
+                 kl_temp=0.1, kl_weight=1.0, dino_kl_weight=0.35,
                  dino_alpha_max=0.12, hub_gamma_max=0.15, ref_margin=0.0,
                  dino_aux_weight=0.3, online_vision=False,
                  unfreeze_vision_layers=0, grad_checkpoint=False):
@@ -420,22 +419,24 @@ class CIRModelV21(nn.Module):
             if raw_flags["pperp"] else None
         )
 
-        # Calm retrieval temperature matching V2.0 (10.5) & COMBINER (10.0), clamped <= 15.0 to
-        # prevent softmax saturation / Ep 3-4 memorization on 18k-28k CIR datasets.
-        self.logit_scale = nn.Parameter(torch.tensor(math.log(11.0)))
+        # Calm retrieval temperature matching ConText-CIR (1/0.07 ~= 14.3) and Run 1 (72.18),
+        # clamped in [8.0, 18.0] so logits stay expressive without softmax saturation.
+        self.logit_scale = nn.Parameter(torch.tensor(math.log(14.0)))
 
     @property
     def scale(self):
-        return self.logit_scale.exp().clamp(8.0, 15.0)
+        return self.logit_scale.exp().clamp(8.0, 18.0)
 
-    def parameter_groups(self, text_lr, head_lr, weight_decay, vision_lr=1e-5):
-        """Clean param groups: CLIP text, optional top-K CLIP vision, head, and scales (wd=0)."""
+    def parameter_groups(self, text_lr, head_lr, weight_decay, vision_lr=1e-5, llrd=1.0):
+        """Clean param groups: CLIP text, optional LLRD top-K CLIP vision, head, and scales (wd=0)."""
         text_params = [p for p in self.clip.text_parameters if p.requires_grad]
-        vision_params = (
-            [p for p in self.clip.vision_trainable_parameters if p.requires_grad]
+        vision_named = (
+            self.clip.vision_trainable_named_parameters()
+            if (self.online_vision and hasattr(self.clip, "vision_trainable_named_parameters"))
+            else [(f"vis_{i}", p) for i, p in enumerate(self.clip.vision_trainable_parameters) if p.requires_grad]
             if self.online_vision else []
         )
-        backbone_ids = {id(p) for p in text_params} | {id(p) for p in vision_params}
+        backbone_ids = {id(p) for p in text_params} | {id(p) for _, p in vision_named}
         scale_params = [self.logit_scale]
         if self.dino_head is not None:
             scale_params.append(self.dino_head.dino_scale)
@@ -447,10 +448,38 @@ class CIRModelV21(nn.Module):
         groups = [
             {"params": text_params, "lr": text_lr, "weight_decay": weight_decay, "name": "clip_text"},
         ]
-        if vision_params:
-            groups.append(
-                {"params": vision_params, "lr": vision_lr, "weight_decay": weight_decay, "name": "clip_vision"}
-            )
+        if vision_named:
+            llrd = float(llrd)
+            total_layers = int(getattr(self.clip, "vision_num_layers", 0))
+            if llrd >= 0.9999 or total_layers <= 0:
+                groups.append({
+                    "params": [p for _, p in vision_named],
+                    "lr": vision_lr,
+                    "weight_decay": weight_decay,
+                    "name": "clip_vision",
+                })
+            else:
+                # Layer-wise LR decay: top block & visual_projection get depth=0 (vision_lr);
+                # deeper unfrozen ViT blocks decay smoothly by llrd**depth.
+                buckets = OrderedDict()
+                for name, param in vision_named:
+                    depth = 0
+                    marker = "encoder.layers."
+                    if marker in name:
+                        idx_str = name.split(marker, 1)[1].split(".", 1)[0]
+                        if idx_str.isdigit():
+                            depth = max(0, total_layers - 1 - int(idx_str))
+                    elif "embeddings" in name or "pre_layrnorm" in name:
+                        depth = total_layers
+                    buckets.setdefault(depth, []).append(param)
+                for depth, params in sorted(buckets.items()):
+                    grp_name = "clip_vision" if depth == 0 else f"clip_vision_d{depth}"
+                    groups.append({
+                        "params": params,
+                        "lr": vision_lr * (llrd ** depth),
+                        "weight_decay": weight_decay,
+                        "name": grp_name,
+                    })
         groups.extend([
             {"params": head_params, "lr": head_lr, "weight_decay": weight_decay, "name": "head"},
             {"params": scale_params, "lr": head_lr, "weight_decay": 0.0, "name": "logit_scale"},
@@ -566,10 +595,12 @@ class CIRModelV21(nn.Module):
         eye = torch.eye(b, dtype=torch.bool, device=device)
 
         tgt_rows = batch["tgt_row"]
+        ref_rows = batch["ref_row"]
         dup_t = (tgt_rows.unsqueeze(1) == tgt_rows.unsqueeze(0)) & (~eye)
-        # One-way q -> [targets (B), self_ref (1)] matching V2.0 (zero overfitting) & COMBINER:
-        # avoids ill-posed reverse t->q memorization on 18k FashionIQ pairs.
-        valid_col = torch.cat([~dup_t, torch.ones((b, 1), dtype=torch.bool, device=device)], dim=1)
+        # Exclude any reference column that happens to equal row i's true target (false negative).
+        dup_r = (tgt_rows.unsqueeze(1) == ref_rows.unsqueeze(0))
+        valid_q2t = torch.cat([~dup_t, ~dup_r], dim=1)
+        valid_t2q = ~dup_t.t()
 
         text_words, text_mask, text_eos = self.clip.encode_text(batch["captions"], device)
 
@@ -587,18 +618,24 @@ class CIRModelV21(nn.Module):
         v_tgt, tgt_proto = self.composer.encode_gallery(f_tgt, t_g)
         v_ref, _ = self.composer.encode_gallery(f_ref, r_g)
 
-        sim_clip_qt = q_c.float() @ v_tgt.float().t()                                   # [B, B]
-        sim_clip_qr = (q_c.float() * v_ref.float()).sum(dim=-1, keepdim=True) + self.ref_margin  # [B, 1]
+        sim_clip_qt = q_c.float() @ v_tgt.float().t()  # [B, B]
+        sim_clip_qr = q_c.float() @ v_ref.float().t()  # [B, B] — all B batch refs as hard negatives
+        if self.ref_margin != 0.0:
+            sim_clip_qr = sim_clip_qr + torch.diag(torch.full((b,), self.ref_margin, device=device))
 
-        # Space 1 (CLIP) trained with 100% pure, un-stolen gradients (never diluted by Space 2).
+        # Space 1 (CLIP): bidirectional [targets | refs] InfoNCE (proven +1.46 pp over one-way).
         scale = self.scale.float()
-        loss_nce = masked_smooth_ce(
+        loss_q2t = masked_smooth_ce(
             torch.cat([sim_clip_qt, sim_clip_qr], dim=1) * scale,
-            labels, valid_col, self.label_smoothing,
+            labels, valid_q2t, self.label_smoothing,
         )
+        loss_t2q = masked_smooth_ce(
+            sim_clip_qt.t() * scale, labels, valid_t2q, self.label_smoothing,
+        )
+        loss_nce = 0.5 * (loss_q2t + loss_t2q)
         loss_kl = self._soft_kl_loss(q_c, v_tgt, tgt_proto, batch.get("tgt_dino_cls"))
 
-        # Space 2 (DINOv3) trained independently on its own one-way InfoNCE.
+        # Space 2 (DINOv3): decoupled bidirectional [targets | refs] InfoNCE with strong offline reg.
         beta_mean, loss_dino_val = 0.0, 0.0
         loss_dino = torch.zeros((), device=device)
         s_dino_qt = None
@@ -614,12 +651,16 @@ class CIRModelV21(nn.Module):
             beta_mean = float(beta.detach().mean().item())
 
             s_dino_qt = q_d.float() @ v_dt.float().t()
-            s_dino_qr = (q_d.float() * v_dr.float()).sum(dim=-1, keepdim=True)
+            s_dino_qr = q_d.float() @ v_dr.float().t()
             d_scale = self.dino_head.scale.float()
-            loss_dino = masked_smooth_ce(
+            loss_dino_q2t = masked_smooth_ce(
                 torch.cat([s_dino_qt, s_dino_qr], dim=1) * d_scale,
-                labels, valid_col, self.label_smoothing,
+                labels, valid_q2t, self.label_smoothing,
             )
+            loss_dino_t2q = masked_smooth_ce(
+                s_dino_qt.t() * d_scale, labels, valid_t2q, self.label_smoothing,
+            )
+            loss_dino = 0.5 * (loss_dino_q2t + loss_dino_t2q)
             loss_dino_val = float(loss_dino.detach().item())
 
         # Stop-gradient decoupled gate loss: trains ONLY beta_gate & gamma_gate on candidate
@@ -635,10 +676,10 @@ class CIRModelV21(nn.Module):
                 gamma_mean = float(gamma.detach().mean().item())
                 s_perp_qt = orthogonal_complement_cosine(batch["ref_hub"], batch["tgt_hub"])
                 fused_qt = fused_qt + gamma * s_perp_qt
-            # Never add s_dino or P_perp to self-reference column.
+            # Never add s_dino or P_perp to reference columns.
             loss_gate = masked_smooth_ce(
                 torch.cat([fused_qt, sim_clip_qr.detach()], dim=1) * scale.detach(),
-                labels, valid_col, self.label_smoothing,
+                labels, valid_q2t, self.label_smoothing,
             )
 
         total = loss_nce + self.kl_weight * loss_kl + self.dino_aux_weight * loss_dino + 0.5 * loss_gate

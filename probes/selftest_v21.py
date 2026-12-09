@@ -18,17 +18,18 @@ Example (run from CIR_code/):
 from pathlib import Path
 import sys
 
+from PIL import Image
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from data_v2 import VisualNeighborhoodBatchSampler
+from data_v2 import TargetPad, VisualNeighborhoodBatchSampler
 from model_v21 import CIRModelV21, VARIANT_CONFIG_V21
 from probes.selftest_v2 import MockClipTextTower, make_synthetic_batch
 from spec import CLIP_DIM, CLIP_TOKENS, LOCAL_MODES
-from train_v2 import step_with_optional_wrf
+from train_v2 import ModelEMA, step_with_optional_wrf
 
 
 class MockClipOnlineTower(MockClipTextTower):
@@ -47,6 +48,20 @@ class MockClipOnlineTower(MockClipTextTower):
     @property
     def vision_trainable_parameters(self):
         return [p for p in (*self.vis_proj.parameters(), *self.val_proj.parameters()) if p.requires_grad]
+
+    @property
+    def vision_num_layers(self):
+        return 4
+
+    def vision_trainable_named_parameters(self):
+        named = []
+        for idx, p in enumerate(self.vis_proj.parameters()):
+            if p.requires_grad:
+                named.append((f"vision_model.encoder.layers.{idx + 2}.proj", p))
+        for p in self.val_proj.parameters():
+            if p.requires_grad:
+                named.append(("visual_projection.weight", p))
+        return named
 
     def set_vision_top_k_trainable(self, num_layers, grad_checkpoint=False):
         self.unfrozen_k = int(num_layers)
@@ -87,10 +102,12 @@ def test_online_vision(device):
             MockClipOnlineTower().to(device), variant=variant, dropout=0.2,
             patch_drop=0.15, feat_noise=0.0, online_vision=True, unfreeze_vision_layers=8,
         ).to(device)
-        groups = model.parameter_groups(text_lr=5e-6, head_lr=1e-4, weight_decay=2e-2, vision_lr=1e-5)
+        groups = model.parameter_groups(text_lr=5e-6, head_lr=1e-4, weight_decay=2e-2, vision_lr=1e-5, llrd=0.9)
         names = {g["name"] for g in groups}
         assert {"clip_text", "clip_vision", "head", "logit_scale"} <= names
+        assert any(n.startswith("clip_vision_d") for n in names), f"LLRD groups missing: {names}"
         opt = torch.optim.AdamW(groups)
+        ema = ModelEMA(model, decay=0.99)
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
             loss, metrics = model(batch)
@@ -98,6 +115,15 @@ def test_online_vision(device):
         unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
         assert not unused, f"online {variant} has unused trainable params: {unused[:5]}"
         opt.step()
+        ema.update(model)
+        # Verify EMA apply/restore preserves raw weights identically and exports cleanly.
+        raw_before = model.logit_scale.detach().clone()
+        with ema.apply_to(model):
+            _ = model.logit_scale.detach().clone()
+        assert torch.allclose(raw_before, model.logit_scale.detach()), "EMA restore drifted raw weights"
+        ema_reloaded = ModelEMA(model, decay=0.99)
+        ema_reloaded.load_state_dict(ema.state_dict())
+        assert ema_reloaded.steps == ema.steps == 1
 
         model.eval()
         with torch.inference_mode():
@@ -231,7 +257,7 @@ def test_v21_variants(device):
         for k, v in metrics.items():
             assert torch.isfinite(torch.tensor(v)), f"{variant} non-finite metric {k}={v}"
         assert metrics["gal_cos"] > 0.90, f"{variant} step-0 gallery cosine too low: {metrics['gal_cos']}"
-        assert 9.0 <= metrics["scale"] <= 13.0, f"{variant} unexpected init scale: {metrics['scale']}"
+        assert 12.0 <= metrics["scale"] <= 16.0, f"{variant} unexpected init scale: {metrics['scale']}"
 
         unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
         assert not unused, f"{variant} has unused trainable parameters (would crash DDP): {unused[:5]}"
@@ -304,9 +330,20 @@ def test_v21_variants(device):
               f"unused=0 reload_err={diff:.2e}")
 
 
+def test_targetpad():
+    tall = Image.new("RGB", (228, 445), (128, 128, 128))
+    padded = TargetPad(1.25)(tall)
+    pw, ph = padded.size
+    assert ph == 445 and (ph / pw) <= 1.26, f"TargetPad(1.25) failed on (228, 445): got {(pw, ph)}"
+    sq = Image.new("RGB", (340, 360), (128, 128, 128))
+    assert TargetPad(1.25)(sq).size == (340, 360), "TargetPad modified near-square image unnecessarily"
+    print(f"[PASS] TargetPad(1.25) | (228,445)->{(pw, ph)} ratio={ph/pw:.2f}")
+
+
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Running CIR V2.1 selftest on {device} ...")
+    test_targetpad()
     test_hard_batch_sampler()
     test_v21_variants(device)
     test_online_vision(device)
