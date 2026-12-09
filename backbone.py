@@ -95,6 +95,14 @@ class ClipTower(nn.Module):
         return [p for p in self.vision_parameters if p.requires_grad]
 
     @property
+    def text_num_layers(self):
+        return len(self.model.text_model.encoder.layers)
+
+    def text_trainable_named_parameters(self):
+        return [(n, p) for n, p in self.model.named_parameters()
+                if (n.startswith("text_model") or n.startswith("text_projection")) and p.requires_grad]
+
+    @property
     def vision_num_layers(self):
         if not hasattr(self.model, "vision_model"):
             return 0
@@ -108,30 +116,63 @@ class ClipTower(nn.Module):
         for param in self.text_parameters:
             param.requires_grad = bool(flag)
 
+    def set_text_top_k_trainable(self, num_layers=0, attn_dropout=0.0):
+        """Unfreeze all text layers (num_layers <= 0) or only top-K blocks + final LN + projection."""
+        layers = self.model.text_model.encoder.layers
+        total = len(layers)
+        k = int(num_layers)
+        if k <= 0 or k >= total:
+            self.set_text_trainable(True)
+            unfrozen = layers
+        else:
+            self.set_text_trainable(False)
+            unfrozen = layers[total - k:]
+            for layer in unfrozen:
+                for p in layer.parameters():
+                    p.requires_grad = True
+            for p in self.model.text_model.final_layer_norm.parameters():
+                p.requires_grad = True
+            for p in self.model.text_projection.parameters():
+                p.requires_grad = True
+        drop = float(attn_dropout)
+        for layer in layers:
+            layer.self_attn.dropout = 0.0
+        if drop > 0.0:
+            for layer in unfrozen:
+                layer.self_attn.dropout = drop
+
     def set_vision_trainable(self, flag):
         for param in self.vision_parameters:
             param.requires_grad = bool(flag)
 
-    def set_vision_top_k_trainable(self, num_layers, grad_checkpoint=False):
+    def set_vision_top_k_trainable(self, num_layers, grad_checkpoint=False, attn_dropout=0.0):
         """Freeze bottom (L - k) ViT blocks and unfreeze top k blocks + post_layernorm + visual_projection."""
         if not hasattr(self.model, "vision_model"):
             raise RuntimeError("set_vision_top_k_trainable requires ClipTower(need_vision=True).")
         self.set_vision_trainable(False)
         k = int(num_layers)
-        if k <= 0:
-            return
         layers = self.model.vision_model.encoder.layers
         total = len(layers)
+        for layer in layers:
+            layer.self_attn.dropout = 0.0
+        if k <= 0:
+            return
         if k >= total:
             self.set_vision_trainable(True)
+            unfrozen = layers
         else:
-            for layer in layers[total - k:]:
+            unfrozen = layers[total - k:]
+            for layer in unfrozen:
                 for p in layer.parameters():
                     p.requires_grad = True
             for p in self.model.vision_model.post_layernorm.parameters():
                 p.requires_grad = True
             for p in self.model.visual_projection.parameters():
                 p.requires_grad = True
+        drop = float(attn_dropout)
+        if drop > 0.0:
+            for layer in unfrozen:
+                layer.self_attn.dropout = drop
         if grad_checkpoint:
             # Enable checkpointing on the top-level PreTrainedModel (CLIPModel) so HF initializes
             # _gradient_checkpointing_func properly on both vision and text encoders.

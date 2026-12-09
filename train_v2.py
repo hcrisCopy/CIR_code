@@ -80,10 +80,14 @@ def parse_args():
                         help="Exponential moving average decay over trainable weights (0 disables; e.g. 0.995).")
     parser.add_argument("--online-vision", action="store_true",
                         help="Run CLIP-ViT-H vision online on augmented RGB images (DINOv3 stays 100% frozen offline).")
-    parser.add_argument("--unfreeze-vision-layers", type=int, default=8,
-                        help="Number of top ViT-H blocks to unfreeze under --online-vision (8 = top 25%, 32 = full).")
+    parser.add_argument("--unfreeze-vision-layers", type=int, default=16,
+                        help="Number of top ViT-H blocks to unfreeze under --online-vision (8=25%, 16=50%, 32=full).")
+    parser.add_argument("--unfreeze-text-layers", type=int, default=0,
+                        help="Number of top CLIP text blocks to unfreeze (0=all 24, 12=top 50% freezing embeddings).")
+    parser.add_argument("--clip-dropout", type=float, default=0.0,
+                        help="Attention dropout inside unfrozen CLIP vision/text blocks during training (e.g. 0.1).")
     parser.add_argument("--grad-checkpoint", action="store_true",
-                        help="Enable gradient checkpointing on CLIP vision model (recommended for >= 16 unfrozen layers).")
+                        help="Enable gradient checkpointing on CLIP vision/text encoders.")
     parser.add_argument("--weight-decay", type=float, default=5e-2)
     parser.add_argument("--warmup-epochs", type=int, default=1,
                         help="Linear LR warmup epochs (WRF perturbation starts right after warmup).")
@@ -101,7 +105,7 @@ def parse_args():
                         help="Hard upper bound on Decoupled DINOv3 space fusion weight beta (or V2.0 alpha).")
     parser.add_argument("--dino-aux-weight", type=float, default=0.3,
                         help="Weight on auxiliary direct DINOv3-space InfoNCE loss L_dino (V2.1).")
-    parser.add_argument("--hub-gamma-max", type=float, default=0.15,
+    parser.add_argument("--hub-gamma-max", type=float, default=0.20,
                         help="Hard upper bound on StaticHubScorer P_perp gate.")
     parser.add_argument("--phi-weight", type=float, default=0.2,
                         help="Weight on displacement alignment loss L_phi (used in V2.0 v2_ours).")
@@ -325,8 +329,10 @@ def build_meta(args, epoch, best_score):
         "wrf_rho": args.wrf_rho,
         "online_vision": args.online_vision,
         "unfreeze_vision_layers": args.unfreeze_vision_layers if args.online_vision else 0,
+        "unfreeze_text_layers": args.unfreeze_text_layers,
+        "clip_dropout": args.clip_dropout,
         "grad_checkpoint": args.grad_checkpoint if args.online_vision else False,
-        "llrd": args.llrd if args.online_vision else 1.0,
+        "llrd": args.llrd,
         "ema_decay": args.ema_decay,
         "basis": args.basis,
         "seed": 42,
@@ -423,8 +429,8 @@ def main():
             if len(train_loader) == 0:
                 raise ValueError(f"Training set ({len(train_ds)}) is smaller than batch size ({args.batch_size * world}).")
 
-            if args.online_vision and not args.variant.startswith("v21_"):
-                raise ValueError("--online-vision is only supported for V2.1 (`v21_*`) variants.")
+            if args.online_vision and not args.variant.startswith(("v21_", "v22_")):
+                raise ValueError("--online-vision is only supported for V2.1/V2.2 (`v21_*`, `v22_*`) variants.")
             clip = ClipTower(args.clip_path, need_text=True, need_vision=args.online_vision).to(device)
             raw_model = build_v2_model(clip, args.variant, vars(args)).to(device)
 
@@ -468,17 +474,18 @@ def main():
                 n_text = sum(p.numel() for p in raw_model.clip.text_parameters if p.requires_grad)
                 n_vis = sum(p.numel() for p in raw_model.clip.vision_trainable_parameters) if args.online_vision else 0
                 n_head = sum(p.numel() for p in raw_model.parameters() if p.requires_grad) - n_text - n_vis
+                txt_tag = f"top-{args.unfreeze_text_layers}" if args.unfreeze_text_layers > 0 else "all"
                 vis_info = (
-                    f"vision={n_vis/1e6:.1f}M (top-{args.unfreeze_vision_layers} online llrd={args.llrd:g}, dino=0M frozen)"
+                    f"vision={n_vis/1e6:.1f}M (top-{args.unfreeze_vision_layers} online, dino=0M frozen)"
                     if args.online_vision else "vision=0M frozen"
                 )
                 print(
                     f"Train CIR V2 | {args.dataset} | variant={args.variant} | "
                     f"queries={len(train_ds)} | bs={args.batch_size}x{world} | epochs={args.epochs} | "
                     f"text_lr={args.text_lr:g} vis_lr={args.vision_lr:g} head_lr={args.head_lr:g} "
-                    f"drop={args.dropout:g} pdrop={args.patch_drop:g} fnoise={args.feat_noise:g} "
-                    f"wrf={args.wrf_rho:g} ema={args.ema_decay:g} | "
-                    f"params: text={n_text/1e6:.1f}M {vis_info} head={n_head/1e6:.2f}M | {train_dir}",
+                    f"llrd={args.llrd:g} cdrop={args.clip_dropout:g} drop={args.dropout:g} "
+                    f"pdrop={args.patch_drop:g} fnoise={args.feat_noise:g} wrf={args.wrf_rho:g} ema={args.ema_decay:g} | "
+                    f"params: text={n_text/1e6:.1f}M ({txt_tag}) {vis_info} head={n_head/1e6:.2f}M | {train_dir}",
                     flush=True,
                 )
 

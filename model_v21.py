@@ -50,10 +50,17 @@ from spec import CLIP_DIM, CLIP_TOKENS
 
 
 VARIANT_CONFIG_V21 = {
+    # Legacy V2.1 variants (kept for checkpoint backward compatibility)
     "v21_base": dict(dino_comp=False, dual_kl=False, pperp=False),
     "v21_dino_comp": dict(dino_comp=True, dual_kl=False, pperp=False),
     "v21_dual_kl": dict(dino_comp=True, dual_kl=True, pperp=False),
     "v21_ours": dict(dino_comp=True, dual_kl=True, pperp=True),
+    # Clean V2.2 variants: drops noisy Space-2 MLP head (autopsy -0.28) and keeps pure
+    # Space 1 (CLIP Local Edit) + Space 2 (O(K) Orthogonal Complement P_perp) + Dual-Space KL.
+    "v22_base": dict(dino_comp=False, dual_kl=False, pperp=False),
+    "v22_pperp": dict(dino_comp=False, dual_kl=False, pperp=True),
+    "v22_dual_kl": dict(dino_comp=False, dual_kl=True, pperp=False),
+    "v22_ours": dict(dino_comp=False, dual_kl=True, pperp=True),
 }
 
 
@@ -362,18 +369,21 @@ class ComplementDinoSpaceHead(nn.Module):
 class CIRModelV21(nn.Module):
     """Full V2.0-anchored Decoupled Dual-Space CIR V2.1 model (DDP-safe, zero unused params)."""
 
-    def __init__(self, clip_tower, variant="v21_base", dropout=0.5,
+    def __init__(self, clip_tower, variant="v22_ours", dropout=0.5,
                  patch_drop=0.4, feat_noise=0.25, label_smoothing=0.05,
                  kl_temp=0.1, kl_weight=1.0, dino_kl_weight=0.35,
-                 dino_alpha_max=0.12, hub_gamma_max=0.15, ref_margin=0.0,
+                 dino_alpha_max=0.12, hub_gamma_max=0.20, ref_margin=0.0,
                  dino_aux_weight=0.3, online_vision=False,
-                 unfreeze_vision_layers=0, grad_checkpoint=False):
+                 unfreeze_vision_layers=0, unfreeze_text_layers=0,
+                 grad_checkpoint=False, clip_dropout=0.0):
         super().__init__()
         if variant not in VARIANT_CONFIG_V21:
-            raise ValueError(f"Unknown V2.1 variant {variant!r}; choose from {sorted(VARIANT_CONFIG_V21)}.")
+            raise ValueError(f"Unknown V2.1/V2.2 variant {variant!r}; choose from {sorted(VARIANT_CONFIG_V21)}.")
         self.variant = variant
         self.online_vision = bool(online_vision)
         self.unfreeze_vision_layers = int(unfreeze_vision_layers) if self.online_vision else 0
+        self.unfreeze_text_layers = int(unfreeze_text_layers)
+        self.clip_dropout = float(clip_dropout)
         raw_flags = VARIANT_CONFIG_V21[variant]
         self.flags = {
             "dual_kl": raw_flags["dual_kl"],
@@ -391,11 +401,23 @@ class CIRModelV21(nn.Module):
         self.ref_margin = float(ref_margin)
 
         self.clip = clip_tower
-        self.clip.set_text_trainable(True)
-        if self.online_vision:
-            self.clip.set_vision_top_k_trainable(
-                self.unfreeze_vision_layers, grad_checkpoint=bool(grad_checkpoint)
+        if hasattr(self.clip, "set_text_top_k_trainable"):
+            self.clip.set_text_top_k_trainable(
+                self.unfreeze_text_layers, attn_dropout=self.clip_dropout,
             )
+        else:
+            self.clip.set_text_trainable(True)
+        if self.online_vision:
+            try:
+                self.clip.set_vision_top_k_trainable(
+                    self.unfreeze_vision_layers,
+                    grad_checkpoint=bool(grad_checkpoint),
+                    attn_dropout=self.clip_dropout,
+                )
+            except TypeError:
+                self.clip.set_vision_top_k_trainable(
+                    self.unfreeze_vision_layers, grad_checkpoint=bool(grad_checkpoint),
+                )
 
         self.visual = DualGrainVisualEncoder(
             dim=CLIP_DIM, p_glob=4, q_patch=4, q_val=4, dropout=dropout,
@@ -428,15 +450,19 @@ class CIRModelV21(nn.Module):
         return self.logit_scale.exp().clamp(8.0, 18.0)
 
     def parameter_groups(self, text_lr, head_lr, weight_decay, vision_lr=1e-5, llrd=1.0):
-        """Clean param groups: CLIP text, optional LLRD top-K CLIP vision, head, and scales (wd=0)."""
-        text_params = [p for p in self.clip.text_parameters if p.requires_grad]
+        """Clean param groups: unified LLRD on CLIP text & vision, head, and scales (wd=0)."""
+        text_named = (
+            self.clip.text_trainable_named_parameters()
+            if hasattr(self.clip, "text_trainable_named_parameters")
+            else [(f"txt_{i}", p) for i, p in enumerate(self.clip.text_parameters) if p.requires_grad]
+        )
         vision_named = (
             self.clip.vision_trainable_named_parameters()
             if (self.online_vision and hasattr(self.clip, "vision_trainable_named_parameters"))
             else [(f"vis_{i}", p) for i, p in enumerate(self.clip.vision_trainable_parameters) if p.requires_grad]
             if self.online_vision else []
         )
-        backbone_ids = {id(p) for p in text_params} | {id(p) for _, p in vision_named}
+        backbone_ids = {id(p) for _, p in text_named} | {id(p) for _, p in vision_named}
         scale_params = [self.logit_scale]
         if self.dino_head is not None:
             scale_params.append(self.dino_head.dino_scale)
@@ -445,41 +471,46 @@ class CIRModelV21(nn.Module):
             p for p in self.parameters()
             if p.requires_grad and id(p) not in backbone_ids and id(p) not in scale_ids
         ]
-        groups = [
-            {"params": text_params, "lr": text_lr, "weight_decay": weight_decay, "name": "clip_text"},
-        ]
-        if vision_named:
-            llrd = float(llrd)
-            total_layers = int(getattr(self.clip, "vision_num_layers", 0))
-            if llrd >= 0.9999 or total_layers <= 0:
+
+        def _append_tower_groups(groups, named_params, base_lr, total_layers, prefix):
+            if not named_params:
+                return
+            decay = float(llrd)
+            if decay >= 0.9999 or total_layers <= 0:
                 groups.append({
-                    "params": [p for _, p in vision_named],
-                    "lr": vision_lr,
+                    "params": [p for _, p in named_params],
+                    "lr": base_lr,
                     "weight_decay": weight_decay,
-                    "name": "clip_vision",
+                    "name": prefix,
                 })
-            else:
-                # Layer-wise LR decay: top block & visual_projection get depth=0 (vision_lr);
-                # deeper unfrozen ViT blocks decay smoothly by llrd**depth.
-                buckets = OrderedDict()
-                for name, param in vision_named:
-                    depth = 0
-                    marker = "encoder.layers."
-                    if marker in name:
-                        idx_str = name.split(marker, 1)[1].split(".", 1)[0]
-                        if idx_str.isdigit():
-                            depth = max(0, total_layers - 1 - int(idx_str))
-                    elif "embeddings" in name or "pre_layrnorm" in name:
-                        depth = total_layers
-                    buckets.setdefault(depth, []).append(param)
-                for depth, params in sorted(buckets.items()):
-                    grp_name = "clip_vision" if depth == 0 else f"clip_vision_d{depth}"
-                    groups.append({
-                        "params": params,
-                        "lr": vision_lr * (llrd ** depth),
-                        "weight_decay": weight_decay,
-                        "name": grp_name,
-                    })
+                return
+            buckets = OrderedDict()
+            for name, param in named_params:
+                depth = 0
+                marker = "encoder.layers."
+                if marker in name:
+                    idx_str = name.split(marker, 1)[1].split(".", 1)[0]
+                    if idx_str.isdigit():
+                        depth = max(0, total_layers - 1 - int(idx_str))
+                elif "embeddings" in name or "pre_layrnorm" in name:
+                    depth = total_layers
+                buckets.setdefault(depth, []).append(param)
+            for depth, params in sorted(buckets.items()):
+                grp_name = prefix if depth == 0 else f"{prefix}_d{depth}"
+                groups.append({
+                    "params": params,
+                    "lr": base_lr * (decay ** depth),
+                    "weight_decay": weight_decay,
+                    "name": grp_name,
+                })
+
+        groups = []
+        _append_tower_groups(
+            groups, text_named, text_lr, int(getattr(self.clip, "text_num_layers", 0)), "clip_text",
+        )
+        _append_tower_groups(
+            groups, vision_named, vision_lr, int(getattr(self.clip, "vision_num_layers", 0)), "clip_vision",
+        )
         groups.extend([
             {"params": head_params, "lr": head_lr, "weight_decay": weight_decay, "name": "head"},
             {"params": scale_params, "lr": head_lr, "weight_decay": 0.0, "name": "logit_scale"},

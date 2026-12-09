@@ -96,11 +96,12 @@ def test_online_vision(device):
         "ref_hub": base["ref_hub"],
         "tgt_hub": base["tgt_hub"],
     }
-    for variant in ("v21_base", "v21_ours"):
+    for variant in ("v22_base", "v22_ours", "v21_ours"):
         torch.manual_seed(42)
         model = CIRModelV21(
             MockClipOnlineTower().to(device), variant=variant, dropout=0.2,
-            patch_drop=0.15, feat_noise=0.0, online_vision=True, unfreeze_vision_layers=8,
+            patch_drop=0.15, feat_noise=0.0, online_vision=True,
+            unfreeze_vision_layers=8, unfreeze_text_layers=12, clip_dropout=0.1,
         ).to(device)
         groups = model.parameter_groups(text_lr=5e-6, head_lr=1e-4, weight_decay=2e-2, vision_lr=1e-5, llrd=0.9)
         names = {g["name"] for g in groups}

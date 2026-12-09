@@ -280,7 +280,9 @@ def build_v2_model(clip, variant, meta):
             dino_aux_weight=meta.get("dino_aux_weight", 0.3),
             online_vision=meta.get("online_vision", False),
             unfreeze_vision_layers=meta.get("unfreeze_vision_layers", 0),
+            unfreeze_text_layers=meta.get("unfreeze_text_layers", 0),
             grad_checkpoint=meta.get("grad_checkpoint", False),
+            clip_dropout=meta.get("clip_dropout", 0.0),
         )
     if variant in VARIANT_CONFIG:
         return CIRModelV2(
