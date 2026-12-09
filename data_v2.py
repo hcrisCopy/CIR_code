@@ -39,13 +39,15 @@ def build_clip_transform(is_train=False):
         return transforms.Compose([
             transforms.RandomResizedCrop(
                 CLIP_RESOLUTION,
-                scale=(0.85, 1.0),
-                ratio=(0.9, 1.1),
+                scale=(0.75, 1.0),
+                ratio=(0.85, 1.15),
                 interpolation=InterpolationMode.BICUBIC,
                 antialias=True,
             ),
             transforms.ToTensor(),
             transforms.Normalize(mean=CLIP_MEAN, std=CLIP_STD),
+            # Mild random erasing regularizes top-K ViT-H without altering color or left/right semantics.
+            transforms.RandomErasing(p=0.2, scale=(0.02, 0.12), ratio=(0.3, 3.3), value=0.0),
         ])
     return transforms.Compose([
         transforms.Resize(CLIP_RESOLUTION, interpolation=InterpolationMode.BICUBIC, antialias=True),

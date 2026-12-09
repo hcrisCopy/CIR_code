@@ -405,9 +405,13 @@ class CIRModelV21(nn.Module):
         self.text_enc = TextPrototypeEncoder(dim=CLIP_DIM, p_glob=4, q_word=8, dropout=dropout)
         self.composer = SymmetricComposerV21(dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=dropout)
 
+        # Offline DINOv3 caches have no online crop augmentation, so always keep spherical jitter
+        # (>= 0.30) and strong dropout (>= 0.5) on Space 2 to prevent Ep 3-4 memorization.
+        dino_noise = max(0.30, float(feat_noise))
+        dino_drop = max(0.50, float(dropout))
         self.dino_head = (
             ComplementDinoSpaceHead(
-                dim=CLIP_DIM, dropout=dropout, beta_max=dino_alpha_max, feat_noise=feat_noise,
+                dim=CLIP_DIM, dropout=dino_drop, beta_max=dino_alpha_max, feat_noise=dino_noise,
             )
             if raw_flags["dino_comp"] else None
         )
