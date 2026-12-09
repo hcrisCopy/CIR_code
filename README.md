@@ -71,13 +71,13 @@ Outputs: `../CIR_data/analysis/probe_geometry/`, `../CIR_data/analysis/probe_kee
 ## 4. Formal Training (V2.1, Single GPU & 8-GPU DDP)
 
 Four clean ablation variants via `--variant`:
-- `v21_base`: Full 256-Patch (`cpatch+cvalue`) + CLS direct CrossAttn + GeoPMA symmetric `[NULL]` gallery + unchained query gate + ref margin (`0.05`) + sharp `logit_scale` (`init=18, wd=0, 10x LR`) + CLIP `L_klp` + visual-neighborhood hard-batch sampling (`--hard-cluster-size 32`; set `0` for random shuffle).
-- `v21_dino_comp`: `v21_base` + text-complement DINOv3 visual preservation reader (`umode_c -> umode_d` + `dino_cls`, bounded `alpha <= 0.15`).
+- `v21_base`: V2.0-anchored symmetric multi-grain prototypes + zero-init Text-Guided 256-Patch CrossAttn residual + decoupled safe Query skip (`[0.4, 1.2]`) + ConText-CIR bidirectional `[targets|refs]` InfoNCE + calm `logit_scale` (`init=14, clamp 20`) + CLIP `L_klp` (100% frozen CLIP-ViT-H).
+- `v21_dino_comp`: `v21_base` + decoupled DINOv3 visual-preservation space (`ComplementDinoSpaceHead`, zero CLIP drift, trained with auxiliary `L_dino`).
 - `v21_dual_kl`: `v21_dino_comp` + dual-space (`CLIP + DINOv3`) soft relational teacher `L_klp`.
 - `v21_ours`: `v21_dual_kl` + bug-fixed static Hub `P_perp` preservation scorer (candidate targets only).
 
 Outputs: `../CIR_data/runs_v2/<dataset>/<run>/train/{best.pt, last.pt, history.json, curves.png}`.  
-Pass `--limit 256 --val-limit 256 --epochs 2 --batch-size 32 --hard-cluster-size 8` for quick debug; omit `--clean` to resume from `last.pt`.
+Pass `--limit 256 --val-limit 256 --epochs 2 --batch-size 32` for quick debug; omit `--clean` to resume from `last.pt`.
 
 ### Single GPU
 
@@ -85,29 +85,29 @@ Pass `--limit 256 --val-limit 256 --epochs 2 --batch-size 32 --hard-cluster-size
 # FashionIQ (step 1: V2.1 base; step 2: full V2.1 ours)
 python train_v2.py --dataset fashioniq --variant v21_base --run fiq-v21-base \
   --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
-  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.1 --label-smoothing 0.05 \
-  --ref-margin 0.05 --hard-cluster-size 32 --kl-weight 1.0 --wrf-rho 0.03 \
+  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.25 --label-smoothing 0.05 \
+  --ref-margin 0.0 --hard-cluster-size 0 --kl-weight 1.0 --wrf-rho 0.03 \
   --warmup-epochs 1 --limit 0 --val-limit 0
 
 python train_v2.py --dataset fashioniq --variant v21_ours --run fiq-v21-ours \
   --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
-  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.1 --label-smoothing 0.05 \
-  --ref-margin 0.05 --hard-cluster-size 32 --kl-weight 1.0 --dino-kl-weight 0.35 \
-  --dino-alpha-max 0.15 --hub-gamma-max 0.15 --wrf-rho 0.03 \
+  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.25 --label-smoothing 0.05 \
+  --ref-margin 0.0 --hard-cluster-size 0 --kl-weight 1.0 --dino-kl-weight 0.35 \
+  --dino-alpha-max 0.25 --dino-aux-weight 0.3 --hub-gamma-max 0.18 --wrf-rho 0.03 \
   --warmup-epochs 1 --limit 0 --val-limit 0
 
 # CIRR (identical algorithm & hyperparameters)
 python train_v2.py --dataset cirr --variant v21_base --run cirr-v21-base \
   --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
-  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.1 --label-smoothing 0.05 \
-  --ref-margin 0.05 --hard-cluster-size 32 --kl-weight 1.0 --wrf-rho 0.03 \
+  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.25 --label-smoothing 0.05 \
+  --ref-margin 0.0 --hard-cluster-size 0 --kl-weight 1.0 --wrf-rho 0.03 \
   --warmup-epochs 1 --limit 0 --val-limit 0
 
 python train_v2.py --dataset cirr --variant v21_ours --run cirr-v21-ours \
   --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
-  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.1 --label-smoothing 0.05 \
-  --ref-margin 0.05 --hard-cluster-size 32 --kl-weight 1.0 --dino-kl-weight 0.35 \
-  --dino-alpha-max 0.15 --hub-gamma-max 0.15 --wrf-rho 0.03 \
+  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.25 --label-smoothing 0.05 \
+  --ref-margin 0.0 --hard-cluster-size 0 --kl-weight 1.0 --dino-kl-weight 0.35 \
+  --dino-alpha-max 0.25 --dino-aux-weight 0.3 --hub-gamma-max 0.18 --wrf-rho 0.03 \
   --warmup-epochs 1 --limit 0 --val-limit 0
 ```
 
@@ -117,9 +117,9 @@ python train_v2.py --dataset cirr --variant v21_ours --run cirr-v21-ours \
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train_v2.py \
   --dataset fashioniq --variant v21_ours --run fiq-v21-ours \
   --epochs 12 --batch-size 64 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
-  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.1 --label-smoothing 0.05 \
-  --ref-margin 0.05 --hard-cluster-size 32 --kl-weight 1.0 --dino-kl-weight 0.35 \
-  --dino-alpha-max 0.15 --hub-gamma-max 0.15 --wrf-rho 0.03 \
+  --dropout 0.5 --patch-drop 0.4 --feat-noise 0.25 --label-smoothing 0.05 \
+  --ref-margin 0.0 --hard-cluster-size 0 --kl-weight 1.0 --dino-kl-weight 0.35 \
+  --dino-alpha-max 0.25 --dino-aux-weight 0.3 --hub-gamma-max 0.18 --wrf-rho 0.03 \
   --warmup-epochs 1 --limit 0 --val-limit 0
 ```
 

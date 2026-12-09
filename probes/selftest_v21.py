@@ -87,7 +87,7 @@ def test_v21_variants(device):
 
         groups = model.parameter_groups(text_lr=3e-6, head_lr=1e-4, weight_decay=5e-2)
         scale_grp = [g for g in groups if g["name"] == "logit_scale"][0]
-        assert scale_grp["weight_decay"] == 0.0 and abs(scale_grp["lr"] - 1e-3) < 1e-9
+        assert scale_grp["weight_decay"] == 0.0 and abs(scale_grp["lr"] - 2e-4) < 1e-9
 
         opt = torch.optim.AdamW(groups)
         # Note: step_with_optional_wrf uses cuda autocast when CUDA is available; run cleanly on CPU too.
@@ -114,7 +114,7 @@ def test_v21_variants(device):
         for k, v in metrics.items():
             assert torch.isfinite(torch.tensor(v)), f"{variant} non-finite metric {k}={v}"
         assert metrics["gal_cos"] > 0.90, f"{variant} step-0 gallery cosine too low: {metrics['gal_cos']}"
-        assert 15.0 <= metrics["scale"] <= 22.0, f"{variant} unexpected init scale: {metrics['scale']}"
+        assert 12.0 <= metrics["scale"] <= 16.0, f"{variant} unexpected init scale: {metrics['scale']}"
 
         unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
         assert not unused, f"{variant} has unused trainable parameters (would crash DDP): {unused[:5]}"
@@ -137,51 +137,53 @@ def test_v21_variants(device):
 
         model.eval()
         with torch.inference_mode():
-            q1, g1 = model.encode_query_batch(
+            q1, aux1 = model.encode_query_batch(
                 batch["captions"], batch["ref_global"].float(), batch["ref_patch"].float(),
                 batch["ref_value"].float(), batch["ref_dino_cls"].float(),
                 batch["ref_dino_modes"].float(), batch["ref_clip_modes"].float(),
             )
-            v1, _ = model.encode_gallery_batch(
+            v1_raw, _ = model.encode_gallery_batch(
                 batch["tgt_global"].float(), batch["tgt_patch"].float(), batch["tgt_value"].float(),
                 batch["tgt_dino_cls"].float(), batch["tgt_dino_modes"].float(),
             )
+            v1, vd1 = v1_raw if isinstance(v1_raw, tuple) else (v1_raw, None)
             s1 = model.score_queries(
-                q1, v1, gamma=g1, ref_hub=batch["ref_hub"], gal_hub=batch["tgt_hub"],
-                ref_rows=list(range(6)), gal_rows=list(range(6, 12)),
+                q1, v1, aux=aux1, ref_hub=batch["ref_hub"], gal_hub=batch["tgt_hub"],
+                ref_rows=list(range(6)), gal_rows=list(range(6, 12)), gal_dino=vd1,
             )
-            # Verify self-reference P_perp zeroing when ref_rows == gal_rows.
-            if model.hub_scorer is not None:
+            # Verify self-reference DINO & P_perp bonuses are strictly zeroed when ref_rows == gal_rows.
+            if model.hub_scorer is not None or model.dino_head is not None:
                 s_self = model.score_queries(
-                    q1, v1, gamma=g1, ref_hub=batch["ref_hub"], gal_hub=batch["ref_hub"],
-                    ref_rows=list(range(6)), gal_rows=list(range(6)),
+                    q1, v1, aux=aux1, ref_hub=batch["ref_hub"], gal_hub=batch["ref_hub"],
+                    ref_rows=list(range(6)), gal_rows=list(range(6)), gal_dino=vd1,
                 )
                 raw_diag = (q1.float() * v1.float()).sum(dim=-1)
                 assert float((s_self.diag() - raw_diag).abs().max().item()) < 1e-5, \
-                    "Self-reference P_perp bonus was not zeroed!"
+                    "Self-reference Space-2 / P_perp bonus was not zeroed!"
 
         state = model.export_state()
         model2 = CIRModelV21(MockClipTextTower().to(device), variant=variant, dropout=0.2).to(device)
         model2.load_exported_state(state)
         model2.eval()
         with torch.inference_mode():
-            q2, g2 = model2.encode_query_batch(
+            q2, aux2 = model2.encode_query_batch(
                 batch["captions"], batch["ref_global"].float(), batch["ref_patch"].float(),
                 batch["ref_value"].float(), batch["ref_dino_cls"].float(),
                 batch["ref_dino_modes"].float(), batch["ref_clip_modes"].float(),
             )
-            v2, _ = model2.encode_gallery_batch(
+            v2_raw, _ = model2.encode_gallery_batch(
                 batch["tgt_global"].float(), batch["tgt_patch"].float(), batch["tgt_value"].float(),
                 batch["tgt_dino_cls"].float(), batch["tgt_dino_modes"].float(),
             )
+            v2, vd2 = v2_raw if isinstance(v2_raw, tuple) else (v2_raw, None)
             s2 = model2.score_queries(
-                q2, v2, gamma=g2, ref_hub=batch["ref_hub"], gal_hub=batch["tgt_hub"],
-                ref_rows=list(range(6)), gal_rows=list(range(6, 12)),
+                q2, v2, aux=aux2, ref_hub=batch["ref_hub"], gal_hub=batch["tgt_hub"],
+                ref_rows=list(range(6)), gal_rows=list(range(6, 12)), gal_dino=vd2,
             )
         diff = float((s1 - s2).abs().max().item())
         assert diff < 1e-5, f"{variant} reload score drift {diff}"
         print(f"[PASS] variant={variant:14s} | loss={metrics['total']:.3f} gal_cos={metrics['gal_cos']:.3f} "
-              f"scale={metrics['scale']:.1f} w_r={metrics['w_ref']:.2f} w_t={metrics['w_txt']:.2f} "
+              f"scale={metrics['scale']:.1f} q_sk={metrics['q_skip']:.2f} g_sk={metrics['gal_skip']:.2f} "
               f"unused=0 reload_err={diff:.2e}")
 
 

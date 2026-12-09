@@ -89,6 +89,7 @@ def make_synthetic_batch(b, device, dtype):
     w_t = torch.randn(b, CLIP_DIM, device=device)
     return {
         "captions": [f"make the dress darker and longer item {i}" for i in range(b)],
+        "ref_row": torch.arange(b, 2 * b, dtype=torch.long, device=device),
         "tgt_row": torch.arange(b, dtype=torch.long, device=device),
         "ref_global": F.normalize(torch.randn(b, CLIP_DIM, device=device), dim=-1).to(dtype),
         "ref_patch": F.normalize(torch.randn(b, CLIP_TOKENS, CLIP_DIM, device=device), dim=-1).to(dtype),

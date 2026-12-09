@@ -1,25 +1,36 @@
-"""CIR V2.1: Full-256-Patch Text-Guided Cross-Attention + Complement DINOv3 + Bug-Fixed P_perp.
+"""CIR V2.1 (V2.0-Anchored): Text-Guided 256-Patch Residual + Bidirectional InfoNCE + Decoupled Dual-Space DINOv3.
 
-Directly addresses the four method-design flaws exposed by V2.0 and forensic failure-slice analysis:
-  1. Eliminates blind 256 -> 4 pre-pooling before reading text: retains all 257 tokens
-     ([CLS, 256 fused (cpatch + cvalue)]) and runs direct token-level Cross-Attention +
-     Geometry-Preserving Set-Transformer Attention Pooling (GeoPMA).
-  2. Unchains the Query representation from V2.0's `+1.3 * ref_global` anchor via a dynamic
-     per-query gate (w_r(q), w_t(q)) plus an explicit reference hard-negative repulsion margin
-     (`ref_margin = 0.05`) to break the 62.6% reference-sticky failure mode on comparative edits.
-  3. Fixes `logit_scale` strangulation: initialises scale at 18.0 with 10x LR and ZERO weight decay.
-  4. Replaces text-blind DINOv3 pooling and fixes the `hub_gamma` suicide bug:
-       * `ComplementDinoReader` uses CLIP-value spatial modes (`umode_c`) to detect edit modes and
-         reads preserved visual details from the exact spatial complement in `umode_d` (+ `dino_cls`).
-       * `StaticHubScorer` adds exact O(K) `P_perp` strictly to candidate targets (`sim_qt`) and
-         NEVER to the self-reference hard-negative column (`sim_qr`).
+Grounded directly in TIP26-COMBINER (SymVisualEncoder + RemainGate + L_klp), ConText-CIR
+(symmetric bidirectional InfoNCE over [targets | references] + calm tau=1/0.07), and our
+empirical probes on frozen CLIP-ViT-H-14 + frozen 336px DINOv3-ViT-L/16:
+
+  1. Space 1 — Geometry-Pure CLIP Semantic-Edit Space:
+     * Preserves V2.0's proven 12-prototype symmetric architecture (69.11 FIQ, zero overfitting)
+       so Gallery adapts cleanly (`gal_cos ~ 0.85`).
+     * Adds a zero-initialised `TextGuidedPatchReader` on the Query side: the 12 text-conditioned
+       prototypes attend directly over all 256 fused `(cpatch + cvalue)` spatial tokens without
+       destroying step-0 geometry.
+     * Decouples Query residual `q_skip(q) in [0.4, 1.2]` from Gallery `skip_gal in [0.6, 1.8]`
+       to break reference-stickiness on comparative edits while preventing reference collapse.
+     * Trained with ConText-CIR's bidirectional InfoNCE (`q -> [targets | refs]` + `t -> q`)
+       with duplicate-target masking and calm temperature (`init=14.0`, clamp `[8.0, 20.0]`).
+
+  2. Space 2 — Decoupled DINOv3 Visual-Preservation Space (ZERO drift to CLIP hypersphere):
+     * `ComplementDinoSpaceHead` operates natively inside the 336px DINOv3-ViT-L/16 manifold:
+       uses unsigned `|cos(umode_c, text_words)|` + mode energy prior to read text-complement
+       preserved DINOv3 features (`d_keep`), predicts the target DINOv3 state `q_d` conditioned
+       on CLIP text, and matches static gallery vectors `v_d` with its own auxiliary InfoNCE loss.
+     * `StaticHubScorer` adds exact O(K) static orthogonal complement `P_perp(r, j)` strictly to
+       candidate targets (NEVER to self-reference), proven +0.60 R@10 zero-training.
+     * Factorized retrieval score:
+         S(q, j) = q_c^T v_{c,j} + beta(q) * (q_d^T v_{d,j}) + gamma(q) * P_perp(r, j)
 
 Clean ablation variants (`VARIANT_CONFIG_V21`):
-  * v21_base       Full 256-Patch CrossAttn + GeoPMA + Unchained Query + Symmetric [NULL] Gallery
-                   + Ref Margin + Sharp logit_scale + CLIP L_klp (100% frozen CLIP-ViT-H vision).
-  * v21_dino_comp  + Text-Complement DINOv3 Preservation Reader (`umode_c -> umode_d` + `dino_cls`).
-  * v21_dual_kl    + Dual-Space (CLIP multi-slot + DINOv3) Soft Relational Distillation L_klp.
-  * v21_ours       + Bug-Fixed Static Hub P_perp preservation scorer.
+  * v21_base       Pure frozen CLIP-H: V2.0 backbone + TextGuidedPatchReader + Decoupled q_skip
+                   + Bidirectional [targets|refs] InfoNCE + calm scale=14 + CLIP L_klp.
+  * v21_dino_comp  + Decoupled DINOv3 Preservation Space (`ComplementDinoSpaceHead`, beta <= 0.25).
+  * v21_dual_kl    + Dual-Space (CLIP + DINOv3) Soft Relational Distillation L_klp.
+  * v21_ours       + Bug-Fixed Static Hub P_perp preservation scorer (candidate targets only).
 """
 
 import math
@@ -29,7 +40,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from model_v2 import StaticHubScorer, orthogonal_complement_cosine
+from model_v2 import (
+    SAA,
+    StaticHubScorer,
+    TextPrototypeEncoder,
+    orthogonal_complement_cosine,
+)
 from spec import CLIP_DIM, CLIP_TOKENS
 
 
@@ -41,249 +57,262 @@ VARIANT_CONFIG_V21 = {
 }
 
 
-class DualGrainTokenBuilder(nn.Module):
-    """Build full 257-token visual sequences [CLS, 256 fused(cpatch + cvalue)] without pre-pooling."""
+def masked_smooth_ce(logits, labels, valid_mask, label_smoothing=0.05):
+    """Cross-entropy with exact masking of invalid columns (excluded from both softmax & smoothing)."""
+    masked = logits.masked_fill(~valid_mask, float("-inf"))
+    log_probs = F.log_softmax(masked, dim=-1)
+    nll = -log_probs[torch.arange(logits.shape[0], device=logits.device), labels]
+    if label_smoothing > 0.0:
+        valid_count = valid_mask.float().sum(dim=-1).clamp_min(1.0)
+        smooth = -(log_probs.masked_fill(~valid_mask, 0.0)).sum(dim=-1) / valid_count
+        return ((1.0 - label_smoothing) * nll + label_smoothing * smooth).mean()
+    return nll.mean()
 
-    def __init__(self, dim=CLIP_DIM, patch_drop=0.4, feat_noise=0.1, dropout=0.4):
+
+class DualGrainVisualEncoder(nn.Module):
+    """V2.0-anchored multi-grain prototype encoder that also returns all 256 fused spatial tokens."""
+
+    def __init__(self, dim=CLIP_DIM, p_glob=4, q_patch=4, q_val=4, dropout=0.5,
+                 patch_drop=0.4, feat_noise=0.25):
         super().__init__()
         self.dim = dim
+        self.p_glob = p_glob
+        self.q_patch = q_patch
+        self.q_val = q_val
+        self.num_proto = p_glob + q_patch + q_val
         self.patch_drop = float(patch_drop)
         self.feat_noise = float(feat_noise)
 
-        self.val_mix_logit = nn.Parameter(torch.tensor(0.0))  # 0.5 equal blend at step 0
-        self.fuse_norm = nn.LayerNorm(dim * 2)
-        self.fuse_mlp = nn.Sequential(
+        self.glob_norm = nn.LayerNorm(dim)
+        self.glob_views = nn.Sequential(
             nn.Dropout(dropout),
-            nn.Linear(dim * 2, dim // 2),
+            nn.Linear(dim, dim // 2),
             nn.GELU(),
             nn.Dropout(dropout),
-            nn.Linear(dim // 2, dim),
+            nn.Linear(dim // 2, p_glob * dim),
         )
-        nn.init.zeros_(self.fuse_mlp[-1].weight)
-        nn.init.zeros_(self.fuse_mlp[-1].bias)
-        self.pos_emb = nn.Parameter(torch.zeros(1, CLIP_TOKENS, dim))
+        nn.init.zeros_(self.glob_views[-1].weight)
+        nn.init.zeros_(self.glob_views[-1].bias)
+
+        self.patch_norm = nn.LayerNorm(dim)
+        self.patch_proj = nn.Sequential(nn.Dropout(dropout), nn.Linear(dim, dim))
+        nn.init.zeros_(self.patch_proj[-1].weight)
+        nn.init.zeros_(self.patch_proj[-1].bias)
+        self.patch_saa = SAA(dim, q_patch, dropout=dropout)
+
+        self.val_norm = nn.LayerNorm(dim)
+        self.val_proj = nn.Sequential(nn.Dropout(dropout), nn.Linear(dim, dim))
+        nn.init.zeros_(self.val_proj[-1].weight)
+        nn.init.zeros_(self.val_proj[-1].bias)
+        self.val_saa = SAA(dim, q_val, dropout=dropout)
+
+        self.val_mix_logit = nn.Parameter(torch.tensor(0.0))  # 0.5 cpatch + 0.5 cvalue for 256-grid
 
     def _jitter(self, x):
         if self.training and self.feat_noise > 0.0:
-            # Scale by 1/sqrt(D) so `feat_noise` equals the expected L2 spherical perturbation norm.
+            # Dimension-invariant spherical Gaussian perturbation: expected L2 norm == feat_noise.
             scale = self.feat_noise / math.sqrt(x.shape[-1])
-            noise = torch.randn_like(x) * scale
-            return F.normalize(x.float() + noise.float(), dim=-1).to(x.dtype)
+            return F.normalize(x.float() + torch.randn_like(x).float() * scale, dim=-1).to(x.dtype)
         return x
 
-    def _keep_mask(self, b, n_tok, device):
-        keep = torch.ones(b, n_tok, dtype=torch.bool, device=device)
-        if self.training and self.patch_drop > 0.0:
-            keep = torch.rand(b, n_tok, device=device) >= self.patch_drop
-            empty = ~keep.any(dim=-1)
-            if empty.any():
-                keep[empty, 0] = True
+    def _patch_keep_mask(self, b, n_tok, device):
+        if not self.training or self.patch_drop <= 0.0:
+            return torch.ones(b, n_tok, dtype=torch.bool, device=device)
+        keep = torch.rand(b, n_tok, device=device) >= self.patch_drop
+        empty = ~keep.any(dim=-1)
+        if empty.any():
+            keep[empty, 0] = True
         return keep
 
-    def forward(self, clip_global, clip_patch, clip_value):
+    def forward(self, clip_global, clip_patch, clip_value, return_spatial=False):
         b, n_tok, _ = clip_patch.shape
         g = self._jitter(clip_global)
         p = self._jitter(clip_patch)
         v = self._jitter(clip_value)
+        keep_mask = self._patch_keep_mask(b, n_tok, p.device)
+        saa_mask = keep_mask if (self.training and self.patch_drop > 0.0) else None
+
+        g_delta = self.glob_views(self.glob_norm(g)).view(b, self.p_glob, self.dim)
+        f_glob = F.normalize(g.unsqueeze(1) + 0.25 * torch.tanh(g_delta), dim=-1)
+
+        p_in = F.normalize(p + 0.25 * torch.tanh(self.patch_proj(self.patch_norm(p))), dim=-1)
+        f_patch = F.normalize(self.patch_saa(p_in, valid_mask=saa_mask), dim=-1)
+
+        v_in = F.normalize(v + 0.25 * torch.tanh(self.val_proj(self.val_norm(v))), dim=-1)
+        f_val = F.normalize(self.val_saa(v_in, valid_mask=saa_mask), dim=-1)
+
+        f_vis = torch.cat([f_glob, f_patch, f_val], dim=1)  # [B, 12, D]
+        if not return_spatial:
+            return f_vis, g
 
         mix = torch.sigmoid(self.val_mix_logit).to(p.dtype)
-        base = (1.0 - mix) * p + mix * v
-        delta = 0.25 * torch.tanh(self.fuse_mlp(self.fuse_norm(torch.cat([p, v], dim=-1))))
-        patches = F.normalize(base + delta, dim=-1) + self.pos_emb.to(p.dtype)
-
-        tokens = torch.cat([g.unsqueeze(1), patches], dim=1)  # [B, 257, D]
-        patch_keep = self._keep_mask(b, n_tok, p.device)
-        cls_keep = torch.ones(b, 1, dtype=torch.bool, device=p.device)
-        vis_mask = torch.cat([cls_keep, patch_keep], dim=1)   # [B, 257]
-        return tokens, vis_mask, g
+        spatial_256 = F.normalize((1.0 - mix) * p_in + mix * v_in, dim=-1)
+        return f_vis, g, spatial_256, keep_mask
 
 
-class GeoPMA(nn.Module):
-    """Geometry-preserving multi-head attention pooling (no random V/O scrambling at step 0)."""
+class TextGuidedPatchReader(nn.Module):
+    """Zero-initialised 256-patch Cross-Attention residual driven by text-conditioned prototypes."""
 
-    def __init__(self, dim=CLIP_DIM, num_seeds=4, num_heads=8, dropout=0.4):
+    def __init__(self, dim=CLIP_DIM, num_heads=8, dropout=0.4):
         super().__init__()
-        if dim % num_heads != 0:
-            raise ValueError(f"dim={dim} must be divisible by num_heads={num_heads}.")
-        self.dim = dim
-        self.num_seeds = num_seeds
-        self.num_heads = num_heads
-        self.head_dim = dim // num_heads
-
-        self.seeds = nn.Parameter(torch.randn(1, num_seeds, dim) * 0.02)
-        self.cond_norm = nn.LayerNorm(dim)
-        self.cond_proj = nn.Sequential(
-            nn.Dropout(dropout),
-            nn.Linear(dim, dim // 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(dim // 2, num_seeds * dim),
-        )
-        nn.init.zeros_(self.cond_proj[-1].weight)
-        nn.init.zeros_(self.cond_proj[-1].bias)
-
         self.ln_q = nn.LayerNorm(dim)
-        self.ln_k = nn.LayerNorm(dim)
-        self.q_proj = nn.Linear(dim, dim, bias=False)
-        self.k_proj = nn.Linear(dim, dim, bias=False)
-        self.attn_drop = nn.Dropout(dropout)
+        self.ln_kv = nn.LayerNorm(dim)
+        self.pos_emb = nn.Parameter(torch.zeros(1, CLIP_TOKENS, dim))
+        self.attn = nn.MultiheadAttention(dim, num_heads=num_heads, dropout=dropout, batch_first=True)
+        nn.init.zeros_(self.attn.out_proj.weight)
+        nn.init.zeros_(self.attn.out_proj.bias)
+        self.drop = nn.Dropout(dropout)
 
-        self.out_norm = nn.LayerNorm(dim)
-        self.out_mlp = nn.Sequential(
-            nn.Dropout(dropout),
-            nn.Linear(dim, dim // 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(dim // 2, dim),
-        )
-        nn.init.zeros_(self.out_mlp[-1].weight)
-        nn.init.zeros_(self.out_mlp[-1].bias)
-
-    def forward(self, tokens, vis_mask, cond_vec):
-        # tokens: [B, L, D]; vis_mask: bool [B, L]; cond_vec: [B, D]
-        b, L, d = tokens.shape
-        cond = self.cond_proj(self.cond_norm(cond_vec)).view(b, self.num_seeds, d)
-        q_in = self.seeds.expand(b, -1, -1) + 0.25 * torch.tanh(cond)
-
-        q = self.q_proj(self.ln_q(q_in)).view(b, self.num_seeds, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(self.ln_k(tokens)).view(b, L, self.num_heads, self.head_dim).transpose(1, 2)
-        v = tokens.view(b, L, self.num_heads, self.head_dim).transpose(1, 2)
-
-        logits = torch.matmul(q.float(), k.float().transpose(-2, -1)) / math.sqrt(self.head_dim)
-        logits = logits.masked_fill(~vis_mask[:, None, None, :], -1e4)
-        attn = self.attn_drop(torch.softmax(logits, dim=-1)).to(tokens.dtype)
-        pooled = torch.matmul(attn, v).transpose(1, 2).reshape(b, self.num_seeds, d)
-
-        delta = 0.25 * torch.tanh(self.out_mlp(self.out_norm(pooled)))
-        slots = F.normalize(pooled + delta, dim=-1)  # [B, M, D]
-        return slots
+    def forward(self, f_ref_ctx, f_mod, spatial_256, patch_mask):
+        # Queries (12 prototypes combining reference context + edit text) attend to all 256 patches.
+        q = self.ln_q(f_ref_ctx + f_mod)
+        kv = self.ln_kv(spatial_256 + self.pos_emb.to(spatial_256.dtype))
+        ctx, _ = self.attn(q, kv, kv, key_padding_mask=~patch_mask, need_weights=False)
+        return F.normalize(f_ref_ctx + self.drop(ctx), dim=-1)
 
 
-class PatchCrossAttnComposer(nn.Module):
-    """Symmetric 257-patch Cross-Attention + GeoPMA composer with unchained query gate."""
+class SymmetricComposerV21(nn.Module):
+    """V2.0 SymmetricComposer + TextGuidedPatchReader + decoupled safe Query/Gallery skips."""
 
-    def __init__(self, dim=CLIP_DIM, num_heads=8, num_seeds=4, dropout=0.4):
+    def __init__(self, dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=0.5):
         super().__init__()
         self.dim = dim
-        self.null_text = nn.Parameter(torch.randn(1, 1, dim) * 0.02)
+        self.num_proto = num_proto
 
-        self.ln_vis = nn.LayerNorm(dim)
-        self.ln_txt = nn.LayerNorm(dim)
+        self.xattn_q_norm = nn.LayerNorm(dim)
+        self.xattn_kv_norm = nn.LayerNorm(dim)
         self.xattn = nn.MultiheadAttention(dim, num_heads=num_heads, dropout=dropout, batch_first=True)
         nn.init.zeros_(self.xattn.out_proj.weight)
         nn.init.zeros_(self.xattn.out_proj.bias)
         self.xattn_drop = nn.Dropout(dropout)
 
-        self.ln_ffn = nn.LayerNorm(dim)
-        self.ffn = nn.Sequential(
-            nn.Linear(dim, dim * 2),
+        self.patch_reader = TextGuidedPatchReader(dim=dim, num_heads=num_heads, dropout=dropout)
+
+        self.compose_saa1 = SAA(dim, num_proto * 2, dropout=dropout)
+        self.compose_drop = nn.Dropout(dropout)
+        self.compose_saa2 = SAA(dim, num_proto, dropout=dropout)
+
+        self.remain_gate = nn.Sequential(
+            nn.LayerNorm(dim * 2),
+            nn.Linear(dim * 2, dim),
             nn.GELU(),
             nn.Dropout(dropout),
-            nn.Linear(dim * 2, dim),
+            nn.Linear(dim, 1),
+            nn.Sigmoid(),
         )
-        nn.init.zeros_(self.ffn[-1].weight)
-        nn.init.zeros_(self.ffn[-1].bias)
-        self.ffn_drop = nn.Dropout(dropout)
 
-        self.pma = GeoPMA(dim=dim, num_seeds=num_seeds, num_heads=num_heads, dropout=dropout)
-
-        # Unchained dynamic query gate: predicts (w_ref, w_txt) in (0, 1)^2 per query.
-        self.query_gate = nn.Sequential(
+        # Gallery skip stays anchored (matching V2.0 gal_cos ~ 0.85).
+        self.skip_gal_logit = nn.Parameter(torch.tensor(0.0))  # 1.2 in [0.6, 1.8]
+        # Query skip is decoupled and per-query adaptive, safely lower-bounded at 0.40 so the
+        # reference visual identity can NEVER collapse while still allowing big comparative edits.
+        self.q_skip_gate = nn.Sequential(
             nn.LayerNorm(dim * 2),
             nn.Dropout(dropout),
             nn.Linear(dim * 2, dim // 4),
             nn.GELU(),
             nn.Dropout(dropout),
-            nn.Linear(dim // 4, 2),
+            nn.Linear(dim // 4, 1),
         )
-        nn.init.zeros_(self.query_gate[-1].weight)
-        nn.init.zeros_(self.query_gate[-1].bias)  # starts symmetrically at w_r=0.5, w_t=0.5
-
-        self.q_pool_logit = nn.Parameter(torch.tensor(0.0))   # maps to ~0.8 in [0.1, 1.5]
-        self.g_pool_logit = nn.Parameter(torch.tensor(-2.0))  # gentle step-0 gallery residual (~0.27 in [0.1, 1.5])
-        self.skip_gal_logit = nn.Parameter(torch.tensor(0.0))  # maps to 1.2 in [0.6, 1.8]
-
-    @property
-    def q_pool_scale(self):
-        return 0.1 + 1.4 * torch.sigmoid(self.q_pool_logit)
-
-    @property
-    def g_pool_scale(self):
-        return 0.1 + 1.4 * torch.sigmoid(self.g_pool_logit)
+        nn.init.zeros_(self.q_skip_gate[-1].weight)
+        nn.init.zeros_(self.q_skip_gate[-1].bias)  # starts at 0.80 in [0.40, 1.20]
 
     @property
     def skip_gal(self):
         return 0.6 + 1.2 * torch.sigmoid(self.skip_gal_logit)
 
-    def _interact(self, vis_tokens, txt_tokens, txt_mask):
-        ctx, _ = self.xattn(
-            self.ln_vis(vis_tokens),
-            self.ln_txt(txt_tokens),
-            self.ln_txt(txt_tokens),
-            key_padding_mask=(~txt_mask if txt_mask is not None else None),
-            need_weights=False,
-        )
-        h = vis_tokens + self.xattn_drop(ctx)
-        h = h + self.ffn_drop(self.ffn(self.ln_ffn(h)))
-        return h
+    def _compose_saa(self, pair_tokens):
+        h = torch.tanh(self.compose_saa1(pair_tokens))
+        return self.compose_saa2(self.compose_drop(h))
 
-    def compose_query(self, vis_tokens, vis_mask, ref_global, text_words, text_mask, text_eos):
-        h = self._interact(vis_tokens, text_words, text_mask)
-        slots = self.pma(h, vis_mask, text_eos)
-        pooled = F.normalize(slots.mean(dim=1), dim=-1)
+    def compose_query(self, f_ref, ref_global, spatial_256, patch_mask,
+                      f_mod, text_words, text_mask, text_eos):
+        q_in = self.xattn_q_norm(f_ref)
+        kv_in = self.xattn_kv_norm(text_words)
+        ctx, _ = self.xattn(q_in, kv_in, kv_in, key_padding_mask=~text_mask, need_weights=False)
+        f_ref_ctx = F.normalize(f_ref + self.xattn_drop(ctx), dim=-1)
 
-        gates = torch.sigmoid(self.query_gate(torch.cat([ref_global, text_eos], dim=-1)))
-        w_r, w_t = gates[:, 0:1], gates[:, 1:2]
-        q_vec = F.normalize(self.q_pool_scale * pooled + w_r * ref_global + w_t * text_eos, dim=-1)
-        return q_vec, slots, w_r, w_t
+        # Text-guided 256-patch spatial refinement (zero-init residual -> step-0 exact V2.0).
+        f_ref_ctx = self.patch_reader(f_ref_ctx, f_mod, spatial_256, patch_mask)
 
-    def encode_gallery(self, vis_tokens, vis_mask, tgt_global):
-        b = vis_tokens.shape[0]
-        null_seq = self.null_text.expand(b, -1, -1).to(vis_tokens.dtype)
-        null_vec = null_seq.squeeze(1)
-        h = self._interact(vis_tokens, null_seq, txt_mask=None)
-        slots = self.pma(h, vis_mask, null_vec)
-        pooled = F.normalize(slots.mean(dim=1), dim=-1)
-        v_vec = F.normalize(self.g_pool_scale * pooled + self.skip_gal * tgt_global, dim=-1)
-        return v_vec, slots
+        cup = self._compose_saa(torch.cat([f_ref_ctx, f_mod], dim=1))
+        w_r = self.remain_gate(torch.cat([cup, f_ref_ctx], dim=-1))
+        w_m = self.remain_gate(torch.cat([cup, f_mod], dim=-1))
+        fused_proto = w_r * f_ref_ctx + w_m * f_mod
+
+        q_skip = 0.4 + 0.8 * torch.sigmoid(self.q_skip_gate(torch.cat([ref_global, text_eos], dim=-1)))
+        vec = F.normalize(fused_proto.mean(dim=1) + q_skip * ref_global, dim=-1)
+        return vec, fused_proto, q_skip
+
+    def encode_gallery(self, f_tgt, tgt_global):
+        cup = self._compose_saa(torch.cat([f_tgt, f_tgt], dim=1))
+        w_t = self.remain_gate(torch.cat([cup, f_tgt], dim=-1))
+        tgt_proto = w_t * f_tgt
+        vec = F.normalize(tgt_proto.mean(dim=1) + self.skip_gal * tgt_global, dim=-1)
+        return vec, tgt_proto
 
 
-class ComplementDinoReader(nn.Module):
-    """Text-complement DINOv3 visual preservation reader using spatially aligned (umode_c, umode_d).
+class ComplementDinoSpaceHead(nn.Module):
+    """Decoupled DINOv3-ViT-L/16 preservation & cross-modal prediction space (zero CLIP drift).
 
-    `umode_c` (CLIP value space) and `umode_d` (DINOv3 space) share the exact same top-12 spatial
-    eigenvectors E. On the query side, CLIP text-to-umode_c similarity locates edit-targeted modes;
-    the spatial complement weights softmax(-a_k / tau) then read preserved details from `umode_d`
-    and inject them through a zero-initialised, norm-bounded residual (alpha <= alpha_max).
+    Lives natively in the 336px DINOv3 hypersphere:
+      * Query: reads text-complement preserved DINOv3 modes via unsigned |cos(umode_c, text_words)|
+        weighted by raw spatial mode energy log||u_d||, then applies a zero-init cross-modal edit
+        residual conditioned on (d_cls, d_keep, text_eos) -> q_d [B, D].
+      * Gallery: static DINOv3 target embedding v_d [B, D] combining d_cls and energy-weighted
+        umode_d (text-independent, computed once offline).
+      * Adaptive fusion weight beta(q) in [0, beta_max] predicted from text_eos.
     """
 
-    def __init__(self, dim=CLIP_DIM, dropout=0.4, alpha_max=0.15, feat_noise=0.1):
+    def __init__(self, dim=CLIP_DIM, dropout=0.5, beta_max=0.25, feat_noise=0.25):
         super().__init__()
-        self.alpha_max = float(alpha_max)
+        self.beta_max = float(beta_max)
         self.feat_noise = float(feat_noise)
-        self.tau_logit = nn.Parameter(torch.tensor(0.0))      # maps to ~0.27 in [0.05, 0.5]
-        self.cls_mix_logit = nn.Parameter(torch.tensor(0.0))  # maps to 0.5 in [0.0, 1.0]
-        self.alpha_logit = nn.Parameter(torch.tensor(-1.0))
+        self.tau_logit = nn.Parameter(torch.tensor(0.0))      # ~0.27 in [0.05, 0.50]
 
-        self.norm_c = nn.LayerNorm(dim)
-        self.norm_d = nn.LayerNorm(dim)
-        self.proj = nn.Sequential(
+        self.q_mlp = nn.Sequential(
+            nn.LayerNorm(dim * 3),
+            nn.Dropout(dropout),
+            nn.Linear(dim * 3, dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim, dim),
+        )
+        nn.init.zeros_(self.q_mlp[-1].weight)
+        nn.init.zeros_(self.q_mlp[-1].bias)
+
+        self.g_mlp = nn.Sequential(
+            nn.LayerNorm(dim * 2),
             nn.Dropout(dropout),
             nn.Linear(dim * 2, dim // 2),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(dim // 2, dim),
         )
-        nn.init.zeros_(self.proj[-1].weight)
-        nn.init.zeros_(self.proj[-1].bias)
+        nn.init.zeros_(self.g_mlp[-1].weight)
+        nn.init.zeros_(self.g_mlp[-1].bias)
 
-    @property
-    def alpha(self):
-        return self.alpha_max * torch.sigmoid(self.alpha_logit)
+        self.beta_gate = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.Linear(dim, dim // 4),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim // 4, 1),
+        )
+        nn.init.zeros_(self.beta_gate[-1].weight)
+        nn.init.constant_(self.beta_gate[-1].bias, -0.5)  # starts gently around 0.38 * beta_max (~0.095)
+
+        self.dino_scale = nn.Parameter(torch.tensor(math.log(14.0)))
 
     @property
     def tau_keep(self):
         return 0.05 + 0.45 * torch.sigmoid(self.tau_logit)
+
+    @property
+    def scale(self):
+        return self.dino_scale.exp().clamp(6.0, 22.0)
+
+    def beta(self, text_eos):
+        return self.beta_max * torch.sigmoid(self.beta_gate(text_eos))  # [B, 1]
 
     def _jitter(self, x):
         unit = F.normalize(x.float(), dim=-1)
@@ -292,23 +321,13 @@ class ComplementDinoReader(nn.Module):
             return F.normalize(unit + torch.randn_like(unit) * scale, dim=-1)
         return unit
 
-    def _apply_residual(self, base_vec, dino_vec):
-        joint = torch.cat([
-            self.norm_c(base_vec),
-            self.norm_d(dino_vec.to(base_vec.dtype)),
-        ], dim=-1)
-        delta = torch.tanh(self.proj(joint))
-        return F.normalize(base_vec + self.alpha * delta, dim=-1)
+    def encode_query(self, umode_c, umode_d, dino_cls, text_words, text_mask, text_eos):
+        log_e = umode_d.float().norm(dim=-1).clamp_min(1e-6).log()
+        u_c = self._jitter(umode_c)
+        u_d = self._jitter(umode_d)
+        d_cls = self._jitter(dino_cls)
+        w_t = F.normalize(text_words.float(), dim=-1)
 
-    def forward_query(self, q_pre, umode_c, umode_d, dino_cls, text_words, text_mask):
-        # Compute spatial energy prior from raw DINOv3 mode norms before unit-normalising.
-        log_e = umode_d.float().norm(dim=-1).clamp_min(1e-6).log()  # [B, 12]
-        u_c = self._jitter(umode_c)        # [B, 12, D]
-        u_d = self._jitter(umode_d)        # [B, 12, D]
-        d_cls = self._jitter(dino_cls)     # [B, D]
-        w_t = F.normalize(text_words.float(), dim=-1)  # [B, T, D]
-
-        # Exclude BOS (0) and EOS (last valid token) when measuring word-mode alignment.
         b = u_c.shape[0]
         valid = text_mask.clone()
         valid[:, 0] = False
@@ -318,65 +337,69 @@ class ComplementDinoReader(nn.Module):
         if empty.any():
             valid[empty] = text_mask[empty]
 
-        # Use unsigned |cos| so both positive and negative poles of spatial eigenvectors e_k
-        # (k >= 1) are recognised as edit-targeted and suppressed in the preserved complement.
         sim_abs = torch.einsum("bkd,btd->bkt", u_c, w_t).abs()
         sim_abs = sim_abs.masked_fill(~valid.unsqueeze(1), -1.0)
-        edit_aff = sim_abs.max(dim=-1).values                                           # [B, 12]
-        keep_w = torch.softmax(log_e - edit_aff / self.tau_keep.float(), dim=-1)        # [B, 12]
+        edit_aff = sim_abs.max(dim=-1).values
+        keep_w = torch.softmax(log_e - edit_aff / self.tau_keep.float(), dim=-1)
 
-        cls_mix = torch.sigmoid(self.cls_mix_logit).float()
-        d_keep = F.normalize(torch.einsum("bk,bkd->bd", keep_w, u_d) + cls_mix * d_cls, dim=-1)
-        return self._apply_residual(q_pre, d_keep)
+        d_keep = F.normalize(torch.einsum("bk,bkd->bd", keep_w, u_d), dim=-1)
+        joint = torch.cat([d_cls, d_keep, text_eos.float()], dim=-1).to(text_eos.dtype)
+        delta = self.q_mlp(joint).float()
+        q_d = F.normalize(d_cls + 0.5 * d_keep + delta, dim=-1)
+        return q_d
 
-    def forward_gallery(self, v_pre, umode_d, dino_cls):
-        log_e = umode_d.float().norm(dim=-1).clamp_min(1e-6).log()  # [B, 12]
-        gal_w = torch.softmax(log_e, dim=-1)                        # [B, 12]
+    def encode_gallery(self, umode_d, dino_cls):
+        log_e = umode_d.float().norm(dim=-1).clamp_min(1e-6).log()
+        gal_w = torch.softmax(log_e, dim=-1)
         u_d = self._jitter(umode_d)
         d_cls = self._jitter(dino_cls)
-        cls_mix = torch.sigmoid(self.cls_mix_logit).float()
-        d_gal = F.normalize(torch.einsum("bk,bkd->bd", gal_w, u_d) + cls_mix * d_cls, dim=-1)
-        return self._apply_residual(v_pre, d_gal)
+        d_mode = F.normalize(torch.einsum("bk,bkd->bd", gal_w, u_d), dim=-1)
+        joint = torch.cat([d_cls, d_mode], dim=-1).to(dino_cls.dtype)
+        delta = 0.5 * self.g_mlp(joint).float()
+        return F.normalize(d_cls + 0.5 * d_mode + delta, dim=-1)
 
 
 class CIRModelV21(nn.Module):
-    """Full CIR V2.1 model (DDP-safe, zero unused parameters, clean per-variant instantiation)."""
+    """Full V2.0-anchored Decoupled Dual-Space CIR V2.1 model (DDP-safe, zero unused params)."""
 
     def __init__(self, clip_tower, variant="v21_base", dropout=0.5,
-                 patch_drop=0.4, feat_noise=0.1, label_smoothing=0.05,
+                 patch_drop=0.4, feat_noise=0.25, label_smoothing=0.05,
                  kl_temp=0.1, kl_weight=1.0, dino_kl_weight=0.35,
-                 dino_alpha_max=0.15, hub_gamma_max=0.15, ref_margin=0.05):
+                 dino_alpha_max=0.25, hub_gamma_max=0.18, ref_margin=0.0,
+                 dino_aux_weight=0.3):
         super().__init__()
         if variant not in VARIANT_CONFIG_V21:
             raise ValueError(f"Unknown V2.1 variant {variant!r}; choose from {sorted(VARIANT_CONFIG_V21)}.")
         self.variant = variant
         raw_flags = VARIANT_CONFIG_V21[variant]
-        # Expose unified flag interface expected by train_v2.py and eval_v2.py.
         self.flags = {
             "dual_kl": raw_flags["dual_kl"],
-            "dino_proto": raw_flags["dino_comp"],   # triggers umode_d loading
-            "dino_comp": raw_flags["dino_comp"],    # triggers umode_c + umode_d loading
-            "hub_phi": raw_flags["pperp"],          # triggers static hub loading
+            "dino_proto": raw_flags["dino_comp"],
+            "dino_comp": raw_flags["dino_comp"],
+            "dino_space": raw_flags["dino_comp"],
+            "hub_phi": raw_flags["pperp"],
             "pperp": raw_flags["pperp"],
         }
         self.label_smoothing = float(label_smoothing)
         self.kl_temp = float(kl_temp)
         self.kl_weight = float(kl_weight)
         self.dino_kl_weight = float(dino_kl_weight) if raw_flags["dual_kl"] else 0.0
+        self.dino_aux_weight = float(dino_aux_weight) if raw_flags["dino_comp"] else 0.0
         self.ref_margin = float(ref_margin)
 
         self.clip = clip_tower
         self.clip.set_text_trainable(True)
 
-        self.tokens = DualGrainTokenBuilder(
-            dim=CLIP_DIM, patch_drop=patch_drop, feat_noise=feat_noise, dropout=dropout,
+        self.visual = DualGrainVisualEncoder(
+            dim=CLIP_DIM, p_glob=4, q_patch=4, q_val=4, dropout=dropout,
+            patch_drop=patch_drop, feat_noise=feat_noise,
         )
-        self.composer = PatchCrossAttnComposer(
-            dim=CLIP_DIM, num_heads=8, num_seeds=4, dropout=dropout,
-        )
-        self.dino_reader = (
-            ComplementDinoReader(
-                dim=CLIP_DIM, dropout=dropout, alpha_max=dino_alpha_max, feat_noise=feat_noise,
+        self.text_enc = TextPrototypeEncoder(dim=CLIP_DIM, p_glob=4, q_word=8, dropout=dropout)
+        self.composer = SymmetricComposerV21(dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=dropout)
+
+        self.dino_head = (
+            ComplementDinoSpaceHead(
+                dim=CLIP_DIM, dropout=dropout, beta_max=dino_alpha_max, feat_noise=feat_noise,
             )
             if raw_flags["dino_comp"] else None
         )
@@ -385,74 +408,97 @@ class CIRModelV21(nn.Module):
             if raw_flags["pperp"] else None
         )
 
-        # Sharp CLIP retrieval temperature (init=18.0, dedicated 10x LR & weight_decay=0.0).
-        self.logit_scale = nn.Parameter(torch.tensor(math.log(18.0)))
+        # Calm retrieval temperature matching ConText-CIR (1/0.07 = 14.3), clamped <= 20.0.
+        self.logit_scale = nn.Parameter(torch.tensor(math.log(14.0)))
 
     @property
     def scale(self):
-        return self.logit_scale.exp().clamp(5.0, 40.0)
+        return self.logit_scale.exp().clamp(8.0, 20.0)
 
     def parameter_groups(self, text_lr, head_lr, weight_decay):
-        """Three clean param groups: CLIP text (low LR), logit_scale (10x LR, wd=0), head."""
+        """Three param groups: CLIP text (low LR), scales (2x head_lr, wd=0), head."""
         text_params = [p for p in self.clip.text_parameters if p.requires_grad]
         text_ids = {id(p) for p in text_params}
-        scale_id = id(self.logit_scale)
+        scale_params = [self.logit_scale]
+        if self.dino_head is not None:
+            scale_params.append(self.dino_head.dino_scale)
+        scale_ids = {id(p) for p in scale_params}
         head_params = [
             p for p in self.parameters()
-            if p.requires_grad and id(p) not in text_ids and id(p) != scale_id
+            if p.requires_grad and id(p) not in text_ids and id(p) not in scale_ids
         ]
         return [
             {"params": text_params, "lr": text_lr, "weight_decay": weight_decay, "name": "clip_text"},
             {"params": head_params, "lr": head_lr, "weight_decay": weight_decay, "name": "head"},
-            {"params": [self.logit_scale], "lr": head_lr * 10.0, "weight_decay": 0.0, "name": "logit_scale"},
+            {"params": scale_params, "lr": head_lr * 2.0, "weight_decay": 0.0, "name": "logit_scale"},
         ]
 
     def encode_gallery_batch(self, clip_global, clip_patch, clip_value,
-                             dino_cls=None, dino_modes=None, clip_modes=None):
-        vis_tok, vis_mask, g = self.tokens(clip_global, clip_patch, clip_value)
-        v_vec, slots = self.composer.encode_gallery(vis_tok, vis_mask, g)
-        if self.dino_reader is not None:
+                             dino_cls=None, dino_modes=None):
+        f_vis, g = self.visual(clip_global, clip_patch, clip_value, return_spatial=False)
+        v_c, slots = self.composer.encode_gallery(f_vis, g)
+        if self.dino_head is not None:
             if dino_cls is None or dino_modes is None:
                 raise ValueError("dino_comp requires dino_cls and dino_modes for gallery encoding.")
-            v_vec = self.dino_reader.forward_gallery(v_vec, dino_modes, dino_cls)
-        return v_vec, slots
+            v_d = self.dino_head.encode_gallery(dino_modes, dino_cls)
+            return (v_c, v_d), slots
+        return v_c, slots
 
     def encode_query_batch(self, captions, ref_global, ref_patch, ref_value,
                            ref_dino_cls=None, ref_dino_modes=None, ref_clip_modes=None):
         device = ref_global.device
         text_words, text_mask, text_eos = self.clip.encode_text(captions, device)
-        vis_tok, vis_mask, g = self.tokens(ref_global, ref_patch, ref_value)
-        q_vec, _, _, _ = self.composer.compose_query(
-            vis_tok, vis_mask, g, text_words, text_mask, text_eos,
+        f_ref, g, spatial_256, patch_mask = self.visual(
+            ref_global, ref_patch, ref_value, return_spatial=True,
         )
-        if self.dino_reader is not None:
+        f_mod = self.text_enc(text_eos, text_words, text_mask)
+        q_c, _, _ = self.composer.compose_query(
+            f_ref, g, spatial_256, patch_mask, f_mod, text_words, text_mask, text_eos,
+        )
+
+        aux = {}
+        if self.dino_head is not None:
             if ref_clip_modes is None or ref_dino_modes is None or ref_dino_cls is None:
                 raise ValueError("dino_comp requires ref_clip_modes, ref_dino_modes, and ref_dino_cls.")
-            q_vec = self.dino_reader.forward_query(
-                q_vec, ref_clip_modes, ref_dino_modes, ref_dino_cls, text_words, text_mask,
+            aux["q_d"] = self.dino_head.encode_query(
+                ref_clip_modes, ref_dino_modes, ref_dino_cls, text_words, text_mask, text_eos,
             )
-        gamma = self.hub_scorer.gamma(text_eos) if self.hub_scorer is not None else None
-        return q_vec, gamma
-
-    def score_queries(self, q_vec, gal_vec, gamma=None, ref_hub=None, gal_hub=None,
-                      ref_rows=None, gal_rows=None):
-        """Compute [B, M] retrieval scores with optional bug-fixed P_perp (zeroed on self-ref)."""
-        sim = q_vec.float() @ gal_vec.float().t()
+            aux["beta"] = self.dino_head.beta(text_eos)
         if self.hub_scorer is not None:
-            if gamma is None or ref_hub is None or gal_hub is None:
-                raise ValueError("v21_ours requires gamma, ref_hub, and gal_hub for scoring.")
+            aux["gamma"] = self.hub_scorer.gamma(text_eos)
+        return q_c, (aux if aux else None)
+
+    def score_queries(self, q_vec, gal_vec, aux=None, ref_hub=None, gal_hub=None,
+                      ref_rows=None, gal_rows=None, gal_dino=None):
+        """Factorized Dual-Space retrieval score: S_clip + beta*S_dino + gamma*P_perp."""
+        sim = q_vec.float() @ gal_vec.float().t()
+        self_mask = None
+        if ref_rows is not None and gal_rows is not None:
+            r_t = torch.as_tensor(ref_rows, device=sim.device).unsqueeze(1)
+            g_t = torch.as_tensor(gal_rows, device=sim.device).unsqueeze(0)
+            self_mask = (r_t == g_t)
+
+        if self.dino_head is not None:
+            if aux is None or "q_d" not in aux or "beta" not in aux or gal_dino is None:
+                raise ValueError("dino_comp requires aux['q_d'], aux['beta'], and gal_dino for scoring.")
+            s_dino = aux["q_d"].float() @ gal_dino.float().t()
+            if self_mask is not None:
+                s_dino = s_dino.masked_fill(self_mask, 0.0)
+            sim = sim + aux["beta"].float() * s_dino
+
+        if self.hub_scorer is not None:
+            if aux is None or "gamma" not in aux or ref_hub is None or gal_hub is None:
+                raise ValueError("v21_ours requires aux['gamma'], ref_hub, and gal_hub for scoring.")
             p_perp = orthogonal_complement_cosine(ref_hub, gal_hub)
-            if ref_rows is not None and gal_rows is not None:
-                r_t = torch.as_tensor(ref_rows, device=sim.device).unsqueeze(1)
-                g_t = torch.as_tensor(gal_rows, device=sim.device).unsqueeze(0)
-                p_perp = p_perp.masked_fill(r_t == g_t, 0.0)
-            sim = sim + gamma.float() * p_perp
+            if self_mask is not None:
+                p_perp = p_perp.masked_fill(self_mask, 0.0)
+            sim = sim + aux["gamma"].float() * p_perp
         return sim
 
-    def _soft_kl_loss(self, q_vec, v_tgt, tgt_slots, tgt_dino_cls):
-        """Multi-slot target-to-query soft relational distillation (CLIP or Dual-Space)."""
-        slot_flat = F.normalize(F.normalize(tgt_slots.float(), dim=-1).flatten(1), dim=-1)
-        sim_clip_tt = slot_flat @ slot_flat.t()
+    def _soft_kl_loss(self, q_vec, v_tgt, tgt_proto, tgt_dino_cls):
+        """Target-to-query soft relational distillation (CLIP multi-prototype or Dual-Space)."""
+        proto_flat = F.normalize(F.normalize(tgt_proto.float(), dim=-1).flatten(1), dim=-1)
+        sim_clip_tt = proto_flat @ proto_flat.t()
         if self.flags["dual_kl"]:
             if tgt_dino_cls is None:
                 raise ValueError("dual_kl requires tgt_dino_cls.")
@@ -468,72 +514,108 @@ class CIRModelV21(nn.Module):
         return F.kl_div(log_p_qt, p_tt, reduction="batchmean")
 
     def forward(self, batch):
-        """Training forward pass returning total loss and diagnostic scalars."""
+        """Training forward pass with bidirectional [targets|refs] InfoNCE + decoupled Space-2."""
         device = batch["ref_global"].device
         b = batch["ref_global"].shape[0]
+        labels = torch.arange(b, device=device)
+        eye = torch.eye(b, dtype=torch.bool, device=device)
+
+        tgt_rows = batch["tgt_row"]
+        ref_rows = batch["ref_row"]
+        dup_t = (tgt_rows.unsqueeze(1) == tgt_rows.unsqueeze(0)) & (~eye)
+        # Never treat a reference column that equals query i's ground-truth target as negative.
+        dup_r = (tgt_rows.unsqueeze(1) == ref_rows.unsqueeze(0))
+        valid_q2c = torch.cat([~dup_t, ~dup_r], dim=1)
+        valid_t2q = ~dup_t.t()
+
         text_words, text_mask, text_eos = self.clip.encode_text(batch["captions"], device)
 
-        r_tok, r_mask, r_g = self.tokens(batch["ref_global"], batch["ref_patch"], batch["ref_value"])
-        t_tok, t_mask, t_g = self.tokens(batch["tgt_global"], batch["tgt_patch"], batch["tgt_value"])
+        f_ref, r_g, r_sp256, r_pmask = self.visual(
+            batch["ref_global"], batch["ref_patch"], batch["ref_value"], return_spatial=True,
+        )
+        f_tgt, t_g = self.visual(
+            batch["tgt_global"], batch["tgt_patch"], batch["tgt_value"], return_spatial=False,
+        )
+        f_mod = self.text_enc(text_eos, text_words, text_mask)
 
-        q_vec, _, w_r, w_t = self.composer.compose_query(r_tok, r_mask, r_g, text_words, text_mask, text_eos)
-        v_tgt, tgt_slots = self.composer.encode_gallery(t_tok, t_mask, t_g)
-        v_ref, _ = self.composer.encode_gallery(r_tok, r_mask, r_g)
+        q_c, _, q_skip = self.composer.compose_query(
+            f_ref, r_g, r_sp256, r_pmask, f_mod, text_words, text_mask, text_eos,
+        )
+        v_tgt, tgt_proto = self.composer.encode_gallery(f_tgt, t_g)
+        v_ref, _ = self.composer.encode_gallery(f_ref, r_g)
 
-        if self.dino_reader is not None:
-            q_vec = self.dino_reader.forward_query(
-                q_vec, batch["ref_clip_modes"], batch["ref_dino_modes"], batch["ref_dino_cls"],
-                text_words, text_mask,
+        sim_qt = q_c.float() @ v_tgt.float().t()  # [B, B]
+        sim_qr = q_c.float() @ v_ref.float().t()  # [B, B] — all B references as hard negatives!
+        if self.ref_margin > 0.0:
+            sim_qr = sim_qr + eye.float() * self.ref_margin
+
+        # Space 2: Decoupled DINOv3 preservation space (zero drift to CLIP embeddings).
+        beta_mean, loss_dino_val = 0.0, 0.0
+        loss_dino = torch.zeros((), device=device)
+        if self.dino_head is not None:
+            q_d = self.dino_head.encode_query(
+                batch["ref_clip_modes"], batch["ref_dino_modes"], batch["ref_dino_cls"],
+                text_words, text_mask, text_eos,
             )
-            v_tgt = self.dino_reader.forward_gallery(v_tgt, batch["tgt_dino_modes"], batch["tgt_dino_cls"])
-            v_ref = self.dino_reader.forward_gallery(v_ref, batch["ref_dino_modes"], batch["ref_dino_cls"])
+            v_dt = self.dino_head.encode_gallery(batch["tgt_dino_modes"], batch["tgt_dino_cls"])
+            v_dr = self.dino_head.encode_gallery(batch["ref_dino_modes"], batch["ref_dino_cls"])
+            beta = self.dino_head.beta(text_eos).float()  # [B, 1]
+            beta_mean = float(beta.detach().mean().item())
 
-        sim_qt = q_vec.float() @ v_tgt.float().t()  # [B, B]
-        # Reference explicit hard negative with mild repulsion margin (NEVER add P_perp here!).
-        sim_qr = (q_vec.float() * v_ref.float()).sum(dim=-1, keepdim=True) + self.ref_margin
+            s_dino_qt = q_d.float() @ v_dt.float().t()
+            s_dino_qr = q_d.float() @ v_dr.float().t()
+            # Auxiliary direct InfoNCE in DINOv3 space so Space 2 receives full-strength supervision.
+            d_scale = self.dino_head.scale.float()
+            loss_dino_q = masked_smooth_ce(
+                torch.cat([s_dino_qt, s_dino_qr], dim=1) * d_scale, labels, valid_q2c, self.label_smoothing,
+            )
+            loss_dino_t = masked_smooth_ce(
+                s_dino_qt.t() * d_scale, labels, valid_t2q, self.label_smoothing,
+            )
+            loss_dino = 0.5 * (loss_dino_q + loss_dino_t)
+            loss_dino_val = float(loss_dino.detach().item())
 
+            # Fuse into joint candidate targets ONLY (zero self-ref diagonal to avoid suicide bug).
+            sim_qt = sim_qt + beta * s_dino_qt
+            sim_qr = sim_qr + beta * s_dino_qr.masked_fill(eye, 0.0)
+
+        # Static Hub P_perp (strictly candidate targets & non-self references, NEVER self-ref!).
         gamma_mean = 0.0
         if self.hub_scorer is not None:
             gamma = self.hub_scorer.gamma(text_eos).float()  # [B, 1]
             gamma_mean = float(gamma.detach().mean().item())
             s_perp_qt = orthogonal_complement_cosine(batch["ref_hub"], batch["tgt_hub"])
+            s_perp_qr = orthogonal_complement_cosine(batch["ref_hub"], batch["ref_hub"]).masked_fill(eye, 0.0)
             sim_qt = sim_qt + gamma * s_perp_qt
+            sim_qr = sim_qr + gamma * s_perp_qr
 
-        # Mask off-diagonal duplicate targets in InfoNCE (critical under visual-neighborhood
-        # hard-batch sampling, where multiple queries sharing the same target image cluster together).
-        tgt_rows = batch["tgt_row"]
-        eye = torch.eye(b, dtype=torch.bool, device=device)
-        dup_tgt = (tgt_rows.unsqueeze(1) == tgt_rows.unsqueeze(0)) & (~eye)
-        valid_col = torch.cat([~dup_tgt, torch.ones((b, 1), dtype=torch.bool, device=device)], dim=1)
+        # Bidirectional symmetric InfoNCE (ConText-CIR) over [targets | references].
+        scale = self.scale.float()
+        loss_q2c = masked_smooth_ce(
+            torch.cat([sim_qt, sim_qr], dim=1) * scale, labels, valid_q2c, self.label_smoothing,
+        )
+        loss_t2q = masked_smooth_ce(
+            sim_qt.t() * scale, labels, valid_t2q, self.label_smoothing,
+        )
+        loss_nce = 0.5 * (loss_q2c + loss_t2q)
 
-        logits = torch.cat([sim_qt, sim_qr], dim=1) * self.scale.float()
-        logits = logits.masked_fill(~valid_col, float("-inf"))
-        log_probs = F.log_softmax(logits, dim=-1)
-        labels = torch.arange(b, device=device)
-        nll = -log_probs[labels, labels]
-        if self.label_smoothing > 0.0:
-            smooth = -(log_probs.masked_fill(~valid_col, 0.0)).sum(dim=-1) / valid_col.float().sum(dim=-1)
-            loss_nce = ((1.0 - self.label_smoothing) * nll + self.label_smoothing * smooth).mean()
-        else:
-            loss_nce = nll.mean()
-        loss_kl = self._soft_kl_loss(q_vec, v_tgt, tgt_slots, batch.get("tgt_dino_cls"))
-        total = loss_nce + self.kl_weight * loss_kl
+        loss_kl = self._soft_kl_loss(q_c, v_tgt, tgt_proto, batch.get("tgt_dino_cls"))
+        total = loss_nce + self.kl_weight * loss_kl + self.dino_aux_weight * loss_dino
 
         with torch.no_grad():
             gal_clip_cos = float((v_tgt.float() * batch["tgt_global"].float()).sum(dim=-1).mean().item())
-            alpha_val = float(self.dino_reader.alpha.item()) if self.dino_reader else 0.0
 
         metrics = {
             "total": float(total.detach().item()),
             "nce": float(loss_nce.detach().item()),
             "kl": float(loss_kl.detach().item()),
-            "phi": 0.0,
+            "phi": loss_dino_val,
             "scale": float(self.scale.detach().item()),
             "gal_cos": gal_clip_cos,
-            "dino_alpha": alpha_val,
+            "dino_alpha": beta_mean,
             "hub_gamma": gamma_mean,
-            "w_ref": float(w_r.detach().mean().item()),
-            "w_txt": float(w_t.detach().mean().item()),
+            "q_skip": float(q_skip.detach().mean().item()),
+            "gal_skip": float(self.composer.skip_gal.detach().item()),
         }
         return total, metrics
 

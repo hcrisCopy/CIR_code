@@ -75,7 +75,7 @@ def encode_unique_gallery(model, store, gallery_dict, device, batch_size=256, nu
     ds = ImageRowDataset(store, unique_rows)
     loader = DataLoader(ds, batch_size=batch_size, shuffle=False,
                         num_workers=num_workers, pin_memory=True)
-    vecs = []
+    vecs, dino_vecs = [], []
     use_dino_proto = model.flags["dino_proto"]
     for batch in tqdm(loader, desc="Encoding gallery", disable=not show_progress, leave=False):
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -85,8 +85,13 @@ def encode_unique_gallery(model, store, gallery_dict, device, batch_size=256, nu
             d_cls = batch["dino_cls"].to(device, dtype=torch.bfloat16, non_blocking=True) if use_dino_proto else None
             d_mod = batch["dino_modes"].to(device, dtype=torch.bfloat16, non_blocking=True) if use_dino_proto else None
             emb, _ = model.encode_gallery_batch(g, p, v, d_cls, d_mod)
-        vecs.append(emb.float().cpu())
+        if isinstance(emb, tuple):
+            vecs.append(emb[0].float().cpu())
+            dino_vecs.append(emb[1].float().cpu())
+        else:
+            vecs.append(emb.float().cpu())
     all_vecs = torch.cat(vecs, dim=0)  # [N_unique, D]
+    all_dino = torch.cat(dino_vecs, dim=0) if dino_vecs else None
 
     cache = {}
     need_hub = model.flags["hub_phi"]
@@ -94,12 +99,14 @@ def encode_unique_gallery(model, store, gallery_dict, device, batch_size=256, nu
         cat_rows = [store.row_of[n] for n in names]
         take = torch.tensor([row_to_pos[r] for r in cat_rows], dtype=torch.long)
         g_vec = all_vecs[take].to(device)
+        g_dino = all_dino[take].to(device) if all_dino is not None else None
         g_hub = store.hub_slice(cat_rows, device) if need_hub else None
         cache[cat] = {
             "names": names,
             "pos": {n: i for i, n in enumerate(names)},
             "rows": cat_rows,
             "vec": g_vec,
+            "dino": g_dino,
             "hub": g_hub,
         }
     return cache
@@ -114,7 +121,7 @@ def encode_all_queries(model, store, queries, device, batch_size=256, num_worker
     loader = DataLoader(ds, batch_size=batch_size, shuffle=False,
                         num_workers=num_workers, pin_memory=True)
 
-    q_vecs, gammas = [], []
+    q_vecs, aux_chunks = [], []
     use_dino_proto = model.flags["dino_proto"]
     use_dino_comp = model.flags.get("dino_comp", False)
     offset = 0
@@ -130,15 +137,23 @@ def encode_all_queries(model, store, queries, device, batch_size=256, num_worker
             d_mod = batch["dino_modes"].to(device, dtype=torch.bfloat16, non_blocking=True) if use_dino_proto else None
             if use_dino_comp:
                 c_mod = batch["clip_modes"].to(device, dtype=torch.bfloat16, non_blocking=True)
-                qv, gam = model.encode_query_batch(caps, g, p, v, d_cls, d_mod, c_mod)
+                qv, aux = model.encode_query_batch(caps, g, p, v, d_cls, d_mod, c_mod)
             else:
-                qv, gam = model.encode_query_batch(caps, g, p, v, d_cls, d_mod)
+                qv, aux = model.encode_query_batch(caps, g, p, v, d_cls, d_mod)
         q_vecs.append(qv.float().cpu())
-        if gam is not None:
-            gammas.append(gam.float().cpu())
+        if aux is not None:
+            if isinstance(aux, dict):
+                aux_chunks.append({k: val.float().cpu() for k, val in aux.items()})
+            else:
+                aux_chunks.append(aux.float().cpu())
 
     q_all = torch.cat(q_vecs, dim=0)
-    g_all = torch.cat(gammas, dim=0) if gammas else None
+    if not aux_chunks:
+        g_all = None
+    elif isinstance(aux_chunks[0], dict):
+        g_all = {k: torch.cat([c[k] for c in aux_chunks], dim=0) for k in aux_chunks[0]}
+    else:
+        g_all = torch.cat(aux_chunks, dim=0)
     return q_all, g_all, ref_rows
 
 
@@ -177,6 +192,10 @@ def evaluate_in_memory(model, bench, store, device, protocol="both",
                     "pos": {n: i for i, n in enumerate(names)},
                     "rows": cat_rows,
                     "vec": gal_union[cat]["vec"][take.to(device)],
+                    "dino": (
+                        gal_union[cat]["dino"][take.to(device)]
+                        if gal_union[cat]["dino"] is not None else None
+                    ),
                     "hub": store.hub_slice(cat_rows, device) if need_hub else None,
                 }
 
@@ -187,16 +206,21 @@ def evaluate_in_memory(model, bench, store, device, protocol="both",
             for s in range(0, len(q_idx), batch_size):
                 sub = q_idx[s:s + batch_size]
                 qv = q_all[sub].to(device)
-                gam = g_all[sub].to(device) if g_all is not None else None
+                if g_all is None:
+                    aux_sub = None
+                elif isinstance(g_all, dict):
+                    aux_sub = {k: val[sub].to(device) for k, val in g_all.items()}
+                else:
+                    aux_sub = g_all[sub].to(device)
                 sub_ref_rows = [ref_rows[i] for i in sub]
                 rhub = store.hub_slice(sub_ref_rows, device) if need_hub else None
                 if isinstance(model, CIRModelV21):
                     scores = model.score_queries(
-                        qv, g["vec"], gamma=gam, ref_hub=rhub, gal_hub=g["hub"],
-                        ref_rows=sub_ref_rows, gal_rows=g["rows"],
+                        qv, g["vec"], aux=aux_sub, ref_hub=rhub, gal_hub=g["hub"],
+                        ref_rows=sub_ref_rows, gal_rows=g["rows"], gal_dino=g["dino"],
                     ).cpu()
                 else:
-                    scores = model.score_queries(qv, g["vec"], gamma=gam, ref_hub=rhub, gal_hub=g["hub"]).cpu()
+                    scores = model.score_queries(qv, g["vec"], gamma=aux_sub, ref_hub=rhub, gal_hub=g["hub"]).cpu()
                 for local_i, qi in enumerate(sub):
                     records.append(rank_query(bench.queries[qi], g["names"], scores[local_i],
                                               g["pos"], mask_reference=mask_ref))
@@ -217,14 +241,15 @@ def build_v2_model(clip, variant, meta):
             variant=variant,
             dropout=meta.get("dropout", 0.5),
             patch_drop=meta.get("patch_drop", 0.4),
-            feat_noise=meta.get("feat_noise", 0.1),
+            feat_noise=meta.get("feat_noise", 0.25),
             label_smoothing=meta.get("label_smoothing", 0.05),
             kl_temp=meta.get("kl_temp", 0.1),
             kl_weight=meta.get("kl_weight", 1.0),
             dino_kl_weight=meta.get("dino_kl_weight", 0.35),
-            dino_alpha_max=meta.get("dino_alpha_max", 0.15),
-            hub_gamma_max=meta.get("hub_gamma_max", 0.15),
-            ref_margin=meta.get("ref_margin", 0.05),
+            dino_alpha_max=meta.get("dino_alpha_max", 0.25),
+            hub_gamma_max=meta.get("hub_gamma_max", 0.18),
+            ref_margin=meta.get("ref_margin", 0.0),
+            dino_aux_weight=meta.get("dino_aux_weight", 0.3),
         )
     if variant in VARIANT_CONFIG:
         return CIRModelV2(
@@ -319,6 +344,10 @@ def main():
                         "pos": {n: i for i, n in enumerate(names)},
                         "rows": cat_rows,
                         "vec": gal_union[cat]["vec"][take.to(device)],
+                        "dino": (
+                            gal_union[cat]["dino"][take.to(device)]
+                            if gal_union[cat]["dino"] is not None else None
+                        ),
                         "hub": store.hub_slice(cat_rows, device) if need_hub else None,
                     }
 
@@ -347,16 +376,21 @@ def main():
                     idx = [i for i, q in enumerate(sub_queries) if q.category == cat]
                     g = g_cache[cat]
                     qv = q_all[idx].to(device)
-                    gam = g_all[idx].to(device) if g_all is not None else None
+                    if g_all is None:
+                        aux_sub = None
+                    elif isinstance(g_all, dict):
+                        aux_sub = {k: val[idx].to(device) for k, val in g_all.items()}
+                    else:
+                        aux_sub = g_all[idx].to(device)
                     sub_ref_rows = [ref_rows[i] for i in idx]
                     rhub = store.hub_slice(sub_ref_rows, device) if need_hub else None
                     if isinstance(model, CIRModelV21):
                         scores = model.score_queries(
-                            qv, g["vec"], gamma=gam, ref_hub=rhub, gal_hub=g["hub"],
-                            ref_rows=sub_ref_rows, gal_rows=g["rows"],
+                            qv, g["vec"], aux=aux_sub, ref_hub=rhub, gal_hub=g["hub"],
+                            ref_rows=sub_ref_rows, gal_rows=g["rows"], gal_dino=g["dino"],
                         ).cpu()
                     else:
-                        scores = model.score_queries(qv, g["vec"], gamma=gam, ref_hub=rhub, gal_hub=g["hub"]).cpu()
+                        scores = model.score_queries(qv, g["vec"], gamma=aux_sub, ref_hub=rhub, gal_hub=g["hub"]).cpu()
                     for local_i, qi in enumerate(idx):
                         recs.append(rank_query(sub_queries[qi], g["names"], scores[local_i],
                                                g["pos"], mask_reference=mask_ref))

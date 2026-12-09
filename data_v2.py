@@ -191,6 +191,7 @@ class TrainTripletDataset(Dataset):
         t = self.store.read_visual_item(self.tgt_rows[idx])
         sample = {
             "caption": self.captions[idx],
+            "ref_row": self.ref_rows[idx],
             "tgt_row": self.tgt_rows[idx],
             "ref_global": r["global"],
             "ref_patch": r["patch"],
@@ -236,6 +237,7 @@ def collate_train_batch(items):
     """Collate list of sample dicts into a clean tensor dict ready for move_batch_to_device."""
     out = {
         "captions": [x["caption"] for x in items],
+        "ref_row": torch.tensor([x["ref_row"] for x in items], dtype=torch.long),
         "tgt_row": torch.tensor([x["tgt_row"] for x in items], dtype=torch.long),
         "ref_global": torch.stack([x["ref_global"] for x in items], dim=0),
         "ref_patch": torch.stack([x["ref_patch"] for x in items], dim=0),

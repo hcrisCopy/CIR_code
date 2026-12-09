@@ -74,22 +74,24 @@ def parse_args():
     parser.add_argument("--dropout", type=float, default=0.5)
     parser.add_argument("--patch-drop", type=float, default=0.4,
                         help="Random spatial patch token dropout on cached CLIP patches during training.")
-    parser.add_argument("--feat-noise", type=float, default=0.1,
+    parser.add_argument("--feat-noise", type=float, default=0.25,
                         help="L2-scaled spherical Gaussian jitter norm on cached visual features during training.")
     parser.add_argument("--label-smoothing", type=float, default=0.05)
     parser.add_argument("--kl-temp", type=float, default=0.1)
     parser.add_argument("--kl-weight", type=float, default=1.0)
     parser.add_argument("--dino-kl-weight", type=float, default=0.35,
                         help="DINOv3 share in dual-space soft KL teacher (used when dual_kl=True).")
-    parser.add_argument("--dino-alpha-max", type=float, default=0.15,
-                        help="Hard upper bound on BoundedDinoAdapter residual magnitude.")
-    parser.add_argument("--hub-gamma-max", type=float, default=0.15,
+    parser.add_argument("--dino-alpha-max", type=float, default=0.25,
+                        help="Hard upper bound on Decoupled DINOv3 space fusion weight beta (or V2.0 alpha).")
+    parser.add_argument("--dino-aux-weight", type=float, default=0.3,
+                        help="Weight on auxiliary direct DINOv3-space InfoNCE loss L_dino (V2.1).")
+    parser.add_argument("--hub-gamma-max", type=float, default=0.18,
                         help="Hard upper bound on StaticHubScorer P_perp gate.")
     parser.add_argument("--phi-weight", type=float, default=0.2,
                         help="Weight on displacement alignment loss L_phi (used in V2.0 v2_ours).")
-    parser.add_argument("--ref-margin", type=float, default=0.05,
-                        help="Explicit repulsion margin added to reference hard negative (V2.1).")
-    parser.add_argument("--hard-cluster-size", type=int, default=32,
+    parser.add_argument("--ref-margin", type=float, default=0.0,
+                        help="Optional repulsion margin on reference hard negative (default 0.0).")
+    parser.add_argument("--hard-cluster-size", type=int, default=0,
                         help="Visual-neighborhood chunk size for hard-batch sampling (0 = random shuffle).")
     parser.add_argument("--wrf-rho", type=float, default=0.03,
                         help="WRF/SAM adversarial weight perturbation radius (0 disables WRF).")
@@ -245,6 +247,7 @@ def build_meta(args, epoch, best_score):
         "kl_weight": args.kl_weight,
         "dino_kl_weight": args.dino_kl_weight,
         "dino_alpha_max": args.dino_alpha_max,
+        "dino_aux_weight": args.dino_aux_weight,
         "hub_gamma_max": args.hub_gamma_max,
         "phi_weight": args.phi_weight,
         "ref_margin": args.ref_margin,
@@ -461,8 +464,8 @@ def main():
 
                     val_str = " | ".join(f"{k}={v:.2f}" for k, v in val_brief.items())
                     gate_str = (
-                        f" w_r={train_metrics['w_ref']:.2f} w_t={train_metrics['w_txt']:.2f}"
-                        if "w_ref" in train_metrics else ""
+                        f" q_sk={train_metrics['q_skip']:.2f} g_sk={train_metrics['gal_skip']:.2f}"
+                        if "q_skip" in train_metrics else ""
                     )
                     mark = " ★ NEW BEST" if improved else ""
                     print(
