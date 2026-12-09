@@ -86,6 +86,10 @@ def parse_args():
                         help="Number of top CLIP text blocks to unfreeze (0=all 24, 12=top 50% freezing embeddings).")
     parser.add_argument("--clip-dropout", type=float, default=0.0,
                         help="Attention dropout inside unfrozen CLIP vision/text blocks during training (e.g. 0.1).")
+    parser.add_argument("--tangent-edit", action="store_true",
+                        help="Use orthogonal tangent-space geodesic rotation on S^{d-1} for query composition.")
+    parser.add_argument("--mrc-weight", type=float, default=0.0,
+                        help="Weight on pretrained Matching Relation Constraint loss L_MRC (zero extra ViT forward).")
     parser.add_argument("--grad-checkpoint", action="store_true",
                         help="Enable gradient checkpointing on CLIP vision/text encoders.")
     parser.add_argument("--weight-decay", type=float, default=5e-2)
@@ -331,6 +335,8 @@ def build_meta(args, epoch, best_score):
         "unfreeze_vision_layers": args.unfreeze_vision_layers if args.online_vision else 0,
         "unfreeze_text_layers": args.unfreeze_text_layers,
         "clip_dropout": args.clip_dropout,
+        "tangent_edit": args.tangent_edit,
+        "mrc_weight": args.mrc_weight,
         "grad_checkpoint": args.grad_checkpoint if args.online_vision else False,
         "llrd": args.llrd,
         "ema_decay": args.ema_decay,
@@ -484,7 +490,8 @@ def main():
                     f"queries={len(train_ds)} | bs={args.batch_size}x{world} | epochs={args.epochs} | "
                     f"text_lr={args.text_lr:g} vis_lr={args.vision_lr:g} head_lr={args.head_lr:g} "
                     f"llrd={args.llrd:g} cdrop={args.clip_dropout:g} drop={args.dropout:g} "
-                    f"pdrop={args.patch_drop:g} fnoise={args.feat_noise:g} wrf={args.wrf_rho:g} ema={args.ema_decay:g} | "
+                    f"pdrop={args.patch_drop:g} fnoise={args.feat_noise:g} mrc={args.mrc_weight:g} "
+                    f"tangent={args.tangent_edit} wrf={args.wrf_rho:g} ema={args.ema_decay:g} | "
                     f"params: text={n_text/1e6:.1f}M ({txt_tag}) {vis_info} head={n_head/1e6:.2f}M | {train_dir}",
                     flush=True,
                 )
@@ -583,10 +590,11 @@ def main():
                         f" q_sk={train_metrics['q_skip']:.2f} g_sk={train_metrics['gal_skip']:.2f}"
                         if "q_skip" in train_metrics else ""
                     )
+                    mrc_str = f" mrc={train_metrics['mrc']:.3f}" if train_metrics.get("mrc", 0.0) > 0.0 else ""
                     mark = " ★ NEW BEST" if improved else ""
                     print(
                         f"[Ep {epoch:02d}/{args.epochs:02d}] "
-                        f"loss={train_metrics['total']:.3f} (nce={train_metrics['nce']:.3f} kl={train_metrics['kl']:.3f} phi={train_metrics['phi']:.3f}) | "
+                        f"loss={train_metrics['total']:.3f} (nce={train_metrics['nce']:.3f} kl={train_metrics['kl']:.3f}{mrc_str} phi={train_metrics['phi']:.3f}) | "
                         f"gal_cos={train_metrics['gal_cos']:.3f} tau={train_metrics['scale']:.1f} "
                         f"alpha={train_metrics['dino_alpha']:.3f} gamma={train_metrics['hub_gamma']:.3f}{gate_str} | "
                         f"{val_str} | {train_sec:.0f}s+{val_sec:.0f}s{mark}",

@@ -43,20 +43,28 @@ VARIANT_CONFIG = {
 
 
 def orthogonal_complement_cosine(ref_hub, cand_hub, eps=1e-6):
-    """Exact O(K) cosine in the orthogonal complement P_perp of the shared CLIP<->DINO subspace.
+    """Exact O(K) cosine in the (hard or continuous-spectrum HSA) orthogonal complement P_perp.
 
     Args:
-      ref_hub:  dict with `white` [B, 1024], `z` [B, K], `norm_sq` [B]
-      cand_hub: dict with `white` [M, 1024], `z` [M, K], `norm_sq` [M]
+      ref_hub:  dict with `white` [B, 1024], `z` [B, K], `norm_sq` [B], optional `weights` [K]
+      cand_hub: dict with `white` [M, 1024], `z` [M, K], `norm_sq` [M], optional `weights` [K]
     Returns:
       Pairwise cosine matrix [B, M] in [-1, 1].
     """
     full_dot = ref_hub["white"].float() @ cand_hub["white"].float().t()
-    shared_dot = ref_hub["z"].float() @ cand_hub["z"].float().t()
+    weights = ref_hub.get("weights")
+    if weights is None:
+        weights = cand_hub.get("weights")
+    if weights is not None:
+        w = weights.to(device=full_dot.device, dtype=torch.float32).clamp(0.0, 1.0).unsqueeze(0)
+        shared_dot = (ref_hub["z"].float() * w) @ cand_hub["z"].float().t()
+        ref_perp_sq = (ref_hub["norm_sq"].float() - (ref_hub["z"].float().square() * w).sum(dim=-1)).clamp_min(eps)
+        cand_perp_sq = (cand_hub["norm_sq"].float() - (cand_hub["z"].float().square() * w).sum(dim=-1)).clamp_min(eps)
+    else:
+        shared_dot = ref_hub["z"].float() @ cand_hub["z"].float().t()
+        ref_perp_sq = (ref_hub["norm_sq"].float() - ref_hub["z"].float().square().sum(dim=-1)).clamp_min(eps)
+        cand_perp_sq = (cand_hub["norm_sq"].float() - cand_hub["z"].float().square().sum(dim=-1)).clamp_min(eps)
     perp_dot = full_dot - shared_dot
-
-    ref_perp_sq = (ref_hub["norm_sq"].float() - ref_hub["z"].float().square().sum(dim=-1)).clamp_min(eps)
-    cand_perp_sq = (cand_hub["norm_sq"].float() - cand_hub["z"].float().square().sum(dim=-1)).clamp_min(eps)
     denom = ref_perp_sq.sqrt().unsqueeze(1) * cand_perp_sq.sqrt().unsqueeze(0)
     return (perp_dot / denom).clamp(-1.0, 1.0)
 

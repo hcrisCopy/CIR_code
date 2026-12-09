@@ -283,6 +283,8 @@ def build_v2_model(clip, variant, meta):
             unfreeze_text_layers=meta.get("unfreeze_text_layers", 0),
             grad_checkpoint=meta.get("grad_checkpoint", False),
             clip_dropout=meta.get("clip_dropout", 0.0),
+            tangent_edit=meta.get("tangent_edit", False),
+            mrc_weight=meta.get("mrc_weight", 0.0),
         )
     if variant in VARIANT_CONFIG:
         return CIRModelV2(

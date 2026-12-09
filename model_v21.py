@@ -181,10 +181,11 @@ class TextGuidedPatchReader(nn.Module):
 class SymmetricComposerV21(nn.Module):
     """V2.0 SymmetricComposer + TextGuidedPatchReader + decoupled safe Query/Gallery skips."""
 
-    def __init__(self, dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=0.5):
+    def __init__(self, dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=0.5, tangent_edit=False):
         super().__init__()
         self.dim = dim
         self.num_proto = num_proto
+        self.tangent_edit = bool(tangent_edit)
 
         self.xattn_q_norm = nn.LayerNorm(dim)
         self.xattn_kv_norm = nn.LayerNorm(dim)
@@ -245,6 +246,19 @@ class SymmetricComposerV21(nn.Module):
         w_r = self.remain_gate(torch.cat([cup, f_ref_ctx], dim=-1))
         w_m = self.remain_gate(torch.cat([cup, f_mod], dim=-1))
         fused_proto = w_r * f_ref_ctx + w_m * f_mod
+
+        if self.tangent_edit:
+            # Geodesic rotation on S^{d-1}: project edit vector orthogonally onto tangent space T_{r}S^{d-1},
+            # then rotate by query-adaptive angle theta in [0.15, 1.35] rad (init ~0.75 rad -> cos~0.73).
+            r_u = F.normalize(ref_global.float(), dim=-1)
+            e_f = fused_proto.mean(dim=1).float()
+            tangent = e_f - (e_f * r_u).sum(dim=-1, keepdim=True) * r_u
+            tangent_dir = F.normalize(tangent, dim=-1, eps=1e-6)
+            theta = 0.15 + 1.20 * torch.sigmoid(
+                self.q_skip_gate(torch.cat([ref_global, text_eos], dim=-1)).float()
+            )
+            vec = F.normalize(torch.cos(theta) * r_u + torch.sin(theta) * tangent_dir, dim=-1).to(ref_global.dtype)
+            return vec, fused_proto, torch.cos(theta)
 
         q_skip = 0.15 + 0.70 * torch.sigmoid(self.q_skip_gate(torch.cat([ref_global, text_eos], dim=-1)))
         vec = F.normalize(fused_proto.mean(dim=1) + q_skip * ref_global, dim=-1)
@@ -375,7 +389,8 @@ class CIRModelV21(nn.Module):
                  dino_alpha_max=0.12, hub_gamma_max=0.20, ref_margin=0.0,
                  dino_aux_weight=0.3, online_vision=False,
                  unfreeze_vision_layers=0, unfreeze_text_layers=0,
-                 grad_checkpoint=False, clip_dropout=0.0):
+                 grad_checkpoint=False, clip_dropout=0.0,
+                 tangent_edit=False, mrc_weight=0.0):
         super().__init__()
         if variant not in VARIANT_CONFIG_V21:
             raise ValueError(f"Unknown V2.1/V2.2 variant {variant!r}; choose from {sorted(VARIANT_CONFIG_V21)}.")
@@ -384,6 +399,8 @@ class CIRModelV21(nn.Module):
         self.unfreeze_vision_layers = int(unfreeze_vision_layers) if self.online_vision else 0
         self.unfreeze_text_layers = int(unfreeze_text_layers)
         self.clip_dropout = float(clip_dropout)
+        self.tangent_edit = bool(tangent_edit)
+        self.mrc_weight = float(mrc_weight)
         raw_flags = VARIANT_CONFIG_V21[variant]
         self.flags = {
             "dual_kl": raw_flags["dual_kl"],
@@ -424,7 +441,9 @@ class CIRModelV21(nn.Module):
             patch_drop=patch_drop, feat_noise=feat_noise,
         )
         self.text_enc = TextPrototypeEncoder(dim=CLIP_DIM, p_glob=4, q_word=8, dropout=dropout)
-        self.composer = SymmetricComposerV21(dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=dropout)
+        self.composer = SymmetricComposerV21(
+            dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=dropout, tangent_edit=self.tangent_edit,
+        )
 
         # Offline DINOv3 caches have no online crop augmentation, so always keep spherical jitter
         # (>= 0.30) and strong dropout (>= 0.5) on Space 2 to prevent Ep 3-4 memorization.
@@ -713,7 +732,34 @@ class CIRModelV21(nn.Module):
                 labels, valid_q2t, self.label_smoothing,
             )
 
-        total = loss_nce + self.kl_weight * loss_kl + self.dino_aux_weight * loss_dino + 0.5 * loss_gate
+        # Pretrained Matching Relation Constraint (SPARC-inspired, zero extra ViT forward):
+        # preserves pretrained 32B-CLIP pairwise visual topology across all 2B images in the batch
+        # so unfrozen top-K ViT blocks cannot distort the manifold to memorize small CIR datasets.
+        loss_mrc = torch.zeros((), device=device)
+        if self.mrc_weight > 0.0:
+            ref_a = batch.get("ref_anchor", ref_global.detach())
+            tgt_a = batch.get("tgt_anchor", tgt_global.detach())
+            v_all = torch.cat([v_ref.float(), v_tgt.float()], dim=0)
+            a_all = F.normalize(torch.cat([ref_a.float(), tgt_a.float()], dim=0), dim=-1)
+            rows_all = torch.cat([ref_rows, tgt_rows], dim=0)
+            same_img = rows_all.unsqueeze(1) == rows_all.unsqueeze(0)
+            valid_rows = (~same_img).any(dim=-1)
+            if valid_rows.any():
+                sim_on = ((v_all @ v_all.t()) / self.kl_temp).masked_fill(same_img, float("-inf"))
+                sim_an = ((a_all @ a_all.t()) / self.kl_temp).masked_fill(same_img, float("-inf"))
+                loss_mrc = F.kl_div(
+                    F.log_softmax(sim_on[valid_rows], dim=-1),
+                    F.softmax(sim_an[valid_rows].detach(), dim=-1),
+                    reduction="batchmean",
+                )
+
+        total = (
+            loss_nce
+            + self.kl_weight * loss_kl
+            + self.dino_aux_weight * loss_dino
+            + 0.5 * loss_gate
+            + self.mrc_weight * loss_mrc
+        )
 
         with torch.no_grad():
             gal_clip_cos = float((v_tgt.float() * tgt_global.detach().float()).sum(dim=-1).mean().item())
@@ -722,6 +768,7 @@ class CIRModelV21(nn.Module):
             "total": float(total.detach().item()),
             "nce": float(loss_nce.detach().item()),
             "kl": float(loss_kl.detach().item()),
+            "mrc": float(loss_mrc.detach().item()),
             "phi": loss_dino_val,
             "scale": float(self.scale.detach().item()),
             "gal_cos": gal_clip_cos,

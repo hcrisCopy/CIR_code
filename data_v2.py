@@ -153,9 +153,10 @@ class V2SplitStore:
             d_raw = np.array(assets.open_rows(self.global_dir, "cls", self.count), dtype=np.float32)
             self.dino_cls = F.normalize(torch.from_numpy(d_raw), dim=-1)
 
-        self.white_d, self.z, self.norm_sq = None, None, None
+        self.white_d, self.z, self.norm_sq, self.hub_sigma = None, None, None, None
         if self.need_hub:
             hub = load_hub(assets_root, dataset, basis=basis)
+            self.hub_sigma = hub["sigma"].float().clamp(0.0, 1.0)
             c_path = coords_path(assets_root, dataset, split)
             if not c_path.is_file():
                 raise FileNotFoundError(
@@ -202,6 +203,7 @@ class V2SplitStore:
             item["hub_white"] = self.white_d[row_idx]
             item["hub_z"] = self.z[row_idx]
             item["hub_norm_sq"] = self.norm_sq[row_idx]
+            item["hub_weights"] = self.hub_sigma
         return item
 
     def read_visual_item(self, row_idx):
@@ -230,6 +232,7 @@ class V2SplitStore:
             "white": self.white_d[idx].to(device, non_blocking=True),
             "z": self.z[idx].to(device, non_blocking=True),
             "norm_sq": self.norm_sq[idx].to(device, non_blocking=True),
+            "weights": self.hub_sigma.to(device, non_blocking=True),
         }
 
 
@@ -281,6 +284,7 @@ class TrainTripletDataset(Dataset):
             sample["tgt_hub_white"] = t["hub_white"]
             sample["tgt_hub_z"] = t["hub_z"]
             sample["tgt_hub_norm_sq"] = t["hub_norm_sq"]
+            sample["hub_weights"] = r["hub_weights"]
         return sample
 
 
@@ -322,6 +326,8 @@ class OnlineTrainTripletDataset(Dataset):
             "tgt_row": self.tgt_rows[idx],
             "ref_pixel": self._load_rgb(self.ref_paths[idx]),
             "tgt_pixel": self._load_rgb(self.tgt_paths[idx]),
+            "ref_anchor": self.store.clip_global[self.ref_rows[idx]],
+            "tgt_anchor": self.store.clip_global[self.tgt_rows[idx]],
         }
         if "dino_cls" in r:
             sample["ref_dino_cls"] = r["dino_cls"]
@@ -339,6 +345,7 @@ class OnlineTrainTripletDataset(Dataset):
             sample["tgt_hub_white"] = t["hub_white"]
             sample["tgt_hub_z"] = t["hub_z"]
             sample["tgt_hub_norm_sq"] = t["hub_norm_sq"]
+            sample["hub_weights"] = r["hub_weights"]
         return sample
 
 
@@ -398,8 +405,8 @@ def collate_train_batch(items):
         out["tgt_global"] = torch.stack([x["tgt_global"] for x in items], dim=0)
         out["tgt_patch"] = torch.stack([x["tgt_patch"] for x in items], dim=0)
         out["tgt_value"] = torch.stack([x["tgt_value"] for x in items], dim=0)
-    for key in ("ref_dino_cls", "tgt_dino_cls", "ref_dino_modes", "tgt_dino_modes",
-                "ref_clip_modes", "tgt_clip_modes"):
+    for key in ("ref_anchor", "tgt_anchor", "ref_dino_cls", "tgt_dino_cls",
+                "ref_dino_modes", "tgt_dino_modes", "ref_clip_modes", "tgt_clip_modes"):
         if key in items[0]:
             out[key] = torch.stack([x[key] for x in items], dim=0)
     if "ref_hub_white" in items[0]:
@@ -413,6 +420,9 @@ def collate_train_batch(items):
             "z": torch.stack([x["tgt_hub_z"] for x in items], dim=0),
             "norm_sq": torch.stack([x["tgt_hub_norm_sq"] for x in items], dim=0),
         }
+        if "hub_weights" in items[0]:
+            out["ref_hub"]["weights"] = items[0]["hub_weights"]
+            out["tgt_hub"]["weights"] = items[0]["hub_weights"]
     return out
 
 

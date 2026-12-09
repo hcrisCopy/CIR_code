@@ -96,12 +96,18 @@ def test_online_vision(device):
         "ref_hub": base["ref_hub"],
         "tgt_hub": base["tgt_hub"],
     }
+    batch["ref_anchor"] = F.normalize(torch.randn(4, CLIP_DIM, device=device), dim=-1).to(dtype)
+    batch["tgt_anchor"] = F.normalize(torch.randn(4, CLIP_DIM, device=device), dim=-1).to(dtype)
+    hub_w = torch.linspace(0.95, 0.45, batch["ref_hub"]["z"].shape[-1], device=device)
+    batch["ref_hub"]["weights"] = hub_w
+    batch["tgt_hub"]["weights"] = hub_w
     for variant in ("v22_base", "v22_ours", "v21_ours"):
         torch.manual_seed(42)
         model = CIRModelV21(
             MockClipOnlineTower().to(device), variant=variant, dropout=0.2,
             patch_drop=0.15, feat_noise=0.0, online_vision=True,
-            unfreeze_vision_layers=8, unfreeze_text_layers=12, clip_dropout=0.1,
+            unfreeze_vision_layers=8, unfreeze_text_layers=0, clip_dropout=0.0,
+            tangent_edit=(variant == "v22_ours"), mrc_weight=(0.25 if variant == "v22_ours" else 0.0),
         ).to(device)
         groups = model.parameter_groups(text_lr=5e-6, head_lr=1e-4, weight_decay=2e-2, vision_lr=1e-5, llrd=0.9)
         names = {g["name"] for g in groups}
@@ -148,6 +154,7 @@ def test_online_vision(device):
         model2 = CIRModelV21(
             MockClipOnlineTower().to(device), variant=variant, dropout=0.2,
             patch_drop=0.15, feat_noise=0.0, online_vision=True, unfreeze_vision_layers=8,
+            tangent_edit=(variant == "v22_ours"), mrc_weight=(0.25 if variant == "v22_ours" else 0.0),
         ).to(device)
         model2.load_exported_state(state)
         model2.eval()
