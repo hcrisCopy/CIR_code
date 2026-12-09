@@ -84,13 +84,13 @@ Pass `--limit 256 --val-limit 256 --epochs 2 --batch-size 32` for quick debug; o
 ```bash
 # FashionIQ (step 1: V2.1 base; step 2: full V2.1 ours)
 python train_v2.py --dataset fashioniq --variant v21_base --run fiq-v21-base \
-  --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
+  --epochs 10 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
   --dropout 0.5 --patch-drop 0.4 --feat-noise 0.25 --label-smoothing 0.05 \
   --ref-margin 0.0 --hard-cluster-size 0 --kl-weight 1.0 --wrf-rho 0.03 \
   --warmup-epochs 1 --limit 0 --val-limit 0
 
 python train_v2.py --dataset fashioniq --variant v21_ours --run fiq-v21-ours \
-  --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
+  --epochs 10 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
   --dropout 0.5 --patch-drop 0.4 --feat-noise 0.25 --label-smoothing 0.05 \
   --ref-margin 0.0 --hard-cluster-size 0 --kl-weight 1.0 --dino-kl-weight 0.35 \
   --dino-alpha-max 0.25 --dino-aux-weight 0.3 --hub-gamma-max 0.18 --wrf-rho 0.03 \
@@ -98,13 +98,13 @@ python train_v2.py --dataset fashioniq --variant v21_ours --run fiq-v21-ours \
 
 # CIRR (identical algorithm & hyperparameters)
 python train_v2.py --dataset cirr --variant v21_base --run cirr-v21-base \
-  --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
+  --epochs 10 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
   --dropout 0.5 --patch-drop 0.4 --feat-noise 0.25 --label-smoothing 0.05 \
   --ref-margin 0.0 --hard-cluster-size 0 --kl-weight 1.0 --wrf-rho 0.03 \
   --warmup-epochs 1 --limit 0 --val-limit 0
 
 python train_v2.py --dataset cirr --variant v21_ours --run cirr-v21-ours \
-  --epochs 12 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
+  --epochs 10 --batch-size 128 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
   --dropout 0.5 --patch-drop 0.4 --feat-noise 0.25 --label-smoothing 0.05 \
   --ref-margin 0.0 --hard-cluster-size 0 --kl-weight 1.0 --dino-kl-weight 0.35 \
   --dino-alpha-max 0.25 --dino-aux-weight 0.3 --hub-gamma-max 0.18 --wrf-rho 0.03 \
@@ -116,7 +116,7 @@ python train_v2.py --dataset cirr --variant v21_ours --run cirr-v21-ours \
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train_v2.py \
   --dataset fashioniq --variant v21_ours --run fiq-v21-ours \
-  --epochs 12 --batch-size 64 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
+  --epochs 10 --batch-size 64 --text-lr 3e-6 --head-lr 1e-4 --weight-decay 5e-2 \
   --dropout 0.5 --patch-drop 0.4 --feat-noise 0.25 --label-smoothing 0.05 \
   --ref-margin 0.0 --hard-cluster-size 0 --kl-weight 1.0 --dino-kl-weight 0.35 \
   --dino-alpha-max 0.25 --dino-aux-weight 0.3 --hub-gamma-max 0.18 --wrf-rho 0.03 \

@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -86,10 +87,10 @@ def encode_unique_gallery(model, store, gallery_dict, device, batch_size=256, nu
             d_mod = batch["dino_modes"].to(device, dtype=torch.bfloat16, non_blocking=True) if use_dino_proto else None
             emb, _ = model.encode_gallery_batch(g, p, v, d_cls, d_mod)
         if isinstance(emb, tuple):
-            vecs.append(emb[0].float().cpu())
-            dino_vecs.append(emb[1].float().cpu())
+            vecs.append(F.normalize(emb[0].float(), dim=-1).cpu())
+            dino_vecs.append(F.normalize(emb[1].float(), dim=-1).cpu())
         else:
-            vecs.append(emb.float().cpu())
+            vecs.append(F.normalize(emb.float(), dim=-1).cpu())
     all_vecs = torch.cat(vecs, dim=0)  # [N_unique, D]
     all_dino = torch.cat(dino_vecs, dim=0) if dino_vecs else None
 
@@ -140,10 +141,13 @@ def encode_all_queries(model, store, queries, device, batch_size=256, num_worker
                 qv, aux = model.encode_query_batch(caps, g, p, v, d_cls, d_mod, c_mod)
             else:
                 qv, aux = model.encode_query_batch(caps, g, p, v, d_cls, d_mod)
-        q_vecs.append(qv.float().cpu())
+        q_vecs.append(F.normalize(qv.float(), dim=-1).cpu())
         if aux is not None:
             if isinstance(aux, dict):
-                aux_chunks.append({k: val.float().cpu() for k, val in aux.items()})
+                aux_chunks.append({
+                    k: (F.normalize(val.float(), dim=-1).cpu() if k == "q_d" else val.float().cpu())
+                    for k, val in aux.items()
+                })
             else:
                 aux_chunks.append(aux.float().cpu())
 

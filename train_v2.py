@@ -61,7 +61,7 @@ def parse_args():
     parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr"])
     parser.add_argument("--variant", default="v21_base", choices=sorted(ALL_VARIANTS))
     parser.add_argument("--run", required=True, help="Experiment run name under runs_v2/<dataset>/.")
-    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=128,
                         help="Per-GPU batch size (matches single-GPU and DDP per-rank batch).")
     parser.add_argument("--text-lr", type=float, default=3e-6,
