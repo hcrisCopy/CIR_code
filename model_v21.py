@@ -297,6 +297,8 @@ class ComplementDinoReader(nn.Module):
         return F.normalize(base_vec + self.alpha * delta, dim=-1)
 
     def forward_query(self, q_pre, umode_c, umode_d, dino_cls, text_words, text_mask):
+        # Compute spatial energy prior from raw DINOv3 mode norms before unit-normalising.
+        log_e = umode_d.float().norm(dim=-1).clamp_min(1e-6).log()  # [B, 12]
         u_c = self._jitter(umode_c)        # [B, 12, D]
         u_d = self._jitter(umode_d)        # [B, 12, D]
         d_cls = self._jitter(dino_cls)     # [B, D]
@@ -312,20 +314,24 @@ class ComplementDinoReader(nn.Module):
         if empty.any():
             valid[empty] = text_mask[empty]
 
-        sim = torch.einsum("bkd,btd->bkt", u_c, w_t)
-        sim = sim.masked_fill(~valid.unsqueeze(1), -1e4)
-        edit_aff = sim.max(dim=-1).values                                     # [B, 12]
-        keep_w = torch.softmax(-edit_aff / self.tau_keep.float(), dim=-1)     # [B, 12]
+        # Use unsigned |cos| so both positive and negative poles of spatial eigenvectors e_k
+        # (k >= 1) are recognised as edit-targeted and suppressed in the preserved complement.
+        sim_abs = torch.einsum("bkd,btd->bkt", u_c, w_t).abs()
+        sim_abs = sim_abs.masked_fill(~valid.unsqueeze(1), -1.0)
+        edit_aff = sim_abs.max(dim=-1).values                                           # [B, 12]
+        keep_w = torch.softmax(log_e - edit_aff / self.tau_keep.float(), dim=-1)        # [B, 12]
 
         cls_mix = torch.sigmoid(self.cls_mix_logit).float()
         d_keep = F.normalize(torch.einsum("bk,bkd->bd", keep_w, u_d) + cls_mix * d_cls, dim=-1)
         return self._apply_residual(q_pre, d_keep)
 
     def forward_gallery(self, v_pre, umode_d, dino_cls):
+        log_e = umode_d.float().norm(dim=-1).clamp_min(1e-6).log()  # [B, 12]
+        gal_w = torch.softmax(log_e, dim=-1)                        # [B, 12]
         u_d = self._jitter(umode_d)
         d_cls = self._jitter(dino_cls)
         cls_mix = torch.sigmoid(self.cls_mix_logit).float()
-        d_gal = F.normalize(u_d.mean(dim=1) + cls_mix * d_cls, dim=-1)
+        d_gal = F.normalize(torch.einsum("bk,bkd->bd", gal_w, u_d) + cls_mix * d_cls, dim=-1)
         return self._apply_residual(v_pre, d_gal)
 
 
@@ -489,9 +495,23 @@ class CIRModelV21(nn.Module):
             s_perp_qt = orthogonal_complement_cosine(batch["ref_hub"], batch["tgt_hub"])
             sim_qt = sim_qt + gamma * s_perp_qt
 
+        # Mask off-diagonal duplicate targets in InfoNCE (critical under visual-neighborhood
+        # hard-batch sampling, where multiple queries sharing the same target image cluster together).
+        tgt_rows = batch["tgt_row"]
+        eye = torch.eye(b, dtype=torch.bool, device=device)
+        dup_tgt = (tgt_rows.unsqueeze(1) == tgt_rows.unsqueeze(0)) & (~eye)
+        valid_col = torch.cat([~dup_tgt, torch.ones((b, 1), dtype=torch.bool, device=device)], dim=1)
+
         logits = torch.cat([sim_qt, sim_qr], dim=1) * self.scale.float()
+        logits = logits.masked_fill(~valid_col, float("-inf"))
+        log_probs = F.log_softmax(logits, dim=-1)
         labels = torch.arange(b, device=device)
-        loss_nce = F.cross_entropy(logits, labels, label_smoothing=self.label_smoothing)
+        nll = -log_probs[labels, labels]
+        if self.label_smoothing > 0.0:
+            smooth = -(log_probs.masked_fill(~valid_col, 0.0)).sum(dim=-1) / valid_col.float().sum(dim=-1)
+            loss_nce = ((1.0 - self.label_smoothing) * nll + self.label_smoothing * smooth).mean()
+        else:
+            loss_nce = nll.mean()
         loss_kl = self._soft_kl_loss(q_vec, v_tgt, tgt_slots, batch.get("tgt_dino_cls"))
         total = loss_nce + self.kl_weight * loss_kl
 

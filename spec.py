@@ -25,22 +25,6 @@ HUB_RANK = 256
 HUB_EPS = 1e-2
 
 
-# ----------------------------------------------------------------- innovation 3 (local layer)
+# ----------------------------------------------------------------- local spectral modes
 # Every image is summarised by its top-k local orthogonal directions (derive.py --what modes).
 LOCAL_MODES = 12
-# M slots of the positive / negative local attribute queries.
-LOCAL_SLOTS = 4
-
-
-# ------------------------------------------------------------------------------- the method
-# Hidden width of the zero-initialised cross-space SwiGLU gate (innovation 1 + shadow of 3).
-GATE_HIDDEN = 512
-# Residual scale alpha at step 0: the gate output is exactly zero anyway (W_out zero-init), so
-# this only sets the size of the very first gradient step away from pure CLIP-H.
-GATE_ALPHA = 0.1
-# Rank of the LoRA adapter on the CLIP text tower.
-TEXT_LORA_RANK = 16
-TEXT_LORA_ALPHA = 32
-
-# Batch and candidate-pool bookkeeping shared by train.py and evaluate.py.
-POOL_PER_QUERY = 32            # online hard-negative rerank pool (always contains target + ref)

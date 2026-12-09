@@ -22,11 +22,13 @@ Example (run from CIR_code/):
 
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -34,7 +36,54 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import assets
 from data import load_split
 from derive import coords_path, hub_path
-from method import OrthogonalComplement, phi_displacement
+from spec import CLIP_DIM
+
+
+def phi_displacement(delta_q, delta_j, eps=1e-4):
+    """Step- and direction-aware alignment in [-1, 1]; equals 0 when delta_j = 0."""
+    num = 2.0 * (delta_q * delta_j).sum(dim=-1)
+    den = delta_q.square().sum(dim=-1) + delta_j.square().sum(dim=-1) + eps
+    return num / den
+
+
+class OrthogonalComplement(nn.Module):
+    """Query-adaptive soft orthogonal complement P_perp = I - U_D diag(w) U_D^T."""
+
+    def __init__(self, basis_h, sigma, tau0):
+        super().__init__()
+        if basis_h.ndim != 2 or basis_h.shape[0] != CLIP_DIM:
+            raise ValueError(f"U_H must be ({CLIP_DIM}, K), got {tuple(basis_h.shape)}")
+        rank = int(basis_h.shape[1])
+        sigma = sigma.float().reshape(-1)
+        self.register_buffer("basis_h", basis_h.float())
+        self.register_buffer("sigma", sigma)
+        tau0 = max(float(tau0), 1e-6)
+        raw = math.log(math.expm1(tau0)) if tau0 < 20.0 else tau0
+        self.raw_tau = nn.Parameter(torch.tensor(raw, dtype=torch.float32))
+
+    @property
+    def tau(self):
+        return F.softplus(self.raw_tau).clamp_min(1e-6)
+
+    def weights(self, delta_white):
+        proj = delta_white.float() @ self.basis_h
+        act = self.sigma.square().unsqueeze(0) * proj.square()
+        return act / (act + self.tau)
+
+    @staticmethod
+    def mask_strength(w):
+        return 2.0 * w - w.square()
+
+    @staticmethod
+    def masked_cosine(raw_inner, z_gal, norm_sq_gal, z_ref, norm_sq_ref, omega, eps=1e-6):
+        raw_inner = raw_inner.float()
+        z_gal, z_ref = z_gal.float(), z_ref.float()
+        norm_sq_gal, norm_sq_ref = norm_sq_gal.float(), norm_sq_ref.float()
+        omega = omega.float()
+        masked_inner = (omega * z_ref) @ z_gal.t()
+        kept_ref = (norm_sq_ref - (omega * z_ref.square()).sum(dim=-1)).clamp_min(eps).sqrt()
+        kept_gal = (norm_sq_gal.unsqueeze(0) - omega @ z_gal.square().t()).clamp_min(eps).sqrt()
+        return (raw_inner - masked_inner) / (kept_ref.unsqueeze(1) * kept_gal)
 
 
 def parse_args():

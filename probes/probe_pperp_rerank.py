@@ -55,7 +55,11 @@ def main():
     model, meta = load_v2_checkpoint(ckpt, args.clip_path, device)
     store = V2SplitStore(
         args.assets_root, args.dataset, "val",
-        need_dino_cls=True, need_dino_modes=model.flags["dino_proto"], need_hub=True, basis="static",
+        need_dino_cls=True,
+        need_dino_modes=model.flags["dino_proto"],
+        need_clip_modes=model.flags.get("dino_comp", False),
+        need_hub=True,
+        basis="static",
     )
 
     q_all, _, ref_rows = encode_all_queries(model, store, bench.queries, device, batch_size=256, num_workers=4)

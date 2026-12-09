@@ -19,8 +19,32 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset
 
 import assets
-from datapool import load_hub
-from derive import coords_path
+from derive import coords_path, hub_path
+
+
+def load_hub(assets_root, dataset, basis="static"):
+    """Load whitening matrices, top-K cross-covariance basis, and tau0 init."""
+    path = hub_path(assets_root, dataset)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Missing {path}. Run `python derive.py --dataset {dataset} --what hub` first."
+        )
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    if basis not in payload:
+        raise KeyError(f"{path} has no basis {basis!r}; rebuild with --clean.")
+    entry = payload[basis]
+    return {
+        "mu_H": payload["mu_H"].float(),
+        "W_H": payload["W_H"].float(),
+        "mu_D": payload["mu_D"].float(),
+        "W_D": payload["W_D"].float(),
+        "U_H": entry["U_H"].float(),
+        "U_D": entry["U_D"].float(),
+        "sigma": entry["sigma"].float(),
+        "tau0": float(entry["tau0"]),
+        "basis": basis,
+        "config": payload["config"],
+    }
 
 
 class V2SplitStore:
@@ -167,6 +191,7 @@ class TrainTripletDataset(Dataset):
         t = self.store.read_visual_item(self.tgt_rows[idx])
         sample = {
             "caption": self.captions[idx],
+            "tgt_row": self.tgt_rows[idx],
             "ref_global": r["global"],
             "ref_patch": r["patch"],
             "ref_value": r["value"],
@@ -211,6 +236,7 @@ def collate_train_batch(items):
     """Collate list of sample dicts into a clean tensor dict ready for move_batch_to_device."""
     out = {
         "captions": [x["caption"] for x in items],
+        "tgt_row": torch.tensor([x["tgt_row"] for x in items], dtype=torch.long),
         "ref_global": torch.stack([x["ref_global"] for x in items], dim=0),
         "ref_patch": torch.stack([x["ref_patch"] for x in items], dim=0),
         "ref_value": torch.stack([x["ref_value"] for x in items], dim=0),

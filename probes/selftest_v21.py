@@ -119,6 +119,21 @@ def test_v21_variants(device):
         unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
         assert not unused, f"{variant} has unused trainable parameters (would crash DDP): {unused[:5]}"
 
+        # Verify duplicate-target masking produces finite loss AND finite gradients.
+        opt.zero_grad(set_to_none=True)
+        dup_batch = dict(batch)
+        dup_rows = batch["tgt_row"].clone()
+        dup_rows[1] = dup_rows[0]
+        dup_batch["tgt_row"] = dup_rows
+        dup_loss, dup_metrics = model(dup_batch)
+        assert torch.isfinite(dup_loss) and dup_metrics["nce"] < 15.0, \
+            f"{variant} duplicate-target masking failed: nce={dup_metrics['nce']}"
+        dup_loss.backward()
+        bad_grads = [n for n, p in model.named_parameters()
+                     if p.requires_grad and (p.grad is None or not torch.isfinite(p.grad).all())]
+        assert not bad_grads, f"{variant} non-finite grad under duplicate-target mask: {bad_grads[:5]}"
+        opt.zero_grad(set_to_none=True)
+
         model.eval()
         with torch.inference_mode():
             q1, g1 = model.encode_query_batch(

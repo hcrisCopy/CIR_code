@@ -12,6 +12,7 @@ Examples (run from CIR_code/):
 
 import argparse
 import json
+import shutil
 import time
 from pathlib import Path
 
@@ -291,6 +292,8 @@ def main():
                 f"protocols={[p for p, _ in proto_list]} | {output}",
                 flush=True,
             )
+            if args.clean and output.exists():
+                shutil.rmtree(output)
             output.mkdir(parents=True, exist_ok=True)
         synchronize()
 
