@@ -374,7 +374,6 @@ def collate_train_batch(items):
         out["tgt_global"] = torch.stack([x["tgt_global"] for x in items], dim=0)
         out["tgt_patch"] = torch.stack([x["tgt_patch"] for x in items], dim=0)
         out["tgt_value"] = torch.stack([x["tgt_value"] for x in items], dim=0)
-    }
     for key in ("ref_dino_cls", "tgt_dino_cls", "ref_dino_modes", "tgt_dino_modes",
                 "ref_clip_modes", "tgt_clip_modes"):
         if key in items[0]:
