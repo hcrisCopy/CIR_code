@@ -71,7 +71,7 @@ Outputs: `../CIR_data/analysis/probe_geometry/`, `../CIR_data/analysis/probe_kee
 ## 4. Formal Training (V2.1, Single GPU & 8-GPU DDP)
 
 Four clean ablation variants via `--variant`:
-- `v21_base`: V2.0-anchored symmetric multi-grain prototypes + zero-init Text-Guided 256-Patch CrossAttn residual + decoupled safe Query skip (`[0.4, 1.2]`) + ConText-CIR bidirectional `[targets|refs]` InfoNCE + calm `logit_scale` (`init=14, clamp 20`) + CLIP `L_klp` (100% frozen CLIP-ViT-H).
+- `v21_base`: V2.0-anchored symmetric multi-grain prototypes + zero-init Text-Guided 256-Patch CrossAttn residual + decoupled Query skip (`[0.0, 0.8]`) + ConText-CIR bidirectional `[targets|refs]` InfoNCE + calm `logit_scale` (`init=14, clamp 20`) + CLIP `L_klp` (100% frozen CLIP-ViT-H).
 - `v21_dino_comp`: `v21_base` + decoupled DINOv3 visual-preservation space (`ComplementDinoSpaceHead`, zero CLIP drift, trained with auxiliary `L_dino`).
 - `v21_dual_kl`: `v21_dino_comp` + dual-space (`CLIP + DINOv3`) soft relational teacher `L_klp`.
 - `v21_ours`: `v21_dual_kl` + bug-fixed static Hub `P_perp` preservation scorer (candidate targets only).

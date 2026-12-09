@@ -203,8 +203,9 @@ class SymmetricComposerV21(nn.Module):
 
         # Gallery skip stays anchored (matching V2.0 gal_cos ~ 0.85).
         self.skip_gal_logit = nn.Parameter(torch.tensor(0.0))  # 1.2 in [0.6, 1.8]
-        # Query skip is decoupled and per-query adaptive, safely lower-bounded at 0.40 so the
-        # reference visual identity can NEVER collapse while still allowing big comparative edits.
+        # Query skip is decoupled and per-query adaptive in [0.0, 0.80] (init 0.40):
+        # reference identity is already represented by 4 global + 8 local prototypes inside
+        # RemainGate, so allowing q_skip -> 0 frees large comparative edits without losing ref.
         self.q_skip_gate = nn.Sequential(
             nn.LayerNorm(dim * 2),
             nn.Dropout(dropout),
@@ -214,7 +215,7 @@ class SymmetricComposerV21(nn.Module):
             nn.Linear(dim // 4, 1),
         )
         nn.init.zeros_(self.q_skip_gate[-1].weight)
-        nn.init.zeros_(self.q_skip_gate[-1].bias)  # starts at 0.80 in [0.40, 1.20]
+        nn.init.zeros_(self.q_skip_gate[-1].bias)  # starts at 0.40 in [0.0, 0.80]
 
     @property
     def skip_gal(self):
@@ -239,7 +240,7 @@ class SymmetricComposerV21(nn.Module):
         w_m = self.remain_gate(torch.cat([cup, f_mod], dim=-1))
         fused_proto = w_r * f_ref_ctx + w_m * f_mod
 
-        q_skip = 0.4 + 0.8 * torch.sigmoid(self.q_skip_gate(torch.cat([ref_global, text_eos], dim=-1)))
+        q_skip = 0.8 * torch.sigmoid(self.q_skip_gate(torch.cat([ref_global, text_eos], dim=-1)))
         vec = F.normalize(fused_proto.mean(dim=1) + q_skip * ref_global, dim=-1)
         return vec, fused_proto, q_skip
 
