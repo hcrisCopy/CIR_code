@@ -747,11 +747,11 @@ class CIRModelV21(nn.Module):
             if valid_rows.any():
                 sim_on = ((v_all @ v_all.t()) / self.kl_temp).masked_fill(same_img, float("-inf"))
                 sim_an = ((a_all @ a_all.t()) / self.kl_temp).masked_fill(same_img, float("-inf"))
-                loss_mrc = F.kl_div(
-                    F.log_softmax(sim_on[valid_rows], dim=-1),
-                    F.softmax(sim_an[valid_rows].detach(), dim=-1),
-                    reduction="batchmean",
-                )
+                valid_elem = ~same_img[valid_rows]
+                log_p = F.log_softmax(sim_on[valid_rows], dim=-1).masked_fill(~valid_elem, 0.0)
+                p_an = F.softmax(sim_an[valid_rows].detach(), dim=-1).masked_fill(~valid_elem, 0.0)
+                log_an = p_an.clamp_min(1e-12).log()
+                loss_mrc = (p_an * (log_an - log_p)).masked_fill(~valid_elem, 0.0).sum(dim=-1).mean()
 
         total = (
             loss_nce

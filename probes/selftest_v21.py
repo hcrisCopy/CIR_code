@@ -118,6 +118,9 @@ def test_online_vision(device):
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
             loss, metrics = model(batch)
+        assert torch.isfinite(loss), f"online {variant} non-finite loss: {loss}"
+        for k, v in metrics.items():
+            assert torch.isfinite(torch.tensor(v)), f"online {variant} non-finite metric {k}={v}"
         loss.backward()
         unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
         assert not unused, f"online {variant} has unused trainable params: {unused[:5]}"
