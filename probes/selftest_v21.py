@@ -32,9 +32,9 @@ from train_v2 import step_with_optional_wrf
 
 def test_hard_batch_sampler():
     torch.manual_seed(42)
-    # 4 well-separated synthetic visual clusters of 256 samples each (N=1024).
-    centers = F.normalize(torch.randn(4, 64), dim=-1)
-    labels = torch.arange(4).repeat_interleave(256)
+    # 16 well-separated synthetic visual clusters of 64 samples each (N=1024).
+    centers = F.normalize(torch.randn(16, 64), dim=-1)
+    labels = torch.arange(16).repeat_interleave(64)
     feats = F.normalize(centers[labels] + 0.15 * torch.randn(1024, 64), dim=-1)
 
     hard = VisualNeighborhoodBatchSampler(feats, batch_size=64, cluster_size=16, world=1, rank=0, seed=42)
