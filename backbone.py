@@ -159,11 +159,13 @@ class ClipTower(nn.Module):
         if hidden.shape[1] != CLIP_TOKENS + 1:
             raise ValueError(f"CLIP produced {hidden.shape[1]} tokens, expected {CLIP_TOKENS + 1}.")
         pooled_row = out.pooler_output if out.pooler_output is not None else hidden[:, 0, :]
+        # Match open_clip ln_post(x): normalize patch tokens with post_layernorm before visual_projection.
+        patch_normed = self.model.vision_model.post_layernorm(hidden[:, 1:, :])
         val_tokens = capture["value"][:, 1:, :]
 
         proj = self.model.visual_projection
         clip_global = F.normalize(proj(pooled_row).float(), dim=-1)
-        clip_patch = F.normalize(proj(hidden[:, 1:, :]).float(), dim=-1)
+        clip_patch = F.normalize(proj(patch_normed).float(), dim=-1)
         clip_value = F.normalize(proj(val_tokens).float(), dim=-1)
         return clip_global, clip_patch, clip_value
 

@@ -204,7 +204,7 @@ def test_v21_variants(device):
 
         groups = model.parameter_groups(text_lr=3e-6, head_lr=1e-4, weight_decay=5e-2)
         scale_grp = [g for g in groups if g["name"] == "logit_scale"][0]
-        assert scale_grp["weight_decay"] == 0.0 and abs(scale_grp["lr"] - 2e-4) < 1e-9
+        assert scale_grp["weight_decay"] == 0.0 and abs(scale_grp["lr"] - 1e-4) < 1e-9
 
         opt = torch.optim.AdamW(groups)
         # Note: step_with_optional_wrf uses cuda autocast when CUDA is available; run cleanly on CPU too.
@@ -231,7 +231,7 @@ def test_v21_variants(device):
         for k, v in metrics.items():
             assert torch.isfinite(torch.tensor(v)), f"{variant} non-finite metric {k}={v}"
         assert metrics["gal_cos"] > 0.90, f"{variant} step-0 gallery cosine too low: {metrics['gal_cos']}"
-        assert 12.0 <= metrics["scale"] <= 16.0, f"{variant} unexpected init scale: {metrics['scale']}"
+        assert 9.0 <= metrics["scale"] <= 13.0, f"{variant} unexpected init scale: {metrics['scale']}"
 
         unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
         assert not unused, f"{variant} has unused trainable parameters (would crash DDP): {unused[:5]}"

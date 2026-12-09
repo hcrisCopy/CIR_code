@@ -88,14 +88,14 @@ def parse_args():
                         help="L2-scaled spherical Gaussian jitter norm on cached visual features during training.")
     parser.add_argument("--label-smoothing", type=float, default=0.05)
     parser.add_argument("--kl-temp", type=float, default=0.1)
-    parser.add_argument("--kl-weight", type=float, default=1.0)
+    parser.add_argument("--kl-weight", type=float, default=0.5)
     parser.add_argument("--dino-kl-weight", type=float, default=0.35,
                         help="DINOv3 share in dual-space soft KL teacher (used when dual_kl=True).")
-    parser.add_argument("--dino-alpha-max", type=float, default=0.25,
+    parser.add_argument("--dino-alpha-max", type=float, default=0.12,
                         help="Hard upper bound on Decoupled DINOv3 space fusion weight beta (or V2.0 alpha).")
     parser.add_argument("--dino-aux-weight", type=float, default=0.3,
                         help="Weight on auxiliary direct DINOv3-space InfoNCE loss L_dino (V2.1).")
-    parser.add_argument("--hub-gamma-max", type=float, default=0.18,
+    parser.add_argument("--hub-gamma-max", type=float, default=0.15,
                         help="Hard upper bound on StaticHubScorer P_perp gate.")
     parser.add_argument("--phi-weight", type=float, default=0.2,
                         help="Weight on displacement alignment loss L_phi (used in V2.0 v2_ours).")

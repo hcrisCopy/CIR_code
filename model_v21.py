@@ -365,8 +365,8 @@ class CIRModelV21(nn.Module):
 
     def __init__(self, clip_tower, variant="v21_base", dropout=0.5,
                  patch_drop=0.4, feat_noise=0.25, label_smoothing=0.05,
-                 kl_temp=0.1, kl_weight=1.0, dino_kl_weight=0.35,
-                 dino_alpha_max=0.25, hub_gamma_max=0.18, ref_margin=0.0,
+                 kl_temp=0.1, kl_weight=0.5, dino_kl_weight=0.35,
+                 dino_alpha_max=0.12, hub_gamma_max=0.15, ref_margin=0.0,
                  dino_aux_weight=0.3, online_vision=False,
                  unfreeze_vision_layers=0, grad_checkpoint=False):
         super().__init__()
@@ -420,12 +420,13 @@ class CIRModelV21(nn.Module):
             if raw_flags["pperp"] else None
         )
 
-        # Calm retrieval temperature matching ConText-CIR (1/0.07 = 14.3), clamped <= 20.0.
-        self.logit_scale = nn.Parameter(torch.tensor(math.log(14.0)))
+        # Calm retrieval temperature matching V2.0 (10.5) & COMBINER (10.0), clamped <= 15.0 to
+        # prevent softmax saturation / Ep 3-4 memorization on 18k-28k CIR datasets.
+        self.logit_scale = nn.Parameter(torch.tensor(math.log(11.0)))
 
     @property
     def scale(self):
-        return self.logit_scale.exp().clamp(8.0, 20.0)
+        return self.logit_scale.exp().clamp(8.0, 15.0)
 
     def parameter_groups(self, text_lr, head_lr, weight_decay, vision_lr=1e-5):
         """Clean param groups: CLIP text, optional top-K CLIP vision, head, and scales (wd=0)."""
@@ -452,7 +453,7 @@ class CIRModelV21(nn.Module):
             )
         groups.extend([
             {"params": head_params, "lr": head_lr, "weight_decay": weight_decay, "name": "head"},
-            {"params": scale_params, "lr": head_lr * 2.0, "weight_decay": 0.0, "name": "logit_scale"},
+            {"params": scale_params, "lr": head_lr, "weight_decay": 0.0, "name": "logit_scale"},
         ])
         return groups
 
@@ -565,12 +566,10 @@ class CIRModelV21(nn.Module):
         eye = torch.eye(b, dtype=torch.bool, device=device)
 
         tgt_rows = batch["tgt_row"]
-        ref_rows = batch["ref_row"]
         dup_t = (tgt_rows.unsqueeze(1) == tgt_rows.unsqueeze(0)) & (~eye)
-        # Never treat a reference column that equals query i's ground-truth target as negative.
-        dup_r = (tgt_rows.unsqueeze(1) == ref_rows.unsqueeze(0))
-        valid_q2c = torch.cat([~dup_t, ~dup_r], dim=1)
-        valid_t2q = ~dup_t.t()
+        # One-way q -> [targets (B), self_ref (1)] matching V2.0 (zero overfitting) & COMBINER:
+        # avoids ill-posed reverse t->q memorization on 18k FashionIQ pairs.
+        valid_col = torch.cat([~dup_t, torch.ones((b, 1), dtype=torch.bool, device=device)], dim=1)
 
         text_words, text_mask, text_eos = self.clip.encode_text(batch["captions"], device)
 
@@ -588,14 +587,22 @@ class CIRModelV21(nn.Module):
         v_tgt, tgt_proto = self.composer.encode_gallery(f_tgt, t_g)
         v_ref, _ = self.composer.encode_gallery(f_ref, r_g)
 
-        sim_qt = q_c.float() @ v_tgt.float().t()  # [B, B]
-        sim_qr = q_c.float() @ v_ref.float().t()  # [B, B] — all B references as hard negatives!
-        if self.ref_margin > 0.0:
-            sim_qr = sim_qr + eye.float() * self.ref_margin
+        sim_clip_qt = q_c.float() @ v_tgt.float().t()                                   # [B, B]
+        sim_clip_qr = (q_c.float() * v_ref.float()).sum(dim=-1, keepdim=True) + self.ref_margin  # [B, 1]
 
-        # Space 2: Decoupled DINOv3 preservation space (zero drift to CLIP embeddings).
+        # Space 1 (CLIP) trained with 100% pure, un-stolen gradients (never diluted by Space 2).
+        scale = self.scale.float()
+        loss_nce = masked_smooth_ce(
+            torch.cat([sim_clip_qt, sim_clip_qr], dim=1) * scale,
+            labels, valid_col, self.label_smoothing,
+        )
+        loss_kl = self._soft_kl_loss(q_c, v_tgt, tgt_proto, batch.get("tgt_dino_cls"))
+
+        # Space 2 (DINOv3) trained independently on its own one-way InfoNCE.
         beta_mean, loss_dino_val = 0.0, 0.0
         loss_dino = torch.zeros((), device=device)
+        s_dino_qt = None
+        beta = None
         if self.dino_head is not None:
             q_d = self.dino_head.encode_query(
                 batch["ref_clip_modes"], batch["ref_dino_modes"], batch["ref_dino_cls"],
@@ -607,44 +614,34 @@ class CIRModelV21(nn.Module):
             beta_mean = float(beta.detach().mean().item())
 
             s_dino_qt = q_d.float() @ v_dt.float().t()
-            s_dino_qr = q_d.float() @ v_dr.float().t()
-            # Auxiliary direct InfoNCE in DINOv3 space so Space 2 receives full-strength supervision.
+            s_dino_qr = (q_d.float() * v_dr.float()).sum(dim=-1, keepdim=True)
             d_scale = self.dino_head.scale.float()
-            loss_dino_q = masked_smooth_ce(
-                torch.cat([s_dino_qt, s_dino_qr], dim=1) * d_scale, labels, valid_q2c, self.label_smoothing,
+            loss_dino = masked_smooth_ce(
+                torch.cat([s_dino_qt, s_dino_qr], dim=1) * d_scale,
+                labels, valid_col, self.label_smoothing,
             )
-            loss_dino_t = masked_smooth_ce(
-                s_dino_qt.t() * d_scale, labels, valid_t2q, self.label_smoothing,
-            )
-            loss_dino = 0.5 * (loss_dino_q + loss_dino_t)
             loss_dino_val = float(loss_dino.detach().item())
 
-            # Fuse into joint candidate targets ONLY (zero self-ref diagonal to avoid suicide bug).
-            sim_qt = sim_qt + beta * s_dino_qt
-            sim_qr = sim_qr + beta * s_dino_qr.masked_fill(eye, 0.0)
-
-        # Static Hub P_perp (strictly candidate targets & non-self references, NEVER self-ref!).
+        # Stop-gradient decoupled gate loss: trains ONLY beta_gate & gamma_gate on candidate
+        # targets without leaking gradients back into CLIP or DINOv3 encoders.
         gamma_mean = 0.0
-        if self.hub_scorer is not None:
-            gamma = self.hub_scorer.gamma(text_eos).float()  # [B, 1]
-            gamma_mean = float(gamma.detach().mean().item())
-            s_perp_qt = orthogonal_complement_cosine(batch["ref_hub"], batch["tgt_hub"])
-            s_perp_qr = orthogonal_complement_cosine(batch["ref_hub"], batch["ref_hub"]).masked_fill(eye, 0.0)
-            sim_qt = sim_qt + gamma * s_perp_qt
-            sim_qr = sim_qr + gamma * s_perp_qr
+        loss_gate = torch.zeros((), device=device)
+        if self.dino_head is not None or self.hub_scorer is not None:
+            fused_qt = sim_clip_qt.detach()
+            if s_dino_qt is not None:
+                fused_qt = fused_qt + beta * s_dino_qt.detach()
+            if self.hub_scorer is not None:
+                gamma = self.hub_scorer.gamma(text_eos).float()  # [B, 1]
+                gamma_mean = float(gamma.detach().mean().item())
+                s_perp_qt = orthogonal_complement_cosine(batch["ref_hub"], batch["tgt_hub"])
+                fused_qt = fused_qt + gamma * s_perp_qt
+            # Never add s_dino or P_perp to self-reference column.
+            loss_gate = masked_smooth_ce(
+                torch.cat([fused_qt, sim_clip_qr.detach()], dim=1) * scale.detach(),
+                labels, valid_col, self.label_smoothing,
+            )
 
-        # Bidirectional symmetric InfoNCE (ConText-CIR) over [targets | references].
-        scale = self.scale.float()
-        loss_q2c = masked_smooth_ce(
-            torch.cat([sim_qt, sim_qr], dim=1) * scale, labels, valid_q2c, self.label_smoothing,
-        )
-        loss_t2q = masked_smooth_ce(
-            sim_qt.t() * scale, labels, valid_t2q, self.label_smoothing,
-        )
-        loss_nce = 0.5 * (loss_q2c + loss_t2q)
-
-        loss_kl = self._soft_kl_loss(q_c, v_tgt, tgt_proto, batch.get("tgt_dino_cls"))
-        total = loss_nce + self.kl_weight * loss_kl + self.dino_aux_weight * loss_dino
+        total = loss_nce + self.kl_weight * loss_kl + self.dino_aux_weight * loss_dino + 0.5 * loss_gate
 
         with torch.no_grad():
             gal_clip_cos = float((v_tgt.float() * tgt_global.detach().float()).sum(dim=-1).mean().item())
