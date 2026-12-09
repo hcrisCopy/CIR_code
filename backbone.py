@@ -176,7 +176,7 @@ class ClipTower(nn.Module):
                                 return_tensors="pt")
         tokens = {key: value.to(device) for key, value in tokens.items()}
         mask = tokens["attention_mask"].bool()
-        output = self.model(**tokens)
+        output = self.model.text_model(**tokens)
         hidden = output.last_hidden_state
         if hidden.shape[-1] != self.text_width:
             raise ValueError(f"text hidden is {hidden.shape[-1]}d, expected {self.text_width}d")
@@ -184,7 +184,7 @@ class ClipTower(nn.Module):
         index = mask.sum(-1) - 1
         pooled = word[torch.arange(word.shape[0], device=word.device), index]
         # Same reason as the vision side: cosine, not an elementwise tolerance.
-        reference = F.normalize(output.text_embeds.detach().float(), dim=-1)
+        reference = F.normalize(self.model.text_projection(output.pooler_output).detach().float(), dim=-1)
         cosine = float((pooled.detach().float() * reference).sum(-1).min().item())
         if cosine < 0.999:
             raise RuntimeError(
