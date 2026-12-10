@@ -51,17 +51,40 @@ from spec import CLIP_DIM, CLIP_TOKENS
 
 VARIANT_CONFIG_V21 = {
     # Legacy V2.1 variants (kept for checkpoint backward compatibility)
-    "v21_base": dict(dino_comp=False, dual_kl=False, pperp=False),
-    "v21_dino_comp": dict(dino_comp=True, dual_kl=False, pperp=False),
-    "v21_dual_kl": dict(dino_comp=True, dual_kl=True, pperp=False),
-    "v21_ours": dict(dino_comp=True, dual_kl=True, pperp=True),
+    "v21_base": dict(dino_comp=False, dual_kl=False, pperp=False, add_erase=False, twin_anneal=False),
+    "v21_dino_comp": dict(dino_comp=True, dual_kl=False, pperp=False, add_erase=False, twin_anneal=False),
+    "v21_dual_kl": dict(dino_comp=True, dual_kl=True, pperp=False, add_erase=False, twin_anneal=False),
+    "v21_ours": dict(dino_comp=True, dual_kl=True, pperp=True, add_erase=False, twin_anneal=False),
     # Clean V2.2 variants: drops noisy Space-2 MLP head (autopsy -0.28) and keeps pure
     # Space 1 (CLIP Local Edit) + Space 2 (O(K) Orthogonal Complement P_perp) + Dual-Space KL.
-    "v22_base": dict(dino_comp=False, dual_kl=False, pperp=False),
-    "v22_pperp": dict(dino_comp=False, dual_kl=False, pperp=True),
-    "v22_dual_kl": dict(dino_comp=False, dual_kl=True, pperp=False),
-    "v22_ours": dict(dino_comp=False, dual_kl=True, pperp=True),
+    "v22_base": dict(dino_comp=False, dual_kl=False, pperp=False, add_erase=False, twin_anneal=False),
+    "v22_pperp": dict(dino_comp=False, dual_kl=False, pperp=True, add_erase=False, twin_anneal=False),
+    "v22_dual_kl": dict(dino_comp=False, dual_kl=True, pperp=False, add_erase=False, twin_anneal=False),
+    "v22_ours": dict(dino_comp=False, dual_kl=True, pperp=True, add_erase=False, twin_anneal=False),
+    # V3.0 Symmetric Dual-Space Purification variants (SDP-CIR):
+    #   * v3_base:   Pillar 1 encoder alone (Decorrelated Add-and-Erase composer).
+    #   * v3_anneal: V2.2 + Pillar 2 Twin-Aware Power Annealing consistent in train & eval.
+    #   * v3_ours:   Full V3.0 (Decorrelated Add-and-Erase + Annealed P_perp^soft + Dual-Space KL).
+    "v3_base": dict(dino_comp=False, dual_kl=False, pperp=False, add_erase=True, twin_anneal=False),
+    "v3_anneal": dict(dino_comp=False, dual_kl=True, pperp=True, add_erase=False, twin_anneal=True),
+    "v3_ours": dict(dino_comp=False, dual_kl=True, pperp=True, add_erase=True, twin_anneal=True),
 }
+
+
+def slot_decorrelation_loss(protos, margin=0.30):
+    """Margin-based off-diagonal slot cosine regularizer + Shannon effective rank diagnostic."""
+    u = F.normalize(protos.float(), dim=-1, eps=1e-6)  # [B, U, D]
+    gram = torch.bmm(u, u.transpose(1, 2))             # [B, U, U]
+    k = u.shape[1]
+    eye = torch.eye(k, dtype=torch.bool, device=u.device).unsqueeze(0)
+    off = gram.masked_select(~eye).abs()
+    loss = F.relu(off - float(margin)).pow(2).mean()
+    with torch.no_grad():
+        g_sub = gram[: min(32, gram.shape[0])]
+        evals = torch.linalg.eigvalsh(g_sub).clamp_min(1e-12)
+        p = evals / evals.sum(dim=-1, keepdim=True)
+        eff_rank = float((-(p * p.log()).sum(dim=-1)).exp().mean().item())
+    return loss, eff_rank
 
 
 def masked_smooth_ce(logits, labels, valid_mask, label_smoothing=0.05):
@@ -182,12 +205,13 @@ class SymmetricComposerV21(nn.Module):
     """V2.0 SymmetricComposer + TextGuidedPatchReader + decoupled safe Query/Gallery skips."""
 
     def __init__(self, dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=0.5,
-                 tangent_edit=False, free_skips=False):
+                 tangent_edit=False, free_skips=False, add_erase=False):
         super().__init__()
         self.dim = dim
         self.num_proto = num_proto
         self.tangent_edit = bool(tangent_edit)
         self.free_skips = bool(free_skips)
+        self.add_erase = bool(add_erase)
 
         self.xattn_q_norm = nn.LayerNorm(dim)
         self.xattn_kv_norm = nn.LayerNorm(dim)
@@ -210,6 +234,30 @@ class SymmetricComposerV21(nn.Module):
             nn.Linear(dim, 1),
             nn.Sigmoid(),
         )
+
+        # V3.0 Pillar 1: Zero-initialized signed Add-and-Erase gates (exact V2.2 geometry at step 0).
+        if self.add_erase:
+            self.sign_mod_gate = nn.Sequential(
+                nn.LayerNorm(dim * 3),
+                nn.Linear(dim * 3, dim // 2),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(dim // 2, 1),
+            )
+            self.erase_ref_gate = nn.Sequential(
+                nn.LayerNorm(dim * 3),
+                nn.Linear(dim * 3, dim // 2),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(dim // 2, 1),
+            )
+            nn.init.zeros_(self.sign_mod_gate[-1].weight)
+            nn.init.zeros_(self.sign_mod_gate[-1].bias)
+            nn.init.zeros_(self.erase_ref_gate[-1].weight)
+            nn.init.zeros_(self.erase_ref_gate[-1].bias)
+        else:
+            self.sign_mod_gate = None
+            self.erase_ref_gate = None
 
         # Gallery skip starts at 1.20 for step-0 geometry; free_skips widens range to [0.2, 1.6]
         # so fine-grained local patches can speak loudly on CIRR subsets without altering step 0.
@@ -251,7 +299,15 @@ class SymmetricComposerV21(nn.Module):
         cup = self._compose_saa(torch.cat([f_ref_ctx, f_mod], dim=1))
         w_r = self.remain_gate(torch.cat([cup, f_ref_ctx], dim=-1))
         w_m = self.remain_gate(torch.cat([cup, f_mod], dim=-1))
-        fused_proto = w_r * f_ref_ctx + w_m * f_mod
+        if self.add_erase:
+            teos_exp = text_eos.unsqueeze(1).expand_as(f_mod)
+            delta_m = torch.tanh(self.sign_mod_gate(torch.cat([cup, f_mod, teos_exp], dim=-1)))
+            e_r = torch.tanh(self.erase_ref_gate(torch.cat([cup, f_ref_ctx, teos_exp], dim=-1)))
+            f_mod_u = F.normalize(f_mod.float(), dim=-1, eps=1e-6).to(f_ref_ctx.dtype)
+            proj = (f_ref_ctx * f_mod_u).sum(dim=-1, keepdim=True) * f_mod_u
+            fused_proto = w_r * f_ref_ctx - e_r * proj + (w_m + delta_m) * f_mod
+        else:
+            fused_proto = w_r * f_ref_ctx + w_m * f_mod
 
         if self.tangent_edit:
             # Geodesic rotation on S^{d-1}: project edit vector orthogonally onto tangent space T_{r}S^{d-1},
@@ -400,10 +456,11 @@ class CIRModelV21(nn.Module):
                  unfreeze_vision_layers=0, unfreeze_text_layers=0,
                  grad_checkpoint=False, clip_dropout=0.0,
                  tangent_edit=False, mrc_weight=0.0, free_skips=False,
-                 gate_topk=0):
+                 gate_topk=0, add_erase=None, twin_anneal_k=None,
+                 slot_ortho_weight=0.0, slot_ortho_margin=0.30):
         super().__init__()
         if variant not in VARIANT_CONFIG_V21:
-            raise ValueError(f"Unknown V2.1/V2.2 variant {variant!r}; choose from {sorted(VARIANT_CONFIG_V21)}.")
+            raise ValueError(f"Unknown V2.1/V2.2/V3.0 variant {variant!r}; choose from {sorted(VARIANT_CONFIG_V21)}.")
         self.variant = variant
         self.online_vision = bool(online_vision)
         self.unfreeze_vision_layers = int(unfreeze_vision_layers) if self.online_vision else 0
@@ -414,6 +471,13 @@ class CIRModelV21(nn.Module):
         self.free_skips = bool(free_skips)
         self.gate_topk = int(gate_topk)
         raw_flags = VARIANT_CONFIG_V21[variant]
+        self.add_erase = raw_flags.get("add_erase", False) if add_erase is None else bool(add_erase)
+        if twin_anneal_k is None:
+            self.twin_anneal_k = 4.0 if raw_flags.get("twin_anneal", False) else 0.0
+        else:
+            self.twin_anneal_k = float(twin_anneal_k)
+        self.slot_ortho_weight = float(slot_ortho_weight)
+        self.slot_ortho_margin = float(slot_ortho_margin)
         self.flags = {
             "dual_kl": raw_flags["dual_kl"],
             "dino_proto": raw_flags["dino_comp"],
@@ -421,6 +485,8 @@ class CIRModelV21(nn.Module):
             "dino_space": raw_flags["dino_comp"],
             "hub_phi": raw_flags["pperp"],
             "pperp": raw_flags["pperp"],
+            "add_erase": self.add_erase,
+            "twin_anneal": self.twin_anneal_k > 0.0,
         }
         self.label_smoothing = float(label_smoothing)
         self.kl_temp = float(kl_temp)
@@ -456,6 +522,7 @@ class CIRModelV21(nn.Module):
         self.composer = SymmetricComposerV21(
             dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=dropout,
             tangent_edit=self.tangent_edit, free_skips=self.free_skips,
+            add_erase=self.add_erase,
         )
 
         # Offline DINOv3 caches have no online crop augmentation, so always keep spherical jitter
@@ -589,12 +656,18 @@ class CIRModelV21(nn.Module):
             aux["beta"] = self.dino_head.beta(text_eos)
         if self.hub_scorer is not None:
             aux["gamma"] = self.hub_scorer.gamma(text_eos)
+            v_ref, _ = self.composer.encode_gallery(f_ref, g)
+            aux["v_ref"] = F.normalize(v_ref, dim=-1)
         return q_c, (aux if aux else None)
 
     def score_queries(self, q_vec, gal_vec, aux=None, ref_hub=None, gal_hub=None,
-                      ref_rows=None, gal_rows=None, gal_dino=None):
-        """Factorized Dual-Space retrieval score: S_clip + beta*S_dino + gamma*P_perp."""
+                      ref_rows=None, gal_rows=None, gal_dino=None,
+                      twin_anneal_k=None, qb_bias=None, qb_beta=0.0):
+        """Purified Dual-Space score: (q_c^T v_c - beta*b_j) + gamma * alpha(r,j) * P_perp^soft."""
         sim = q_vec.float() @ gal_vec.float().t()
+        if qb_bias is not None and float(qb_beta) > 0.0:
+            sim = sim - float(qb_beta) * qb_bias.float().to(sim.device).unsqueeze(0)
+
         self_mask = None
         if ref_rows is not None and gal_rows is not None:
             r_t = torch.as_tensor(ref_rows, device=sim.device).unsqueeze(1)
@@ -611,8 +684,14 @@ class CIRModelV21(nn.Module):
 
         if self.hub_scorer is not None:
             if aux is None or "gamma" not in aux or ref_hub is None or gal_hub is None:
-                raise ValueError("v21_ours requires aux['gamma'], ref_hub, and gal_hub for scoring.")
+                raise ValueError("pperp scoring requires aux['gamma'], ref_hub, and gal_hub.")
             p_perp = orthogonal_complement_cosine(ref_hub, gal_hub)
+            k_eff = self.twin_anneal_k if twin_anneal_k is None else float(twin_anneal_k)
+            if k_eff > 0.0:
+                if "v_ref" not in aux:
+                    raise ValueError("Twin-Aware Annealing requires aux['v_ref'] from encode_query_batch.")
+                clip_prox = (aux["v_ref"].float() @ gal_vec.float().t()).clamp(0.0, 1.0)
+                p_perp = (1.0 - clip_prox.pow(k_eff)) * p_perp
             if self_mask is not None:
                 p_perp = p_perp.masked_fill(self_mask, 0.0)
             sim = sim + aux["gamma"].float() * p_perp
@@ -675,7 +754,7 @@ class CIRModelV21(nn.Module):
         )
         f_mod = self.text_enc(text_eos, text_words, text_mask)
 
-        q_c, _, q_skip = self.composer.compose_query(
+        q_c, fused_proto, q_skip = self.composer.compose_query(
             f_ref, r_g, r_sp256, r_pmask, f_mod, text_words, text_mask, text_eos,
         )
         v_tgt, tgt_proto = self.composer.encode_gallery(f_tgt, t_g)
@@ -738,6 +817,9 @@ class CIRModelV21(nn.Module):
                 gamma = self.hub_scorer.gamma(text_eos).float()  # [B, 1]
                 gamma_mean = float(gamma.detach().mean().item())
                 s_perp_qt = orthogonal_complement_cosine(batch["ref_hub"], batch["tgt_hub"])
+                if self.twin_anneal_k > 0.0:
+                    prox_rt = (v_ref.detach().float() @ v_tgt.detach().float().t()).clamp(0.0, 1.0)
+                    s_perp_qt = (1.0 - prox_rt.pow(self.twin_anneal_k)) * s_perp_qt
                 fused_qt = fused_qt + gamma * s_perp_qt
             if self.gate_topk > 0 and b > 1:
                 # Hard-Boundary Gate Calibration: train gates strictly on each query's positive
@@ -785,12 +867,21 @@ class CIRModelV21(nn.Module):
                 log_an = p_an.clamp_min(1e-12).log()
                 loss_mrc = (p_an * (log_an - log_p)).masked_fill(~valid_elem, 0.0).sum(dim=-1).mean()
 
+        # V3.0 Pillar 1: 12-slot prototype decorrelation loss + online effective rank monitor.
+        l_oq, rank_q = slot_decorrelation_loss(fused_proto, margin=self.slot_ortho_margin)
+        if self.slot_ortho_weight > 0.0:
+            l_ot, _ = slot_decorrelation_loss(tgt_proto, margin=self.slot_ortho_margin)
+            loss_ortho = 0.5 * (l_oq + l_ot)
+        else:
+            loss_ortho = torch.zeros((), device=device)
+
         total = (
             loss_nce
             + self.kl_weight * loss_kl
             + self.dino_aux_weight * loss_dino
             + 0.5 * loss_gate
             + self.mrc_weight * loss_mrc
+            + self.slot_ortho_weight * loss_ortho
         )
 
         with torch.no_grad():
@@ -801,6 +892,8 @@ class CIRModelV21(nn.Module):
             "nce": float(loss_nce.detach().item()),
             "kl": float(loss_kl.detach().item()),
             "mrc": float(loss_mrc.detach().item()),
+            "ortho": float(loss_ortho.detach().item()),
+            "slot_rank": rank_q,
             "phi": loss_dino_val,
             "scale": float(self.scale.detach().item()),
             "gal_cos": gal_clip_cos,

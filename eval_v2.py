@@ -12,10 +12,12 @@ Examples (run from CIR_code/):
 
 import argparse
 import json
+import math
 import shutil
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
@@ -43,6 +45,16 @@ def parse_args():
     parser.add_argument("--checkpoint", type=Path, help="Defaults to <run>/train/best.pt.")
     parser.add_argument("--protocol", choices=["both", "standard", "combiner"], default="both",
                         help="FashionIQ gallery protocol (ignored on CIRR).")
+    parser.add_argument("--twin-anneal-k", type=float, default=-1.0,
+                        help="Override Twin-Aware Power Annealing k (<0 uses checkpoint setting; 0 disables; e.g. 4.0).")
+    parser.add_argument("--qb-beta", type=float, default=0.0,
+                        help="Static offline train Query-Bank Hubness calibration weight beta (0 disables; e.g. 0.50).")
+    parser.add_argument("--qb-tau", type=float, default=14.0,
+                        help="InfoNCE-dual LSE temperature tau for offline train Query-Bank Hubness calibration.")
+    parser.add_argument("--qb-size", type=int, default=4096,
+                        help="Max train queries per gallery pool for offline QB-Norm bank (seed=42).")
+    parser.add_argument("--qb-mode", choices=["lse", "top20"], default="lse",
+                        help="Static Query-Bank hubness estimator (lse = InfoNCE-dual LSE, top20 = CSLS top-20 mean).")
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--block", type=int, default=256, help="Queries per resumable shard.")
@@ -167,7 +179,7 @@ def encode_all_queries(model, store, queries, device, batch_size=256, num_worker
         if aux is not None:
             if isinstance(aux, dict):
                 aux_chunks.append({
-                    k: (F.normalize(val.float(), dim=-1).cpu() if k == "q_d" else val.float().cpu())
+                    k: (F.normalize(val.float(), dim=-1).cpu() if k in ("q_d", "v_ref") else val.float().cpu())
                     for k, val in aux.items()
                 })
             else:
@@ -261,8 +273,61 @@ def evaluate_in_memory(model, bench, store, device, protocol="both",
     return summary, elapsed
 
 
+@torch.inference_mode()
+def compute_train_qb_biases(model, data_root, assets_root, dataset, gal_union, device,
+                            batch_size=256, num_workers=4, qb_size=4096, qb_tau=14.0,
+                            qb_mode="lse", basis="static", show_progress=False):
+    """Precompute static per-gallery Hubness biases strictly from the train split (zero val/test leakage)."""
+    tr_bench = load_split(data_root, dataset, "train", 0, show_progress=False, combiner_training=True)
+    online = bool(getattr(model, "online_vision", False))
+    flags = model.flags
+    tr_store = V2SplitStore(
+        assets_root, dataset, "train",
+        need_clip_cache=not online,
+        need_dino_cls=(flags["dual_kl"] or flags["dino_proto"] or flags["hub_phi"]),
+        need_dino_modes=flags["dino_proto"],
+        need_clip_modes=flags.get("dino_comp", False),
+        need_hub=flags["hub_phi"],
+        basis=basis,
+    )
+    rng = np.random.default_rng(42)
+    pool_idx_by_cat = {}
+    chosen_set = set()
+    for cat in sorted(gal_union.keys()):
+        c_all = [i for i, q in enumerate(tr_bench.queries) if q.category == cat]
+        if not c_all:
+            raise ValueError(f"No train queries found for gallery pool category {cat!r} in {dataset}.")
+        n_c = min(int(qb_size), len(c_all))
+        picked = rng.choice(c_all, size=n_c, replace=False).tolist()
+        pool_idx_by_cat[cat] = picked
+        chosen_set.update(picked)
+
+    unique_idx = sorted(chosen_set)
+    pos_map = {orig_i: pos for pos, orig_i in enumerate(unique_idx)}
+    sub_queries = [tr_bench.queries[i] for i in unique_idx]
+    bank_q_cpu, _, _ = encode_all_queries(
+        model, tr_store, sub_queries, device, batch_size, num_workers,
+        show_progress=show_progress, image_paths=tr_bench.image_paths,
+    )
+    bank_q = bank_q_cpu.to(device)
+
+    for cat, g in gal_union.items():
+        pos = torch.tensor([pos_map[i] for i in pool_idx_by_cat[cat]], dtype=torch.long, device=device)
+        b_q = bank_q[pos]  # [N_b, D]
+        n_b = b_q.shape[0]
+        sim = b_q.float() @ g["vec"].float().t()  # [N_b, M]
+        if qb_mode == "lse":
+            bias = (torch.logsumexp(sim * float(qb_tau), dim=0) - math.log(n_b)) / float(qb_tau)
+        elif qb_mode == "top20":
+            bias = torch.topk(sim, min(20, n_b), dim=0).values.mean(dim=0)
+        else:
+            raise ValueError(f"Unsupported qb_mode {qb_mode!r}.")
+        g["qb_bias"] = bias
+    return {cat: len(v) for cat, v in pool_idx_by_cat.items()}
+
+
 def build_v2_model(clip, variant, meta):
-    """Unified factory supporting both V2.0 (`v2_*`) and V2.1 (`v21_*`) variants."""
+    """Unified factory supporting V2.0 (`v2_*`), V2.1/V2.2 (`v21_*`, `v22_*`), and V3.0 (`v3_*`)."""
     if variant in VARIANT_CONFIG_V21:
         return CIRModelV21(
             clip,
@@ -287,6 +352,10 @@ def build_v2_model(clip, variant, meta):
             free_skips=meta.get("free_skips", False),
             mrc_weight=meta.get("mrc_weight", 0.0),
             gate_topk=meta.get("gate_topk", 0),
+            add_erase=meta.get("add_erase", None),
+            twin_anneal_k=meta.get("twin_anneal_k", None),
+            slot_ortho_weight=meta.get("slot_ortho_weight", 0.0),
+            slot_ortho_margin=meta.get("slot_ortho_margin", 0.30),
         )
     if variant in VARIANT_CONFIG:
         return CIRModelV2(
@@ -349,12 +418,20 @@ def main():
             basis=meta.get("basis", "static"),
         )
         proto_list = active_protocols(bench.dataset, args.protocol)
+        eval_anneal_k = (
+            float(getattr(model, "twin_anneal_k", 0.0))
+            if args.twin_anneal_k < 0.0 else float(args.twin_anneal_k)
+        )
 
         if rank == 0:
+            qb_info = (
+                f"qb={args.qb_mode}(beta={args.qb_beta:g},tau={args.qb_tau:g},N={args.qb_size})"
+                if args.qb_beta > 0.0 else "qb=off"
+            )
             print(
-                f"Eval V2 | {bench.dataset}/{bench.split} | {len(bench.queries)} queries | "
+                f"Eval V2/V3 | {bench.dataset}/{bench.split} | {len(bench.queries)} queries | "
                 f"variant={model.variant} | online_vis={online} | ckpt={ckpt.name} (ep={meta.get('epoch', '?')}) | "
-                f"protocols={[p for p, _ in proto_list]} | {output}",
+                f"anneal_k={eval_anneal_k:g} | {qb_info} | protocols={[p for p, _ in proto_list]} | {output}",
                 flush=True,
             )
             if args.clean and output.exists():
@@ -367,6 +444,16 @@ def main():
             model, store, union_gal, device, args.batch_size, args.num_workers,
             show_progress=(rank == 0), image_paths=bench.image_paths,
         )
+        qb_bank_sizes = None
+        if args.qb_beta > 0.0:
+            qb_bank_sizes = compute_train_qb_biases(
+                model, args.data_root, args.assets_root, args.dataset, gal_union, device,
+                batch_size=args.batch_size, num_workers=args.num_workers,
+                qb_size=args.qb_size, qb_tau=args.qb_tau, qb_mode=args.qb_mode,
+                basis=meta.get("basis", "static"), show_progress=(rank == 0),
+            )
+            if rank == 0:
+                print(f"Precomputed static train Query-Bank Hubness biases: {qb_bank_sizes}", flush=True)
 
         summary_all = {}
         need_hub = flags["hub_phi"]
@@ -390,6 +477,10 @@ def main():
                             if gal_union[cat]["dino"] is not None else None
                         ),
                         "hub": store.hub_slice(cat_rows, device) if need_hub else None,
+                        "qb_bias": (
+                            gal_union[cat]["qb_bias"][take.to(device)]
+                            if "qb_bias" in gal_union[cat] else None
+                        ),
                     }
 
             shard_dir = output / f"rankings_{pname}"
@@ -430,9 +521,12 @@ def main():
                         scores = model.score_queries(
                             qv, g["vec"], aux=aux_sub, ref_hub=rhub, gal_hub=g["hub"],
                             ref_rows=sub_ref_rows, gal_rows=g["rows"], gal_dino=g["dino"],
+                            twin_anneal_k=eval_anneal_k, qb_bias=g.get("qb_bias"), qb_beta=args.qb_beta,
                         ).cpu()
                     else:
                         scores = model.score_queries(qv, g["vec"], gamma=aux_sub, ref_hub=rhub, gal_hub=g["hub"]).cpu()
+                        if g.get("qb_bias") is not None and args.qb_beta > 0.0:
+                            scores = scores - float(args.qb_beta) * g["qb_bias"].float().cpu().unsqueeze(0)
                     for local_i, qi in enumerate(idx):
                         recs.append(rank_query(sub_queries[qi], g["names"], scores[local_i],
                                                g["pos"], mask_reference=mask_ref))
@@ -472,6 +566,12 @@ def main():
                 "variant": model.variant,
                 "checkpoint": str(ckpt),
                 "epoch": meta.get("epoch"),
+                "twin_anneal_k": eval_anneal_k,
+                "qb_beta": args.qb_beta,
+                "qb_tau": args.qb_tau,
+                "qb_size": args.qb_size,
+                "qb_mode": args.qb_mode,
+                "qb_bank_sizes": qb_bank_sizes,
                 "protocol_ref": PROTOCOL,
                 "scope_sha256": scope_signature(bench),
                 "results": summary_all,

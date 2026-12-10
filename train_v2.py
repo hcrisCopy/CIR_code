@@ -115,6 +115,14 @@ def parse_args():
                         help="Hard upper bound on StaticHubScorer P_perp gate.")
     parser.add_argument("--gate-topk", type=int, default=0,
                         help="Train P_perp gate strictly on top-K hardest CLIP confusers (0=all batch; e.g. 8).")
+    parser.add_argument("--twin-anneal-k", type=float, default=-1.0,
+                        help="Twin-Aware Power Annealing exponent k (<0 uses variant default: 4.0 for v3_*, 0 disables).")
+    parser.add_argument("--slot-ortho-weight", type=float, default=-1.0,
+                        help="12-slot prototype decorrelation weight (<0 uses variant default: 0.05 for v3_base/v3_ours, 0 disables).")
+    parser.add_argument("--slot-ortho-margin", type=float, default=0.30,
+                        help="Cosine margin for 12-slot decorrelation regularizer.")
+    parser.add_argument("--no-add-erase", action="store_true",
+                        help="Disable Add-and-Erase signed gates even on v3_* variants (ablation switch).")
     parser.add_argument("--phi-weight", type=float, default=0.2,
                         help="Weight on displacement alignment loss L_phi (used in V2.0 v2_ours).")
     parser.add_argument("--ref-margin", type=float, default=0.0,
@@ -315,7 +323,28 @@ def reduce_epoch_metrics(sums, count, device):
     return {k: round(float(vec[i].item() / total_n), 4) for i, k in enumerate(keys)}
 
 
+def resolve_v3_hparams(args):
+    """Resolve auto (-1) V3.0 hyperparameters deterministically from variant & explicit CLI flags."""
+    raw = ALL_VARIANTS[args.variant]
+    add_erase = False if args.no_add_erase else bool(raw.get("add_erase", False))
+    if args.twin_anneal_k < 0.0:
+        twin_anneal_k = 4.0 if raw.get("twin_anneal", False) else 0.0
+    else:
+        twin_anneal_k = float(args.twin_anneal_k)
+    if args.slot_ortho_weight < 0.0:
+        slot_ortho_weight = 0.05 if (args.variant.startswith("v3_") and add_erase) else 0.0
+    else:
+        slot_ortho_weight = float(args.slot_ortho_weight)
+    return {
+        "add_erase": add_erase,
+        "twin_anneal_k": twin_anneal_k,
+        "slot_ortho_weight": slot_ortho_weight,
+        "slot_ortho_margin": float(args.slot_ortho_margin),
+    }
+
+
 def build_meta(args, epoch, best_score):
+    v3_hp = resolve_v3_hparams(args)
     return {
         "dataset": args.dataset,
         "variant": args.variant,
@@ -332,6 +361,10 @@ def build_meta(args, epoch, best_score):
         "dino_aux_weight": args.dino_aux_weight,
         "hub_gamma_max": args.hub_gamma_max,
         "gate_topk": args.gate_topk,
+        "add_erase": v3_hp["add_erase"],
+        "twin_anneal_k": v3_hp["twin_anneal_k"],
+        "slot_ortho_weight": v3_hp["slot_ortho_weight"],
+        "slot_ortho_margin": v3_hp["slot_ortho_margin"],
         "phi_weight": args.phi_weight,
         "ref_margin": args.ref_margin,
         "hard_cluster_size": args.hard_cluster_size,
@@ -441,10 +474,11 @@ def main():
             if len(train_loader) == 0:
                 raise ValueError(f"Training set ({len(train_ds)}) is smaller than batch size ({args.batch_size * world}).")
 
-            if args.online_vision and not args.variant.startswith(("v21_", "v22_")):
-                raise ValueError("--online-vision is only supported for V2.1/V2.2 (`v21_*`, `v22_*`) variants.")
+            if args.online_vision and not args.variant.startswith(("v21_", "v22_", "v3_")):
+                raise ValueError("--online-vision is only supported for V2.1/V2.2/V3.0 (`v21_*`, `v22_*`, `v3_*`) variants.")
             clip = ClipTower(args.clip_path, need_text=True, need_vision=args.online_vision).to(device)
-            raw_model = build_v2_model(clip, args.variant, vars(args)).to(device)
+            model_cfg = {**vars(args), **resolve_v3_hparams(args)}
+            raw_model = build_v2_model(clip, args.variant, model_cfg).to(device)
 
             ddp_model = (
                 DDP(raw_model, device_ids=[device.index], find_unused_parameters=False)
@@ -491,13 +525,16 @@ def main():
                     f"vision={n_vis/1e6:.1f}M (top-{args.unfreeze_vision_layers} online, dino=0M frozen)"
                     if args.online_vision else "vision=0M frozen"
                 )
+                v3_hp = resolve_v3_hparams(args)
                 print(
-                    f"Train CIR V2 | {args.dataset} | variant={args.variant} | "
+                    f"Train CIR V2/V3 | {args.dataset} | variant={args.variant} | "
                     f"queries={len(train_ds)} | bs={args.batch_size}x{world} | epochs={args.epochs} | "
                     f"text_lr={args.text_lr:g} vis_lr={args.vision_lr:g} head_lr={args.head_lr:g} "
                     f"llrd={args.llrd:g} cdrop={args.clip_dropout:g} drop={args.dropout:g} "
                     f"pdrop={args.patch_drop:g} fnoise={args.feat_noise:g} mrc={args.mrc_weight:g} "
-                    f"gtopk={args.gate_topk} wrf={args.wrf_rho:g} ema={args.ema_decay:g} | "
+                    f"gtopk={args.gate_topk} add_erase={int(v3_hp['add_erase'])} "
+                    f"anneal_k={v3_hp['twin_anneal_k']:g} ortho={v3_hp['slot_ortho_weight']:g} "
+                    f"wrf={args.wrf_rho:g} ema={args.ema_decay:g} | "
                     f"params: text={n_text/1e6:.1f}M ({txt_tag}) {vis_info} head={n_head/1e6:.2f}M | {train_dir}",
                     flush=True,
                 )
@@ -597,12 +634,14 @@ def main():
                         if "q_skip" in train_metrics else ""
                     )
                     mrc_str = f" mrc={train_metrics['mrc']:.3f}" if train_metrics.get("mrc", 0.0) > 0.0 else ""
+                    ortho_str = f" ortho={train_metrics['ortho']:.3f}" if train_metrics.get("ortho", 0.0) > 0.0 else ""
+                    rank_str = f" srank={train_metrics['slot_rank']:.2f}" if "slot_rank" in train_metrics else ""
                     mark = " ★ NEW BEST" if improved else ""
                     print(
                         f"[Ep {epoch:02d}/{args.epochs:02d}] "
-                        f"loss={train_metrics['total']:.3f} (nce={train_metrics['nce']:.3f} kl={train_metrics['kl']:.3f}{mrc_str} phi={train_metrics['phi']:.3f}) | "
+                        f"loss={train_metrics['total']:.3f} (nce={train_metrics['nce']:.3f} kl={train_metrics['kl']:.3f}{mrc_str}{ortho_str} phi={train_metrics['phi']:.3f}) | "
                         f"gal_cos={train_metrics['gal_cos']:.3f} tau={train_metrics['scale']:.1f} "
-                        f"alpha={train_metrics['dino_alpha']:.3f} gamma={train_metrics['hub_gamma']:.3f}{gate_str} | "
+                        f"alpha={train_metrics['dino_alpha']:.3f} gamma={train_metrics['hub_gamma']:.3f}{gate_str}{rank_str} | "
                         f"{val_str} | {train_sec:.0f}s+{val_sec:.0f}s{mark}",
                         flush=True,
                     )
