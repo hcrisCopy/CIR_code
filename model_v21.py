@@ -181,11 +181,13 @@ class TextGuidedPatchReader(nn.Module):
 class SymmetricComposerV21(nn.Module):
     """V2.0 SymmetricComposer + TextGuidedPatchReader + decoupled safe Query/Gallery skips."""
 
-    def __init__(self, dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=0.5, tangent_edit=False):
+    def __init__(self, dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=0.5,
+                 tangent_edit=False, free_skips=False):
         super().__init__()
         self.dim = dim
         self.num_proto = num_proto
         self.tangent_edit = bool(tangent_edit)
+        self.free_skips = bool(free_skips)
 
         self.xattn_q_norm = nn.LayerNorm(dim)
         self.xattn_kv_norm = nn.LayerNorm(dim)
@@ -209,10 +211,12 @@ class SymmetricComposerV21(nn.Module):
             nn.Sigmoid(),
         )
 
-        # Gallery skip stays anchored (matching V2.0 gal_cos ~ 0.85).
-        self.skip_gal_logit = nn.Parameter(torch.tensor(0.0))  # 1.2 in [0.6, 1.8]
-        # Query skip is decoupled and per-query adaptive in [0.15, 0.85] (init 0.50):
-        # frees comparative edits without collapsing reference identity.
+        # Gallery skip starts at 1.20 for step-0 geometry; free_skips widens range to [0.2, 1.6]
+        # so fine-grained local patches can speak loudly on CIRR subsets without altering step 0.
+        init_gal_logit = math.log(2.5) if self.free_skips else 0.0
+        self.skip_gal_logit = nn.Parameter(torch.tensor(init_gal_logit))
+        # Query skip is decoupled and per-query adaptive (free_skips: [0.0, 0.80] init 0.40;
+        # legacy: [0.15, 0.85] init 0.50).
         self.q_skip_gate = nn.Sequential(
             nn.LayerNorm(dim * 2),
             nn.Dropout(dropout),
@@ -222,10 +226,12 @@ class SymmetricComposerV21(nn.Module):
             nn.Linear(dim // 4, 1),
         )
         nn.init.zeros_(self.q_skip_gate[-1].weight)
-        nn.init.zeros_(self.q_skip_gate[-1].bias)  # starts at 0.50 in [0.15, 0.85]
+        nn.init.zeros_(self.q_skip_gate[-1].bias)
 
     @property
     def skip_gal(self):
+        if self.free_skips:
+            return 0.2 + 1.4 * torch.sigmoid(self.skip_gal_logit)
         return 0.6 + 1.2 * torch.sigmoid(self.skip_gal_logit)
 
     def _compose_saa(self, pair_tokens):
@@ -260,7 +266,10 @@ class SymmetricComposerV21(nn.Module):
             vec = F.normalize(torch.cos(theta) * r_u + torch.sin(theta) * tangent_dir, dim=-1).to(ref_global.dtype)
             return vec, fused_proto, torch.cos(theta)
 
-        q_skip = 0.15 + 0.70 * torch.sigmoid(self.q_skip_gate(torch.cat([ref_global, text_eos], dim=-1)))
+        if self.free_skips:
+            q_skip = 0.80 * torch.sigmoid(self.q_skip_gate(torch.cat([ref_global, text_eos], dim=-1)))
+        else:
+            q_skip = 0.15 + 0.70 * torch.sigmoid(self.q_skip_gate(torch.cat([ref_global, text_eos], dim=-1)))
         vec = F.normalize(fused_proto.mean(dim=1) + q_skip * ref_global, dim=-1)
         return vec, fused_proto, q_skip
 
@@ -390,7 +399,7 @@ class CIRModelV21(nn.Module):
                  dino_aux_weight=0.3, online_vision=False,
                  unfreeze_vision_layers=0, unfreeze_text_layers=0,
                  grad_checkpoint=False, clip_dropout=0.0,
-                 tangent_edit=False, mrc_weight=0.0):
+                 tangent_edit=False, mrc_weight=0.0, free_skips=False):
         super().__init__()
         if variant not in VARIANT_CONFIG_V21:
             raise ValueError(f"Unknown V2.1/V2.2 variant {variant!r}; choose from {sorted(VARIANT_CONFIG_V21)}.")
@@ -401,6 +410,7 @@ class CIRModelV21(nn.Module):
         self.clip_dropout = float(clip_dropout)
         self.tangent_edit = bool(tangent_edit)
         self.mrc_weight = float(mrc_weight)
+        self.free_skips = bool(free_skips)
         raw_flags = VARIANT_CONFIG_V21[variant]
         self.flags = {
             "dual_kl": raw_flags["dual_kl"],
@@ -442,7 +452,8 @@ class CIRModelV21(nn.Module):
         )
         self.text_enc = TextPrototypeEncoder(dim=CLIP_DIM, p_glob=4, q_word=8, dropout=dropout)
         self.composer = SymmetricComposerV21(
-            dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=dropout, tangent_edit=self.tangent_edit,
+            dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=dropout,
+            tangent_edit=self.tangent_edit, free_skips=self.free_skips,
         )
 
         # Offline DINOv3 caches have no online crop augmentation, so always keep spherical jitter

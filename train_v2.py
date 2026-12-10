@@ -88,6 +88,8 @@ def parse_args():
                         help="Attention dropout inside unfrozen CLIP vision/text blocks during training (e.g. 0.1).")
     parser.add_argument("--tangent-edit", action="store_true",
                         help="Use orthogonal tangent-space geodesic rotation on S^{d-1} for query composition.")
+    parser.add_argument("--free-skips", action="store_true",
+                        help="Allow q_skip in [0.0, 0.80] and gal_skip in [0.2, 1.6] (init 1.20) for cross-scene edits.")
     parser.add_argument("--mrc-weight", type=float, default=0.0,
                         help="Weight on pretrained Matching Relation Constraint loss L_MRC (zero extra ViT forward).")
     parser.add_argument("--grad-checkpoint", action="store_true",
@@ -336,6 +338,7 @@ def build_meta(args, epoch, best_score):
         "unfreeze_text_layers": args.unfreeze_text_layers,
         "clip_dropout": args.clip_dropout,
         "tangent_edit": args.tangent_edit,
+        "free_skips": args.free_skips,
         "mrc_weight": args.mrc_weight,
         "grad_checkpoint": args.grad_checkpoint if args.online_vision else False,
         "llrd": args.llrd,
