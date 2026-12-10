@@ -286,6 +286,7 @@ def build_v2_model(clip, variant, meta):
             tangent_edit=meta.get("tangent_edit", False),
             free_skips=meta.get("free_skips", False),
             mrc_weight=meta.get("mrc_weight", 0.0),
+            gate_topk=meta.get("gate_topk", 0),
         )
     if variant in VARIANT_CONFIG:
         return CIRModelV2(

@@ -399,7 +399,8 @@ class CIRModelV21(nn.Module):
                  dino_aux_weight=0.3, online_vision=False,
                  unfreeze_vision_layers=0, unfreeze_text_layers=0,
                  grad_checkpoint=False, clip_dropout=0.0,
-                 tangent_edit=False, mrc_weight=0.0, free_skips=False):
+                 tangent_edit=False, mrc_weight=0.0, free_skips=False,
+                 gate_topk=0):
         super().__init__()
         if variant not in VARIANT_CONFIG_V21:
             raise ValueError(f"Unknown V2.1/V2.2 variant {variant!r}; choose from {sorted(VARIANT_CONFIG_V21)}.")
@@ -411,6 +412,7 @@ class CIRModelV21(nn.Module):
         self.tangent_edit = bool(tangent_edit)
         self.mrc_weight = float(mrc_weight)
         self.free_skips = bool(free_skips)
+        self.gate_topk = int(gate_topk)
         raw_flags = VARIANT_CONFIG_V21[variant]
         self.flags = {
             "dual_kl": raw_flags["dual_kl"],
@@ -737,11 +739,30 @@ class CIRModelV21(nn.Module):
                 gamma_mean = float(gamma.detach().mean().item())
                 s_perp_qt = orthogonal_complement_cosine(batch["ref_hub"], batch["tgt_hub"])
                 fused_qt = fused_qt + gamma * s_perp_qt
-            # Never add s_dino or P_perp to reference columns.
-            loss_gate = masked_smooth_ce(
-                torch.cat([fused_qt, sim_clip_qr.detach()], dim=1) * scale.detach(),
-                labels, valid_q2t, self.label_smoothing,
-            )
+            if self.gate_topk > 0 and b > 1:
+                # Hard-Boundary Gate Calibration: train gates strictly on each query's positive
+                # target plus its top-K hardest CLIP confusers so easy random negatives never
+                # over-saturate gamma on open-domain scenes (CIRR) while preserving FIQ gains.
+                neg_clip = sim_clip_qt.detach().masked_fill(eye | dup_t, float("-inf"))
+                k_sel = min(self.gate_topk, b - 1)
+                top_idx = torch.topk(neg_clip, k_sel, dim=-1).indices
+                sel = torch.cat([labels.unsqueeze(1), top_idx], dim=1)
+                valid_sel = torch.cat([
+                    torch.ones((b, 1), dtype=torch.bool, device=device),
+                    torch.isfinite(neg_clip.gather(1, top_idx)),
+                ], dim=1)
+                loss_gate = masked_smooth_ce(
+                    fused_qt.gather(1, sel) * scale.detach(),
+                    torch.zeros(b, dtype=torch.long, device=device),
+                    valid_sel,
+                    self.label_smoothing,
+                )
+            else:
+                # Never add s_dino or P_perp to reference columns.
+                loss_gate = masked_smooth_ce(
+                    torch.cat([fused_qt, sim_clip_qr.detach()], dim=1) * scale.detach(),
+                    labels, valid_q2t, self.label_smoothing,
+                )
 
         # Pretrained Matching Relation Constraint (SPARC-inspired, zero extra ViT forward):
         # preserves pretrained 32B-CLIP pairwise visual topology across all 2B images in the batch

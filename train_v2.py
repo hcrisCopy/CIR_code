@@ -113,6 +113,8 @@ def parse_args():
                         help="Weight on auxiliary direct DINOv3-space InfoNCE loss L_dino (V2.1).")
     parser.add_argument("--hub-gamma-max", type=float, default=0.20,
                         help="Hard upper bound on StaticHubScorer P_perp gate.")
+    parser.add_argument("--gate-topk", type=int, default=0,
+                        help="Train P_perp gate strictly on top-K hardest CLIP confusers (0=all batch; e.g. 8).")
     parser.add_argument("--phi-weight", type=float, default=0.2,
                         help="Weight on displacement alignment loss L_phi (used in V2.0 v2_ours).")
     parser.add_argument("--ref-margin", type=float, default=0.0,
@@ -329,6 +331,7 @@ def build_meta(args, epoch, best_score):
         "dino_alpha_max": args.dino_alpha_max,
         "dino_aux_weight": args.dino_aux_weight,
         "hub_gamma_max": args.hub_gamma_max,
+        "gate_topk": args.gate_topk,
         "phi_weight": args.phi_weight,
         "ref_margin": args.ref_margin,
         "hard_cluster_size": args.hard_cluster_size,
@@ -494,7 +497,7 @@ def main():
                     f"text_lr={args.text_lr:g} vis_lr={args.vision_lr:g} head_lr={args.head_lr:g} "
                     f"llrd={args.llrd:g} cdrop={args.clip_dropout:g} drop={args.dropout:g} "
                     f"pdrop={args.patch_drop:g} fnoise={args.feat_noise:g} mrc={args.mrc_weight:g} "
-                    f"tangent={args.tangent_edit} wrf={args.wrf_rho:g} ema={args.ema_decay:g} | "
+                    f"gtopk={args.gate_topk} wrf={args.wrf_rho:g} ema={args.ema_decay:g} | "
                     f"params: text={n_text/1e6:.1f}M ({txt_tag}) {vis_info} head={n_head/1e6:.2f}M | {train_dir}",
                     flush=True,
                 )
