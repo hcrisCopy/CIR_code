@@ -73,17 +73,18 @@ VARIANT_CONFIG_V21 = {
 
 def slot_decorrelation_loss(protos, margin=0.30):
     """Margin-based off-diagonal slot cosine regularizer + Shannon effective rank diagnostic."""
-    u = F.normalize(protos.float(), dim=-1, eps=1e-6)  # [B, U, D]
-    gram = torch.bmm(u, u.transpose(1, 2))             # [B, U, U]
-    k = u.shape[1]
-    eye = torch.eye(k, dtype=torch.bool, device=u.device).unsqueeze(0)
-    off = gram.masked_select(~eye).abs()
-    loss = F.relu(off - float(margin)).pow(2).mean()
-    with torch.no_grad():
-        g_sub = gram[: min(32, gram.shape[0])]
-        evals = torch.linalg.eigvalsh(g_sub).clamp_min(1e-12)
-        p = evals / evals.sum(dim=-1, keepdim=True)
-        eff_rank = float((-(p * p.log()).sum(dim=-1)).exp().mean().item())
+    with torch.amp.autocast("cuda", enabled=False):
+        u = F.normalize(protos.float(), dim=-1, eps=1e-6)  # [B, U, D]
+        gram = torch.bmm(u, u.transpose(1, 2))             # [B, U, U]
+        k = u.shape[1]
+        eye = torch.eye(k, dtype=torch.bool, device=u.device).unsqueeze(0)
+        off = gram.masked_select(~eye).abs()
+        loss = F.relu(off - float(margin)).pow(2).mean()
+        with torch.no_grad():
+            g_sub = gram[: min(32, gram.shape[0])].float()
+            evals = torch.linalg.eigvalsh(g_sub).clamp_min(1e-12)
+            p = evals / evals.sum(dim=-1, keepdim=True)
+            eff_rank = float((-(p * p.log()).sum(dim=-1)).exp().mean().item())
     return loss, eff_rank
 
 
