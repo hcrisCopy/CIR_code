@@ -673,8 +673,9 @@ class CIRModelV21(nn.Module):
 
     def score_queries(self, q_vec, gal_vec, aux=None, ref_hub=None, gal_hub=None,
                       ref_rows=None, gal_rows=None, gal_dino=None,
-                      twin_anneal_k=None, qb_bias=None, qb_beta=0.0):
-        """Purified Dual-Space score: (q_c^T v_c - beta*b_j) + gamma * alpha(r,j) * P_perp^soft."""
+                      twin_anneal_k=None, qb_bias=None, qb_beta=0.0,
+                      clone_eta=0.0, clone_pow=6.0):
+        """Purified Dual-Space score: (q_c^T v_c - beta*b_j - eta*prox^p) + gamma*(1-prox^k)*P_perp^soft."""
         sim = q_vec.float() @ gal_vec.float().t()
         if qb_bias is not None and float(qb_beta) > 0.0:
             sim = sim - float(qb_beta) * qb_bias.float().to(sim.device).unsqueeze(0)
@@ -684,6 +685,16 @@ class CIRModelV21(nn.Module):
             r_t = torch.as_tensor(ref_rows, device=sim.device).unsqueeze(1)
             g_t = torch.as_tensor(gal_rows, device=sim.device).unsqueeze(0)
             self_mask = (r_t == g_t)
+
+        k_eff = self.twin_anneal_k if twin_anneal_k is None else float(twin_anneal_k)
+        need_prox = (float(clone_eta) > 0.0) or (self.hub_scorer is not None and k_eff > 0.0)
+        clip_prox = None
+        if need_prox:
+            if aux is None or "v_ref" not in aux:
+                raise ValueError("Twin annealing / clone suppression requires aux['v_ref'] from encode_query_batch.")
+            clip_prox = (aux["v_ref"].float() @ gal_vec.float().t()).clamp(0.0, 1.0)
+        if float(clone_eta) > 0.0:
+            sim = sim - float(clone_eta) * clip_prox.pow(float(clone_pow))
 
         if self.dino_head is not None:
             if aux is None or "q_d" not in aux or "beta" not in aux or gal_dino is None:
@@ -697,11 +708,7 @@ class CIRModelV21(nn.Module):
             if aux is None or "gamma" not in aux or ref_hub is None or gal_hub is None:
                 raise ValueError("pperp scoring requires aux['gamma'], ref_hub, and gal_hub.")
             p_perp = orthogonal_complement_cosine(ref_hub, gal_hub)
-            k_eff = self.twin_anneal_k if twin_anneal_k is None else float(twin_anneal_k)
             if k_eff > 0.0:
-                if "v_ref" not in aux:
-                    raise ValueError("Twin-Aware Annealing requires aux['v_ref'] from encode_query_batch.")
-                clip_prox = (aux["v_ref"].float() @ gal_vec.float().t()).clamp(0.0, 1.0)
                 p_perp = (1.0 - clip_prox.pow(k_eff)) * p_perp
             if self_mask is not None:
                 p_perp = p_perp.masked_fill(self_mask, 0.0)

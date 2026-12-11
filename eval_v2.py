@@ -55,6 +55,10 @@ def parse_args():
                         help="Max train queries per gallery pool for offline QB-Norm bank (seed=42).")
     parser.add_argument("--qb-mode", choices=["lse", "top20"], default="lse",
                         help="Static Query-Bank hubness estimator (lse = InfoNCE-dual LSE, top20 = CSLS top-20 mean).")
+    parser.add_argument("--clone-eta", type=float, default=0.0,
+                        help="Symmetric CLIP-space near-clone suppression weight eta (0 disables; e.g. 0.08).")
+    parser.add_argument("--clone-pow", type=float, default=6.0,
+                        help="Exponent p for CLIP-space near-clone suppression -eta * max(0, v_r^T v_j)^p.")
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--block", type=int, default=256, help="Queries per resumable shard.")
@@ -429,10 +433,11 @@ def main():
                 f"qb={args.qb_mode}(beta={args.qb_beta:g},tau={args.qb_tau:g},N={args.qb_size})"
                 if args.qb_beta > 0.0 else "qb=off"
             )
+            clone_info = f"clone(eta={args.clone_eta:g},p={args.clone_pow:g})" if args.clone_eta > 0.0 else "clone=off"
             print(
                 f"Eval V2/V3 | {bench.dataset}/{bench.split} | {len(bench.queries)} queries | "
                 f"variant={model.variant} | online_vis={online} | ckpt={ckpt.name} (ep={meta.get('epoch', '?')}) | "
-                f"anneal_k={eval_anneal_k:g} | {qb_info} | protocols={[p for p, _ in proto_list]} | {output}",
+                f"anneal_k={eval_anneal_k:g} | {qb_info} | {clone_info} | protocols={[p for p, _ in proto_list]} | {output}",
                 flush=True,
             )
             if args.clean and output.exists():
@@ -523,6 +528,7 @@ def main():
                             qv, g["vec"], aux=aux_sub, ref_hub=rhub, gal_hub=g["hub"],
                             ref_rows=sub_ref_rows, gal_rows=g["rows"], gal_dino=g["dino"],
                             twin_anneal_k=eval_anneal_k, qb_bias=g.get("qb_bias"), qb_beta=args.qb_beta,
+                            clone_eta=args.clone_eta, clone_pow=args.clone_pow,
                         ).cpu()
                     else:
                         scores = model.score_queries(qv, g["vec"], gamma=aux_sub, ref_hub=rhub, gal_hub=g["hub"]).cpu()
@@ -573,6 +579,8 @@ def main():
                 "qb_size": args.qb_size,
                 "qb_mode": args.qb_mode,
                 "qb_bank_sizes": qb_bank_sizes,
+                "clone_eta": args.clone_eta,
+                "clone_pow": args.clone_pow,
                 "protocol_ref": PROTOCOL,
                 "scope_sha256": scope_signature(bench),
                 "results": summary_all,
