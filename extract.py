@@ -23,6 +23,7 @@ Example (run from CIR_code/):
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 
@@ -141,6 +142,12 @@ def run_backbone_stage(args, rank, world, device):
                   f"1 CLS + {dino.registers} registers | CLIP {CLIP_TOKENS} patches, "
                   f"DINOv3 {DINO_TOKENS} patches", flush=True)
 
+    def _load_rgb(name):
+        with Image.open(bench.image_paths[name]) as img:
+            return img.convert("RGB")
+
+    pool = ThreadPoolExecutor(max_workers=args.num_workers) if args.num_workers > 1 else None
+
     @torch.inference_mode()
     def handle(start, end):
         def host(tensor):
@@ -149,7 +156,7 @@ def run_backbone_stage(args, rank, world, device):
 
         for offset in range(start, end, args.batch_size):
             names = ids[offset:min(offset + args.batch_size, end)]
-            images = [Image.open(bench.image_paths[name]).convert("RGB") for name in names]
+            images = list(pool.map(_load_rgb, names)) if pool is not None else [_load_rgb(n) for n in names]
             if args.stage == "value":
                 cvalue = clip.encode_values(images, device)
             else:
@@ -171,7 +178,11 @@ def run_backbone_stage(args, rank, world, device):
         for table in tables.values():
             table.flush()
 
-    run_blocks(directory, ids, args, rank, world, handle)
+    try:
+        run_blocks(directory, ids, args, rank, world, handle)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     for table in tables.values():
         table.flush()
     synchronize()
@@ -182,14 +193,15 @@ def run_backbone_stage(args, rank, world, device):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr"])
-    parser.add_argument("--split", required=True, choices=["train", "val", "test1"])
+    parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr", "shoes", "circo"])
+    parser.add_argument("--split", required=True, choices=["train", "val", "test1", "test", "gallery"])
     parser.add_argument("--stage", required=True, choices=["global", "raw", "value"])
     parser.add_argument("--data-root", type=Path, default=Path("../CIR_data/datasets"))
     parser.add_argument("--assets-root", type=Path, default=assets.DEFAULT_ASSETS)
     parser.add_argument("--clip-path", type=Path, default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
     parser.add_argument("--dino-path", type=Path, default=Path("../CIR_data/pretrained/dinov3-vitl16-pretrain-lvd1689m"))
     parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--num-workers", type=int, default=8, help="Threads for parallel PIL decoding.")
     parser.add_argument("--block", type=int, default=512, help="Images per resumable block.")
     parser.add_argument("--ids-from", type=Path,
                         help="JSON with an 'ids' list (global and raw stages only).")

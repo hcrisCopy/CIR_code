@@ -2,6 +2,7 @@
 
 import filecmp
 import json
+import os
 import string
 from dataclasses import dataclass
 from itertools import islice, zip_longest
@@ -22,6 +23,8 @@ class Query:
     caption: str
     category: str
     group: tuple[str, ...] = ()
+    gt_targets: tuple[str, ...] = ()
+    semantic_aspects: tuple[str, ...] = ()
 
 
 @dataclass
@@ -143,6 +146,111 @@ def _fashioniq(root: Path, split: str, show_progress: bool, combiner_text: bool)
     return Benchmark("fashioniq", split, queries, paths, gallery_by_category, len(queries), index_galleries)
 
 
+def _shoes(root: Path, split: str, show_progress: bool) -> Benchmark:
+    """Load the official Guo et al. Shoes benchmark (10,000 train / 4,658 eval images)."""
+    if split not in {"train", "val"}:
+        raise ValueError(f"Unsupported Shoes split {split!r}; use train or val.")
+    train_names = [line.strip() for line in (root / "train_im_names.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
+    eval_names = [line.strip() for line in (root / "eval_im_names.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not train_names or not eval_names:
+        raise ValueError(f"Empty Shoes split name list under {root}.")
+    if len(set(train_names)) != len(train_names) or len(set(eval_names)) != len(eval_names):
+        raise ValueError(f"Duplicate image names in Shoes train/eval split files under {root}.")
+    if set(train_names) & set(eval_names):
+        raise ValueError(f"Train/eval image overlap detected in Shoes split files under {root}.")
+
+    image_root = root / "images"
+    if not image_root.is_dir():
+        raise FileNotFoundError(f"Missing Shoes images directory: {image_root}")
+    path_by_name = {}
+    for path in image_root.rglob("*.jpg"):
+        if path.name in path_by_name:
+            raise ValueError(f"Duplicate Shoes image filename {path.name}: {path_by_name[path.name]} vs {path}")
+        path_by_name[path.name] = path
+
+    gallery = train_names if split == "train" else eval_names
+    gallery_set = set(gallery)
+    missing = sorted(gallery_set - path_by_name.keys())
+    if missing:
+        raise FileNotFoundError(f"{len(missing)} Shoes {split} images missing under {image_root}, e.g. {missing[:3]}")
+    image_paths = {name: path_by_name[name] for name in gallery}
+
+    train_set, eval_set = set(train_names), set(eval_names)
+    rows = _json(root / "relative_captions_shoes.json")
+    queries = []
+    for i, row in enumerate(tqdm(rows, desc=f"Shoes {split} annotations", disable=not show_progress)):
+        ref = row["ReferenceImageName"].strip()
+        tgt = row["ImageName"].strip()
+        in_train = (ref in train_set) and (tgt in train_set)
+        in_eval = (ref in eval_set) and (tgt in eval_set)
+        if not (in_train or in_eval):
+            raise ValueError(f"Shoes triplet {i} ({ref} -> {tgt}) crosses splits or references unknown images.")
+        if (split == "train" and not in_train) or (split == "val" and not in_eval):
+            continue
+        caption = row["RelativeCaption"].strip()
+        if not caption:
+            raise ValueError(f"Empty caption in Shoes {split} triplet {i}.")
+        queries.append(Query(f"shoes/{i}", ref, tgt, caption, "shoes"))
+    return Benchmark("shoes", split, queries, image_paths, {"shoes": gallery}, len(queries))
+
+
+def _circo_image_dir(root: Path) -> Path:
+    coco_root = root / "COCO2017_unlabeled"
+    for candidate in (coco_root / "unlabeled2017", coco_root / "data"):
+        if candidate.is_dir():
+            return candidate
+    raise FileNotFoundError(
+        f"Missing CIRCO COCO2017_unlabeled image directory under {coco_root} "
+        "(expected unlabeled2017/ or data/)."
+    )
+
+
+def _circo(root: Path, split: str, show_progress: bool) -> Benchmark:
+    """Load official CIRCO (ICCV 2023) val/test queries over the shared 123,403 COCO gallery."""
+    if split not in {"val", "test", "gallery"}:
+        raise ValueError(f"Unsupported CIRCO split {split!r}; use val, test, or gallery.")
+    img_dir = _circo_image_dir(root)
+    info_path = root / "COCO2017_unlabeled" / "annotations" / "image_info_unlabeled2017.json"
+    info = _json(info_path)
+    present = {entry.name for entry in os.scandir(img_dir) if entry.is_file()}
+
+    gallery = []
+    image_paths = {}
+    for item in info["images"]:
+        img_id = str(int(item["id"]))
+        fname = item["file_name"]
+        if fname not in present:
+            raise FileNotFoundError(f"Missing CIRCO gallery image: {img_dir / fname}")
+        if img_id in image_paths:
+            raise ValueError(f"Duplicate CIRCO image id {img_id} in {info_path}.")
+        gallery.append(img_id)
+        image_paths[img_id] = img_dir / fname
+
+    if split == "gallery":
+        return Benchmark("circo", "gallery", [], image_paths, {"circo": gallery}, 0)
+
+    rows = _json(root / "annotations" / f"{split}.json")
+    queries = []
+    for row in tqdm(rows, desc=f"CIRCO {split} annotations", disable=not show_progress):
+        key = str(int(row["id"]))
+        ref = str(int(row["reference_img_id"]))
+        if ref not in image_paths:
+            raise ValueError(f"CIRCO {split} query {key} references unknown image id {ref}.")
+        caption = row["relative_caption"].strip()
+        if not caption:
+            raise ValueError(f"Empty relative_caption in CIRCO {split} query {key}.")
+        if split == "val":
+            tgt = str(int(row["target_img_id"]))
+            gts = tuple(str(int(x)) for x in row["gt_img_ids"])
+            if not gts or tgt != gts[0] or any(x not in image_paths for x in gts):
+                raise ValueError(f"CIRCO val query {key} has invalid target/gt_img_ids.")
+            aspects = tuple(str(a) for a in row.get("semantic_aspects", ()))
+            queries.append(Query(key, ref, tgt, caption, "circo", gt_targets=gts, semantic_aspects=aspects))
+        else:
+            queries.append(Query(key, ref, None, caption, "circo"))
+    return Benchmark("circo", split, queries, image_paths, {"circo": gallery}, len(queries))
+
+
 def load_split(data_root: str | Path, dataset: str, split: str, limit: int = 0,
                show_progress: bool = False, *, combiner_training: bool = False) -> Benchmark:
     """Limit query count for debugging while preserving every candidate in each gallery."""
@@ -157,8 +265,16 @@ def load_split(data_root: str | Path, dataset: str, split: str, limit: int = 0,
     elif dataset == "fashioniq":
         directory = _dataset_directory(root, "FashionIQ", "fashionIQ_dataset")
         result = _fashioniq(directory, split, show_progress, combiner_text)
+    elif dataset == "shoes":
+        directory = _dataset_directory(root, "shoes", "Shoes")
+        result = _shoes(directory, split, show_progress)
+    elif dataset == "circo":
+        directory = _dataset_directory(root, "circo", "CIRCO")
+        result = _circo(directory, split, show_progress)
     else:
-        raise ValueError(f"Unknown dataset {dataset!r}; use cirr or fashioniq.")
+        raise ValueError(f"Unknown dataset {dataset!r}; use cirr, fashioniq, shoes, or circo.")
+    if split == "gallery":
+        return result
     if not result.queries or len({q.key for q in result.queries}) != len(result.queries):
         raise ValueError(f"Empty or duplicate query IDs in {dataset}/{split}.")
     if 0 < limit < len(result.queries):

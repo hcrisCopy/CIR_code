@@ -1,5 +1,6 @@
 """Ranking and recall adapted from iLearn-Lab/TIP26-COMBINER test.py and cirr_test_submission.py."""
 
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 import hashlib
 import json
@@ -11,6 +12,17 @@ from data import FASHION_CATEGORIES, Query
 
 
 PROTOCOL = "TIP26-COMBINER-4feab4c"
+CIRCO_ASPECTS = (
+    "cardinality",
+    "addition",
+    "negation",
+    "direct_addressing",
+    "compare_change",
+    "comparative_statement",
+    "statement_with_conjunction",
+    "spatial_relations_background",
+    "viewpoint",
+)
 
 
 def scope_signature(bench) -> str:
@@ -63,9 +75,19 @@ def rank_query(query: Query, image_ids: Sequence[str], scores,
     if mask_reference:
         order = order[order != source]
     # The inverse permutation gives an exact 1-based rank for each retained image.
-    ranks = np.zeros(len(image_ids), dtype=np.int64)
+    # Initialize to len(image_ids) so a masked source (e.g. Shoes ref==tgt) never gets rank 0.
+    ranks = np.full(len(image_ids), len(image_ids), dtype=np.int64)
     ranks[order] = np.arange(1, len(order) + 1)
     record = {"key": query.key, "category": query.category}
+    if query.category == "circo":
+        top50 = [image_ids[i] for i in order[:50].tolist()]
+        record["global_top50"] = top50
+        if query.target is not None:
+            record["global_rank"] = int(ranks[index[query.target]])
+            record["target"] = query.target
+            record["gt_targets"] = list(query.gt_targets)
+            record["semantic_aspects"] = list(query.semantic_aspects)
+        return record
     if query.target is not None:
         target_rank = int(ranks[index[query.target]])
         record["global_rank"] = target_rank
@@ -76,7 +98,7 @@ def rank_query(query: Query, image_ids: Sequence[str], scores,
         return record
 
     if query.category != "cirr":
-        raise ValueError("Unlabeled ranking export requires CIRR test1.")
+        raise ValueError("Unlabeled ranking export requires CIRR test1 or CIRCO test.")
     group_names = [m for m in query.group if m != query.reference]
     group_names.sort(key=lambda name: int(ranks[index[name]]))
     record["global_top50"] = [image_ids[i] for i in order[:50].tolist()]
@@ -90,7 +112,7 @@ def _recall(records: list[dict], field: str, cutoffs: tuple[int, ...], label: st
 
 
 def summarize(dataset: str, records: list[dict]) -> dict:
-    """Recall values are percentages. The FashionIQ macro average weights categories equally."""
+    """Recall / mAP values are percentages. The FashionIQ macro average weights categories equally."""
     if not records or len({r["key"] for r in records}) != len(records):
         raise ValueError("Cannot score empty results or duplicate query IDs.")
     if dataset == "cirr":
@@ -98,6 +120,36 @@ def summarize(dataset: str, records: list[dict]) -> dict:
         metrics.update(_recall(records, "subset_rank", (1, 2, 3), "Rs"))
         metrics["mean(R@5,Rs@1)"] = mean((metrics["R@5"], metrics["Rs@1"]))
         return {"queries": len(records), "metrics": metrics}
+    if dataset == "shoes":
+        metrics = _recall(records, "global_rank", (1, 10, 50), "R")
+        metrics["mean(R@1,R@10,R@50)"] = mean((metrics["R@1"], metrics["R@10"], metrics["R@50"]))
+        return {"queries": len(records), "metrics": metrics}
+    if dataset == "circo":
+        # Exact match to official miccunifi/CIRCO/src/evaluation.py (reported in 0-100%).
+        cutoffs = (5, 10, 25, 50)
+        aps = {k: [] for k in cutoffs}
+        recalls = {k: [] for k in cutoffs}
+        aspect_aps = defaultdict(list)
+        for row in records:
+            preds = row["global_top50"]
+            if len(set(preds)) != len(preds):
+                raise ValueError(f"CIRCO query {row['key']} has duplicate predictions.")
+            gt_set = set(row["gt_targets"])
+            ap_labels = np.array([1.0 if p in gt_set else 0.0 for p in preds], dtype=np.float64)
+            precisions = np.cumsum(ap_labels) * ap_labels / np.arange(1, len(preds) + 1)
+            for k in cutoffs:
+                aps[k].append(float(np.sum(precisions[:k]) / min(len(gt_set), k)))
+                recalls[k].append(1.0 if row["target"] in preds[:k] else 0.0)
+            ap10 = float(np.sum(precisions[:10]) / min(len(gt_set), 10))
+            for aspect in row.get("semantic_aspects", ()):
+                aspect_aps[aspect].append(ap10)
+        metrics = {f"mAP@{k}": 100.0 * mean(aps[k]) for k in cutoffs}
+        metrics.update({f"R@{k}": 100.0 * mean(recalls[k]) for k in cutoffs})
+        semantic = {
+            aspect: round(100.0 * mean(aspect_aps[aspect]), 2)
+            for aspect in CIRCO_ASPECTS if aspect_aps[aspect]
+        }
+        return {"queries": len(records), "metrics": metrics, "semantic_mAP@10": semantic}
     if dataset != "fashioniq":
         raise ValueError(f"Unknown dataset {dataset!r}.")
     categories = {}
@@ -121,3 +173,20 @@ def cirr_submission(records: list[dict]) -> tuple[dict, dict]:
         global_predictions[key] = row["global_top50"]
         subset_predictions[key] = row["subset_top3"]
     return global_predictions, subset_predictions
+
+
+def circo_submission(records: list[dict]) -> dict[str, list[int]]:
+    """Create the official CIRCO submission JSON: {str(query_id): [int(coco_img_id) x 50]}."""
+    predictions = {}
+    for row in records:
+        key = str(int(row["key"]))
+        if key in predictions or row["category"] != "circo":
+            raise ValueError(f"Invalid CIRCO test prediction key {key!r}.")
+        top50 = [int(img_id) for img_id in row["global_top50"]]
+        if len(top50) != 50 or len(set(top50)) != 50:
+            raise ValueError(f"CIRCO query {key} must have 50 unique predictions, got {len(top50)}.")
+        predictions[key] = top50
+    expected_keys = [str(i) for i in range(len(predictions))]
+    if sorted(predictions.keys(), key=int) != expected_keys:
+        raise ValueError("CIRCO submission keys must be consecutive integers starting from 0.")
+    return predictions

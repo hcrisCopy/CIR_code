@@ -205,7 +205,8 @@ def load_hub(assets_root, dataset, prefer):
 
 
 def build_coords(args):
-    payload, basis = load_hub(args.assets_root, args.dataset, args.basis)
+    hub_ds = args.hub_dataset or args.dataset
+    payload, basis = load_hub(args.assets_root, hub_ds, args.basis)
     directory = assets.split_dir(args.assets_root, args.dataset, "global", args.split)
     ids = assets.read_index(directory)
     d = F.normalize(torch.from_numpy(
@@ -218,9 +219,10 @@ def build_coords(args):
         raise FileExistsError(f"{out} exists. Pass --clean to rebuild it.")
     out.parent.mkdir(parents=True, exist_ok=True)
     torch.save({"ids": ids, "z": z.half(), "norm_sq": norm_sq,
-                "config": {"dataset": args.dataset, "split": args.split, "basis": args.basis,
+                "config": {"dataset": args.dataset, "hub_dataset": hub_ds,
+                           "split": args.split, "basis": args.basis,
                            "rank": int(basis["U_D"].shape[1]), "seed": 42}}, out)
-    print(f"Coords | {args.dataset}/{args.split} | {len(ids)} images | K="
+    print(f"Coords | {args.dataset}/{args.split} (hub={hub_ds}) | {len(ids)} images | K="
           f"{basis['U_D'].shape[1]} | {out}", flush=True)
 
 
@@ -349,10 +351,13 @@ def build_neighbors(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr"])
+    parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr", "shoes", "circo"])
     parser.add_argument("--what", required=True, choices=["hub", "coords", "modes", "neighbors"])
-    parser.add_argument("--split", choices=["train", "val", "test1"],
+    parser.add_argument("--split", choices=["train", "val", "test1", "test", "gallery"],
                         help="Required for --what modes and --what coords.")
+    parser.add_argument("--hub-dataset", choices=["fashioniq", "cirr", "shoes"], default=None,
+                        help="Source dataset whose train hub_svd.pt is used for --what coords "
+                             "(default: same as --dataset; set to 'cirr' for zero-shot CIRCO).")
     parser.add_argument("--basis", choices=["displacement", "static"], default="static",
                         help="Which cross-covariance basis the coords table uses (Probe 1 "
                              "showed static beats displacement on 4/5 pools).")

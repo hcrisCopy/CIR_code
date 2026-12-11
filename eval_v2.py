@@ -27,7 +27,7 @@ import assets
 from backbone import ClipTower
 from data import load_split
 from data_v2 import ImageRowDataset, OnlineImageRowDataset, V2SplitStore
-from metrics import PROTOCOL, cirr_submission, rank_query, scope_signature, summarize
+from metrics import PROTOCOL, circo_submission, cirr_submission, rank_query, scope_signature, summarize
 from model_v2 import CIRModelV2, VARIANT_CONFIG
 from model_v21 import CIRModelV21, VARIANT_CONFIG_V21
 from runtime import distributed, experiment_dir, synchronize, write_json
@@ -38,13 +38,17 @@ ALL_VARIANTS = {**VARIANT_CONFIG, **VARIANT_CONFIG_V21}
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr"])
-    parser.add_argument("--split", required=True, choices=["val", "test1"])
+    parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr", "shoes", "circo"])
+    parser.add_argument("--split", required=True, choices=["val", "test1", "test", "both"])
     parser.add_argument("--run", required=True, help="Experiment run name under runs_v2/<dataset>/.")
     parser.add_argument("--tag", default="best", help="Output subfolder under eval/.")
     parser.add_argument("--checkpoint", type=Path, help="Defaults to <run>/train/best.pt.")
+    parser.add_argument("--hub-dataset", choices=["fashioniq", "cirr", "shoes"], default=None,
+                        help="Source dataset for hub_svd.pt (defaults to checkpoint training dataset).")
+    parser.add_argument("--qb-dataset", choices=["fashioniq", "cirr", "shoes"], default=None,
+                        help="Source dataset train split for static QB-Norm bank (defaults to checkpoint dataset).")
     parser.add_argument("--protocol", choices=["both", "standard", "combiner"], default="both",
-                        help="FashionIQ gallery protocol (ignored on CIRR).")
+                        help="FashionIQ gallery protocol (ignored on CIRR/Shoes/CIRCO).")
     parser.add_argument("--twin-anneal-k", type=float, default=-1.0,
                         help="Override Twin-Aware Power Annealing k (<0 uses checkpoint setting; 0 disables; e.g. 4.0).")
     parser.add_argument("--qb-beta", type=float, default=0.0,
@@ -71,6 +75,10 @@ def parse_args():
 def active_protocols(dataset, requested):
     if dataset == "cirr":
         return [("cirr", True)]
+    if dataset == "shoes":
+        return [("shoes", True)]
+    if dataset == "circo":
+        return [("circo", False)]
     if requested == "both":
         return [("standard", False), ("combiner", True)]
     if requested == "standard":
@@ -276,13 +284,14 @@ def evaluate_in_memory(model, bench, store, device, protocol="both",
 @torch.inference_mode()
 def compute_train_qb_biases(model, data_root, assets_root, dataset, gal_union, device,
                             batch_size=256, num_workers=4, qb_size=4096, qb_tau=14.0,
-                            qb_mode="lse", basis="static", show_progress=False):
+                            qb_mode="lse", basis="static", show_progress=False, qb_dataset=None):
     """Precompute static per-gallery Hubness biases strictly from the train split (zero val/test leakage)."""
-    tr_bench = load_split(data_root, dataset, "train", 0, show_progress=False, combiner_training=True)
+    src_dataset = qb_dataset or dataset
+    tr_bench = load_split(data_root, src_dataset, "train", 0, show_progress=False, combiner_training=True)
     online = bool(getattr(model, "online_vision", False))
     flags = model.flags
     tr_store = V2SplitStore(
-        assets_root, dataset, "train",
+        assets_root, src_dataset, "train",
         need_clip_cache=not online,
         need_dino_cls=(flags["dual_kl"] or flags["dino_proto"] or flags["hub_phi"]),
         need_dino_modes=flags["dino_proto"],
@@ -294,9 +303,12 @@ def compute_train_qb_biases(model, data_root, assets_root, dataset, gal_union, d
     pool_idx_by_cat = {}
     chosen_set = set()
     for cat in sorted(gal_union.keys()):
-        c_all = [i for i, q in enumerate(tr_bench.queries) if q.category == cat]
+        if src_dataset == dataset:
+            c_all = [i for i, q in enumerate(tr_bench.queries) if q.category == cat]
+        else:
+            c_all = list(range(len(tr_bench.queries)))
         if not c_all:
-            raise ValueError(f"No train queries found for gallery pool category {cat!r} in {dataset}.")
+            raise ValueError(f"No train queries found for gallery pool category {cat!r} in {src_dataset}.")
         n_c = min(int(qb_size), len(c_all))
         picked = rng.choice(c_all, size=n_c, replace=False).tolist()
         pool_idx_by_cat[cat] = picked
@@ -311,18 +323,24 @@ def compute_train_qb_biases(model, data_root, assets_root, dataset, gal_union, d
     )
     bank_q = bank_q_cpu.to(device)
 
+    col_chunk = 16384
     for cat, g in gal_union.items():
         pos = torch.tensor([pos_map[i] for i in pool_idx_by_cat[cat]], dtype=torch.long, device=device)
-        b_q = bank_q[pos]  # [N_b, D]
+        b_q = bank_q[pos].float()  # [N_b, D]
         n_b = b_q.shape[0]
-        sim = b_q.float() @ g["vec"].float().t()  # [N_b, M]
-        if qb_mode == "lse":
-            bias = (torch.logsumexp(sim * float(qb_tau), dim=0) - math.log(n_b)) / float(qb_tau)
-        elif qb_mode == "top20":
-            bias = torch.topk(sim, min(20, n_b), dim=0).values.mean(dim=0)
-        else:
-            raise ValueError(f"Unsupported qb_mode {qb_mode!r}.")
-        g["qb_bias"] = bias
+        g_vec = g["vec"].float()
+        m_total = g_vec.shape[0]
+        bias_parts = []
+        for s in range(0, m_total, col_chunk):
+            sim = b_q @ g_vec[s:s + col_chunk].t()  # [N_b, C]
+            if qb_mode == "lse":
+                part = (torch.logsumexp(sim * float(qb_tau), dim=0) - math.log(n_b)) / float(qb_tau)
+            elif qb_mode == "top20":
+                part = torch.topk(sim, min(20, n_b), dim=0).values.mean(dim=0)
+            else:
+                raise ValueError(f"Unsupported qb_mode {qb_mode!r}.")
+            bias_parts.append(part)
+        g["qb_bias"] = torch.cat(bias_parts, dim=0)
     return {cat: len(v) for cat, v in pool_idx_by_cat.items()}
 
 
@@ -398,52 +416,51 @@ def main():
     run_dir = experiment_dir(args)
     if args.tag in {"", ".", ".."} or Path(args.tag).name != args.tag:
         raise ValueError("--tag must be a single directory name.")
+    if args.split == "both" and args.dataset != "circo":
+        raise ValueError("--split both is only supported for --dataset circo (shared val/test gallery).")
     ckpt = args.checkpoint or (run_dir / "train" / "best.pt")
-    output = run_dir / "eval" / args.tag / args.split / (f"first-{args.limit}" if args.limit else "all")
+    eval_splits = ["val", "test"] if args.split == "both" else [args.split]
 
     with distributed() as runtime:
         rank, world, device = runtime
-        bench = load_split(args.data_root, args.dataset, args.split, args.limit,
-                           show_progress=(rank == 0), combiner_training=True)
+        benches = [
+            load_split(args.data_root, args.dataset, sp, args.limit,
+                       show_progress=(rank == 0), combiner_training=True)
+            for sp in eval_splits
+        ]
         model, meta = load_v2_checkpoint(ckpt, args.clip_path, device)
         flags = model.flags
 
         online = bool(getattr(model, "online_vision", False))
+        hub_dataset = args.hub_dataset or meta.get("dataset", args.dataset)
+        qb_dataset = args.qb_dataset or meta.get("dataset", args.dataset)
+        asset_split = "gallery" if args.dataset == "circo" else eval_splits[0]
         store = V2SplitStore(
-            args.assets_root, args.dataset, args.split,
+            args.assets_root, args.dataset, asset_split,
             need_clip_cache=not online,
             need_dino_cls=(flags["dual_kl"] or flags["dino_proto"] or flags["hub_phi"]),
             need_dino_modes=flags["dino_proto"],
             need_clip_modes=flags.get("dino_comp", False),
             need_hub=flags["hub_phi"],
             basis=meta.get("basis", "static"),
+            hub_dataset=hub_dataset,
         )
-        proto_list = active_protocols(bench.dataset, args.protocol)
+        proto_list = active_protocols(args.dataset, args.protocol)
         eval_anneal_k = (
             float(getattr(model, "twin_anneal_k", 0.0))
             if args.twin_anneal_k < 0.0 else float(args.twin_anneal_k)
         )
 
-        if rank == 0:
-            qb_info = (
-                f"qb={args.qb_mode}(beta={args.qb_beta:g},tau={args.qb_tau:g},N={args.qb_size})"
-                if args.qb_beta > 0.0 else "qb=off"
-            )
-            print(
-                f"Eval V2/V3 | {bench.dataset}/{bench.split} | {len(bench.queries)} queries | "
-                f"variant={model.variant} | online_vis={online} | ckpt={ckpt.name} (ep={meta.get('epoch', '?')}) | "
-                f"anneal_k={eval_anneal_k:g} | {qb_info} | protocols={[p for p, _ in proto_list]} | {output}",
-                flush=True,
-            )
-            if args.clean and output.exists():
-                shutil.rmtree(output)
-            output.mkdir(parents=True, exist_ok=True)
-        synchronize()
-
-        union_gal = bench.index_galleries if (bench.dataset == "fashioniq" and bench.index_galleries) else bench.galleries
+        # Encode shared gallery ONCE (for CIRCO --split both, val and test share the 123k gallery).
+        ref_bench = benches[0]
+        union_gal = (
+            ref_bench.index_galleries
+            if (ref_bench.dataset == "fashioniq" and ref_bench.index_galleries)
+            else ref_bench.galleries
+        )
         gal_union = encode_unique_gallery(
             model, store, union_gal, device, args.batch_size, args.num_workers,
-            show_progress=(rank == 0), image_paths=bench.image_paths,
+            show_progress=(rank == 0), image_paths=ref_bench.image_paths,
         )
         qb_bank_sizes = None
         if args.qb_beta > 0.0:
@@ -452,133 +469,174 @@ def main():
                 batch_size=args.batch_size, num_workers=args.num_workers,
                 qb_size=args.qb_size, qb_tau=args.qb_tau, qb_mode=args.qb_mode,
                 basis=meta.get("basis", "static"), show_progress=(rank == 0),
+                qb_dataset=qb_dataset,
             )
             if rank == 0:
-                print(f"Precomputed static train Query-Bank Hubness biases: {qb_bank_sizes}", flush=True)
-
-        summary_all = {}
-        need_hub = flags["hub_phi"]
-        for pname, mask_ref in proto_list:
-            g_dict = bench.index_galleries if (bench.dataset == "fashioniq" and pname == "standard") else bench.galleries
-            if g_dict is union_gal:
-                g_cache = gal_union
-            else:
-                g_cache = {}
-                for cat, names in g_dict.items():
-                    u_pos = gal_union[cat]["pos"]
-                    take = torch.tensor([u_pos[n] for n in names], dtype=torch.long)
-                    cat_rows = [store.row_of[n] for n in names]
-                    g_cache[cat] = {
-                        "names": names,
-                        "pos": {n: i for i, n in enumerate(names)},
-                        "rows": cat_rows,
-                        "vec": gal_union[cat]["vec"][take.to(device)],
-                        "dino": (
-                            gal_union[cat]["dino"][take.to(device)]
-                            if gal_union[cat]["dino"] is not None else None
-                        ),
-                        "hub": store.hub_slice(cat_rows, device) if need_hub else None,
-                        "qb_bias": (
-                            gal_union[cat]["qb_bias"][take.to(device)]
-                            if "qb_bias" in gal_union[cat] else None
-                        ),
-                    }
-
-            shard_dir = output / f"rankings_{pname}"
-            n_blocks = (len(bench.queries) + args.block - 1) // args.block
-            my_blocks = [b for b in range(n_blocks) if b % world == rank]
-            elapsed = 0.0
-
-            for b in tqdm(my_blocks, desc=f"{pname} (rank 0)", unit="block", disable=(rank != 0)):
-                start = b * args.block
-                end = min(start + args.block, len(bench.queries))
-                shard = shard_dir / f"{start:06d}-{end:06d}.json"
-                sub_queries = bench.queries[start:end]
-                expected = [q.key for q in sub_queries]
-                if shard.is_file() and not args.clean:
-                    with shard.open(encoding="utf-8") as handle:
-                        if [r["key"] for r in json.load(handle)] != expected:
-                            raise ValueError(f"{shard} has mismatched queries; re-run with --clean.")
-                    continue
-                t0 = time.perf_counter()
-                q_all, g_all, ref_rows = encode_all_queries(
-                    model, store, sub_queries, device, args.batch_size, num_workers=0,
-                    show_progress=False, image_paths=bench.image_paths,
+                print(
+                    f"Precomputed static train Query-Bank Hubness biases (src={qb_dataset}): {qb_bank_sizes}",
+                    flush=True,
                 )
-                recs = []
-                for cat in dict.fromkeys(q.category for q in sub_queries):
-                    idx = [i for i, q in enumerate(sub_queries) if q.category == cat]
-                    g = g_cache[cat]
-                    qv = q_all[idx].to(device)
-                    if g_all is None:
-                        aux_sub = None
-                    elif isinstance(g_all, dict):
-                        aux_sub = {k: val[idx].to(device) for k, val in g_all.items()}
-                    else:
-                        aux_sub = g_all[idx].to(device)
-                    sub_ref_rows = [ref_rows[i] for i in idx]
-                    rhub = store.hub_slice(sub_ref_rows, device) if need_hub else None
-                    if isinstance(model, CIRModelV21):
-                        scores = model.score_queries(
-                            qv, g["vec"], aux=aux_sub, ref_hub=rhub, gal_hub=g["hub"],
-                            ref_rows=sub_ref_rows, gal_rows=g["rows"], gal_dino=g["dino"],
-                            twin_anneal_k=eval_anneal_k, qb_bias=g.get("qb_bias"), qb_beta=args.qb_beta,
-                        ).cpu()
-                    else:
-                        scores = model.score_queries(qv, g["vec"], gamma=aux_sub, ref_hub=rhub, gal_hub=g["hub"]).cpu()
-                        if g.get("qb_bias") is not None and args.qb_beta > 0.0:
-                            scores = scores - float(args.qb_beta) * g["qb_bias"].float().cpu().unsqueeze(0)
-                    for local_i, qi in enumerate(idx):
-                        recs.append(rank_query(sub_queries[qi], g["names"], scores[local_i],
-                                               g["pos"], mask_reference=mask_ref))
-                elapsed += time.perf_counter() - t0
-                write_json(shard, recs)
+
+        need_hub = flags["hub_phi"]
+        for bench in benches:
+            output = run_dir / "eval" / args.tag / bench.split / (f"first-{args.limit}" if args.limit else "all")
+            if rank == 0:
+                qb_info = (
+                    f"qb={args.qb_mode}(src={qb_dataset},beta={args.qb_beta:g},tau={args.qb_tau:g},N={args.qb_size})"
+                    if args.qb_beta > 0.0 else "qb=off"
+                )
+                print(
+                    f"Eval V2/V3 | {bench.dataset}/{bench.split} | {len(bench.queries)} queries | "
+                    f"variant={model.variant} | online_vis={online} | hub_src={hub_dataset} | "
+                    f"ckpt={ckpt.name} (ep={meta.get('epoch', '?')}) | anneal_k={eval_anneal_k:g} | "
+                    f"{qb_info} | protocols={[p for p, _ in proto_list]} | {output}",
+                    flush=True,
+                )
+                if args.clean and output.exists():
+                    shutil.rmtree(output)
+                output.mkdir(parents=True, exist_ok=True)
             synchronize()
 
-            if rank != 0:
-                continue
+            summary_all = {}
+            for pname, mask_ref in proto_list:
+                g_dict = (
+                    bench.index_galleries
+                    if (bench.dataset == "fashioniq" and pname == "standard")
+                    else bench.galleries
+                )
+                if g_dict is union_gal or (bench.dataset == "circo" and list(g_dict.keys()) == list(union_gal.keys())):
+                    g_cache = gal_union
+                else:
+                    g_cache = {}
+                    for cat, names in g_dict.items():
+                        u_pos = gal_union[cat]["pos"]
+                        take = torch.tensor([u_pos[n] for n in names], dtype=torch.long)
+                        cat_rows = [store.row_of[n] for n in names]
+                        g_cache[cat] = {
+                            "names": names,
+                            "pos": {n: i for i, n in enumerate(names)},
+                            "rows": cat_rows,
+                            "vec": gal_union[cat]["vec"][take.to(device)],
+                            "dino": (
+                                gal_union[cat]["dino"][take.to(device)]
+                                if gal_union[cat]["dino"] is not None else None
+                            ),
+                            "hub": store.hub_slice(cat_rows, device) if need_hub else None,
+                            "qb_bias": (
+                                gal_union[cat]["qb_bias"][take.to(device)]
+                                if "qb_bias" in gal_union[cat] else None
+                            ),
+                        }
 
-            records = []
-            for b in range(n_blocks):
-                start = b * args.block
-                end = min(start + args.block, len(bench.queries))
-                with (shard_dir / f"{start:06d}-{end:06d}.json").open(encoding="utf-8") as handle:
-                    records.extend(json.load(handle))
+                shard_dir = output / f"rankings_{pname}"
+                n_blocks = (len(bench.queries) + args.block - 1) // args.block
+                my_blocks = [b for b in range(n_blocks) if b % world == rank]
+                elapsed = 0.0
 
-            ms_per_q = 1e3 * elapsed / max(1, len(bench.queries))
-            if bench.split == "val":
-                report = summarize(bench.dataset, records)
-                report["ms_per_query"] = round(ms_per_q, 2)
-                report["gallery_sizes"] = {k: len(v) for k, v in g_dict.items()}
-                report["mask_reference"] = mask_ref
-                summary_all[pname] = report
-                print(f"\n=== Protocol: {pname} (mask_ref={mask_ref}, {ms_per_q:.2f} ms/q) ===")
-                print(json.dumps(report["metrics"], indent=2), flush=True)
-            else:
-                g_sub, s_sub = cirr_submission(records)
-                write_json(output / "recall.json", g_sub)
-                write_json(output / "recall_subset.json", s_sub)
-                print(f"Wrote CIRR test1 submission: {output}/recall.json & recall_subset.json", flush=True)
+                for b in tqdm(my_blocks, desc=f"{bench.split}/{pname} (rank 0)", unit="block", disable=(rank != 0)):
+                    start = b * args.block
+                    end = min(start + args.block, len(bench.queries))
+                    shard = shard_dir / f"{start:06d}-{end:06d}.json"
+                    sub_queries = bench.queries[start:end]
+                    expected = [q.key for q in sub_queries]
+                    if shard.is_file() and not args.clean:
+                        with shard.open(encoding="utf-8") as handle:
+                            if [r["key"] for r in json.load(handle)] != expected:
+                                raise ValueError(f"{shard} has mismatched queries; re-run with --clean.")
+                        continue
+                    t0 = time.perf_counter()
+                    q_all, g_all, ref_rows = encode_all_queries(
+                        model, store, sub_queries, device, args.batch_size, num_workers=0,
+                        show_progress=False, image_paths=bench.image_paths,
+                    )
+                    recs = []
+                    for cat in dict.fromkeys(q.category for q in sub_queries):
+                        idx = [i for i, q in enumerate(sub_queries) if q.category == cat]
+                        g = g_cache[cat]
+                        qv = q_all[idx].to(device)
+                        if g_all is None:
+                            aux_sub = None
+                        elif isinstance(g_all, dict):
+                            aux_sub = {k: val[idx].to(device) for k, val in g_all.items()}
+                        else:
+                            aux_sub = g_all[idx].to(device)
+                        sub_ref_rows = [ref_rows[i] for i in idx]
+                        rhub = store.hub_slice(sub_ref_rows, device) if need_hub else None
+                        if isinstance(model, CIRModelV21):
+                            scores = model.score_queries(
+                                qv, g["vec"], aux=aux_sub, ref_hub=rhub, gal_hub=g["hub"],
+                                ref_rows=sub_ref_rows, gal_rows=g["rows"], gal_dino=g["dino"],
+                                twin_anneal_k=eval_anneal_k, qb_bias=g.get("qb_bias"), qb_beta=args.qb_beta,
+                            ).cpu()
+                        else:
+                            scores = model.score_queries(qv, g["vec"], gamma=aux_sub, ref_hub=rhub, gal_hub=g["hub"]).cpu()
+                            if g.get("qb_bias") is not None and args.qb_beta > 0.0:
+                                scores = scores - float(args.qb_beta) * g["qb_bias"].float().cpu().unsqueeze(0)
+                        for local_i, qi in enumerate(idx):
+                            recs.append(rank_query(sub_queries[qi], g["names"], scores[local_i],
+                                                   g["pos"], mask_reference=mask_ref))
+                    elapsed += time.perf_counter() - t0
+                    write_json(shard, recs)
+                synchronize()
 
-        if rank == 0 and bench.split == "val":
-            payload = {
-                "dataset": bench.dataset,
-                "split": bench.split,
-                "variant": model.variant,
-                "checkpoint": str(ckpt),
-                "epoch": meta.get("epoch"),
-                "twin_anneal_k": eval_anneal_k,
-                "qb_beta": args.qb_beta,
-                "qb_tau": args.qb_tau,
-                "qb_size": args.qb_size,
-                "qb_mode": args.qb_mode,
-                "qb_bank_sizes": qb_bank_sizes,
-                "protocol_ref": PROTOCOL,
-                "scope_sha256": scope_signature(bench),
-                "results": summary_all,
-            }
-            write_json(output / "metrics.json", payload)
-            print(f"Saved metrics: {output / 'metrics.json'}", flush=True)
+                if rank != 0:
+                    continue
+
+                records = []
+                for b in range(n_blocks):
+                    start = b * args.block
+                    end = min(start + args.block, len(bench.queries))
+                    with (shard_dir / f"{start:06d}-{end:06d}.json").open(encoding="utf-8") as handle:
+                        records.extend(json.load(handle))
+
+                ms_per_q = 1e3 * elapsed / max(1, len(bench.queries))
+                if bench.split == "val":
+                    report = summarize(bench.dataset, records)
+                    report["ms_per_query"] = round(ms_per_q, 2)
+                    report["gallery_sizes"] = {k: len(v) for k, v in g_dict.items()}
+                    report["mask_reference"] = mask_ref
+                    summary_all[pname] = report
+                    print(f"\n=== Protocol: {pname} (mask_ref={mask_ref}, {ms_per_q:.2f} ms/q) ===")
+                    print(json.dumps(report["metrics"], indent=2), flush=True)
+                    if "semantic_mAP@10" in report:
+                        print("Semantic mAP@10:", json.dumps(report["semantic_mAP@10"], indent=2), flush=True)
+                elif bench.dataset == "cirr":
+                    g_sub, s_sub = cirr_submission(records)
+                    write_json(output / "recall.json", g_sub)
+                    write_json(output / "recall_subset.json", s_sub)
+                    print(f"Wrote CIRR test1 submission: {output}/recall.json & recall_subset.json", flush=True)
+                elif bench.dataset == "circo":
+                    c_sub = circo_submission(records)
+                    write_json(output / "circo_submission.json", c_sub)
+                    print(
+                        f"Wrote CIRCO test submission: {output / 'circo_submission.json'} "
+                        f"({len(c_sub)} queries, top-50 int IDs verified)",
+                        flush=True,
+                    )
+                else:
+                    raise ValueError(f"Unsupported unlabeled export for {bench.dataset}/{bench.split}.")
+
+            if rank == 0 and bench.split == "val":
+                payload = {
+                    "dataset": bench.dataset,
+                    "split": bench.split,
+                    "variant": model.variant,
+                    "checkpoint": str(ckpt),
+                    "epoch": meta.get("epoch"),
+                    "hub_dataset": hub_dataset,
+                    "qb_dataset": qb_dataset if args.qb_beta > 0.0 else None,
+                    "twin_anneal_k": eval_anneal_k,
+                    "qb_beta": args.qb_beta,
+                    "qb_tau": args.qb_tau,
+                    "qb_size": args.qb_size,
+                    "qb_mode": args.qb_mode,
+                    "qb_bank_sizes": qb_bank_sizes,
+                    "protocol_ref": PROTOCOL,
+                    "scope_sha256": scope_signature(bench),
+                    "results": summary_all,
+                }
+                write_json(output / "metrics.json", payload)
+                print(f"Saved metrics: {output / 'metrics.json'}", flush=True)
 
 
 if __name__ == "__main__":

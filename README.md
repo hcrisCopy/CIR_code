@@ -152,6 +152,65 @@ python eval_v2.py \
   --batch-size 256 --num-workers 8 --limit 0
 ```
 
+## 4.5 扩展数据集：Shoes（有监督同参）与 CIRCO（CIRR 跨库零样本）
+
+### Shoes（10,000 训 / 4,658 测，`R@1 / R@10 / R@50 / Mean`）
+
+```bash
+# 1) 抽取离线冻结全局特征 -> ../CIR_data/assets/shoes/global/{train,val}/
+python extract.py --dataset shoes --split train --stage global --batch-size 128 --num-workers 8 --limit 0
+python extract.py --dataset shoes --split val   --stage global --batch-size 128 --num-workers 8 --limit 0
+
+# 2) 拟合训练集正交补 SVD 与各 split 坐标 -> ../CIR_data/assets/shoes/derived/
+python derive.py --dataset shoes --what hub --basis static
+python derive.py --dataset shoes --what coords --split train --basis static
+python derive.py --dataset shoes --what coords --split val   --basis static
+
+# 3) 单阶段端到端训练（与 FIQ/CIRR 100% 同超参）-> ../CIR_data/runs_v2/shoes/shoes-v31-final/
+python train_v2.py \
+  --dataset shoes --variant v3_ours --run shoes-v31-final \
+  --online-vision --unfreeze-vision-layers 16 --unfreeze-text-layers 0 \
+  --grad-checkpoint --clip-dropout 0.10 --llrd 0.90 --ema-decay 0.995 \
+  --epochs 5 --batch-size 128 --hard-cluster-size 32 \
+  --text-lr 3e-6 --vision-lr 1.5e-5 --head-lr 1e-4 \
+  --wrf-rho 0.03 --gate-topk 8 --hub-gamma-max 0.18 \
+  --twin-anneal-k 4.0 --slot-ortho-weight 0.05 --slot-ortho-margin 0.30 \
+  --norm-proto-pool --num-workers 8 --val-batch-size 256 --limit 0 --val-limit 0
+
+# 4) 正式评测（对比 qb=0 与 qb=0.50）-> ../CIR_data/runs_v2/shoes/shoes-v31-final/eval/
+python eval_v2.py \
+  --dataset shoes --split val --run shoes-v31-final --tag best_noqb \
+  --twin-anneal-k 4.0 --qb-beta 0.0 --batch-size 256 --num-workers 8 --limit 0
+python eval_v2.py \
+  --dataset shoes --split val --run shoes-v31-final --tag best_qb \
+  --twin-anneal-k 4.0 --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse \
+  --batch-size 256 --num-workers 8 --limit 0
+```
+
+### CIRCO（123,403 COCO 图库，免重训直接复用 `cirr-v31-final`）
+
+```bash
+# 1) 一次性抽取 123,403 共享图库全局特征 -> ../CIR_data/assets/circo/global/gallery/
+python extract.py --dataset circo --split gallery --stage global --batch-size 128 --num-workers 8 --limit 0
+
+# 2) 用 CIRR 训练集拟合的 hub_svd.pt 投影 CIRCO 图库 -> ../CIR_data/assets/circo/derived/dino_hub_coords_gallery.pt
+python derive.py --dataset circo --what coords --split gallery --hub-dataset cirr --basis static
+
+# 3) 跨库零样本评测（--split both 仅编码一次 123k 图库，同时出 val mAP 与 test 官方提交 json）
+#    输出 -> ../CIR_data/runs_v2/circo/cirr-v31-final/eval/{best_noqb,best_qb}/{val,test}/all/
+python eval_v2.py \
+  --dataset circo --split both --run cirr-v31-final --tag best_noqb \
+  --checkpoint ../CIR_data/runs_v2/cirr/cirr-v31-final/train/best.pt \
+  --hub-dataset cirr --twin-anneal-k 4.0 --qb-beta 0.0 \
+  --batch-size 256 --num-workers 8 --limit 0
+python eval_v2.py \
+  --dataset circo --split both --run cirr-v31-final --tag best_qb \
+  --checkpoint ../CIR_data/runs_v2/cirr/cirr-v31-final/train/best.pt \
+  --hub-dataset cirr --qb-dataset cirr \
+  --twin-anneal-k 4.0 --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse \
+  --batch-size 256 --num-workers 8 --limit 0
+```
+
 ## 5. 已复现实测成绩（RTX 4080 32GB，双数据集 100% 同超参）
 
 | 数据集 / 协议 | V2.2 (`best`) | V3.1 纯模型 (`qb=0`) | **V3.1 完整版 (`best_qb`)** |

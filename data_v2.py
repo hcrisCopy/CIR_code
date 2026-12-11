@@ -108,9 +108,11 @@ class V2SplitStore:
     """Validated offline feature tables for one dataset split."""
 
     def __init__(self, assets_root, dataset, split, *, need_clip_cache=True, need_dino_cls=False,
-                 need_dino_modes=False, need_clip_modes=False, need_hub=False, basis="static"):
+                 need_dino_modes=False, need_clip_modes=False, need_hub=False, basis="static",
+                 hub_dataset=None):
         self.assets_root = Path(assets_root)
         self.dataset = dataset
+        self.hub_dataset = hub_dataset or dataset
         self.split = split
         self.need_clip_cache = bool(need_clip_cache)
         self.need_dino_cls = bool(need_dino_cls)
@@ -155,13 +157,14 @@ class V2SplitStore:
 
         self.white_d, self.z, self.norm_sq, self.hub_sigma = None, None, None, None
         if self.need_hub:
-            hub = load_hub(assets_root, dataset, basis=basis)
+            hub = load_hub(assets_root, self.hub_dataset, basis=basis)
             self.hub_sigma = hub["sigma"].float().clamp(0.0, 1.0)
             c_path = coords_path(assets_root, dataset, split)
             if not c_path.is_file():
+                extra = f" --hub-dataset {self.hub_dataset}" if self.hub_dataset != dataset else ""
                 raise FileNotFoundError(
                     f"Missing {c_path}. Run `python derive.py --dataset {dataset} "
-                    f"--what coords --split {split} --basis {basis}` first."
+                    f"--what coords --split {split}{extra} --basis {basis}` first."
                 )
             coords = torch.load(c_path, map_location="cpu", weights_only=False)
             if coords["ids"] != self.ids:
@@ -169,6 +172,12 @@ class V2SplitStore:
             saved_basis = coords.get("config", {}).get("basis")
             if saved_basis is not None and saved_basis != basis:
                 raise ValueError(f"{c_path} built with basis={saved_basis!r}, expected {basis!r}.")
+            saved_hub_ds = coords.get("config", {}).get("hub_dataset", dataset)
+            if saved_hub_ds != self.hub_dataset:
+                raise ValueError(
+                    f"{c_path} was projected with hub_dataset={saved_hub_ds!r}, "
+                    f"expected {self.hub_dataset!r}. Rebuild with --clean."
+                )
             self.z = coords["z"].float()
             self.norm_sq = coords["norm_sq"].float()
             self.white_d = (self.dino_cls - hub["mu_D"]) @ hub["W_D"]

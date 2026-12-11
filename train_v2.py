@@ -62,7 +62,7 @@ from runtime import (
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr"])
+    parser.add_argument("--dataset", required=True, choices=["fashioniq", "cirr", "shoes"])
     parser.add_argument("--variant", default="v21_base", choices=sorted(ALL_VARIANTS))
     parser.add_argument("--run", required=True, help="Experiment run name under runs_v2/<dataset>/.")
     parser.add_argument("--epochs", type=int, default=10)
@@ -265,6 +265,17 @@ def primary_val_score(dataset, val_summary):
         }
         return score, brief
 
+    if dataset == "shoes":
+        m = val_summary["shoes"]["metrics"]
+        score = float(m["mean(R@1,R@10,R@50)"])
+        brief = {
+            "shoes_r1": round(m["R@1"], 2),
+            "shoes_r10": round(m["R@10"], 2),
+            "shoes_r50": round(m["R@50"], 2),
+            "shoes_mean": round(m["mean(R@1,R@10,R@50)"], 2),
+        }
+        return score, brief
+
     m = val_summary["cirr"]["metrics"]
     score = float(m["mean(R@5,Rs@1)"])
     brief = {
@@ -294,6 +305,11 @@ def save_curves(history, out_path, dataset):
     if dataset == "fashioniq":
         axes[1].plot(epochs, [h["val"]["fiq_std_mean"] for h in history], marker="o", label="15.4k std mean")
         axes[1].plot(epochs, [h["val"]["fiq_comb_mean"] for h in history], marker="s", label="8.6k comb mean")
+    elif dataset == "shoes":
+        axes[1].plot(epochs, [h["val"]["shoes_mean"] for h in history], marker="o", label="Mean(R@1,10,50)")
+        axes[1].plot(epochs, [h["val"]["shoes_r1"] for h in history], marker="s", label="R@1")
+        axes[1].plot(epochs, [h["val"]["shoes_r10"] for h in history], marker="^", label="R@10")
+        axes[1].plot(epochs, [h["val"]["shoes_r50"] for h in history], marker="d", label="R@50")
     else:
         axes[1].plot(epochs, [h["val"]["cirr_avg"] for h in history], marker="o", label="Avg(R@5,Rs@1)")
         axes[1].plot(epochs, [h["val"]["cirr_r1"] for h in history], marker="s", label="R@1")
