@@ -123,6 +123,8 @@ def parse_args():
                         help="Cosine margin for 12-slot decorrelation regularizer.")
     parser.add_argument("--no-add-erase", action="store_true",
                         help="Disable Add-and-Erase signed gates even on v3_* variants (ablation switch).")
+    parser.add_argument("--norm-proto-pool", action="store_true",
+                        help="L2-normalize pooled 12-slot prototype before residual skip so slot decorrelation never shrinks edit norm.")
     parser.add_argument("--phi-weight", type=float, default=0.2,
                         help="Weight on displacement alignment loss L_phi (used in V2.0 v2_ours).")
     parser.add_argument("--ref-margin", type=float, default=0.0,
@@ -340,6 +342,7 @@ def resolve_v3_hparams(args):
         "twin_anneal_k": twin_anneal_k,
         "slot_ortho_weight": slot_ortho_weight,
         "slot_ortho_margin": float(args.slot_ortho_margin),
+        "norm_proto_pool": bool(args.norm_proto_pool),
     }
 
 
@@ -365,6 +368,7 @@ def build_meta(args, epoch, best_score):
         "twin_anneal_k": v3_hp["twin_anneal_k"],
         "slot_ortho_weight": v3_hp["slot_ortho_weight"],
         "slot_ortho_margin": v3_hp["slot_ortho_margin"],
+        "norm_proto_pool": v3_hp["norm_proto_pool"],
         "phi_weight": args.phi_weight,
         "ref_margin": args.ref_margin,
         "hard_cluster_size": args.hard_cluster_size,
@@ -534,6 +538,7 @@ def main():
                     f"pdrop={args.patch_drop:g} fnoise={args.feat_noise:g} mrc={args.mrc_weight:g} "
                     f"gtopk={args.gate_topk} add_erase={int(v3_hp['add_erase'])} "
                     f"anneal_k={v3_hp['twin_anneal_k']:g} ortho={v3_hp['slot_ortho_weight']:g} "
+                    f"npool={int(v3_hp['norm_proto_pool'])} "
                     f"wrf={args.wrf_rho:g} ema={args.ema_decay:g} | "
                     f"params: text={n_text/1e6:.1f}M ({txt_tag}) {vis_info} head={n_head/1e6:.2f}M | {train_dir}",
                     flush=True,

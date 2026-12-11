@@ -206,13 +206,15 @@ class SymmetricComposerV21(nn.Module):
     """V2.0 SymmetricComposer + TextGuidedPatchReader + decoupled safe Query/Gallery skips."""
 
     def __init__(self, dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=0.5,
-                 tangent_edit=False, free_skips=False, add_erase=False):
+                 tangent_edit=False, free_skips=False, add_erase=False,
+                 norm_proto_pool=False):
         super().__init__()
         self.dim = dim
         self.num_proto = num_proto
         self.tangent_edit = bool(tangent_edit)
         self.free_skips = bool(free_skips)
         self.add_erase = bool(add_erase)
+        self.norm_proto_pool = bool(norm_proto_pool)
 
         self.xattn_q_norm = nn.LayerNorm(dim)
         self.xattn_kv_norm = nn.LayerNorm(dim)
@@ -327,14 +329,20 @@ class SymmetricComposerV21(nn.Module):
             q_skip = 0.80 * torch.sigmoid(self.q_skip_gate(torch.cat([ref_global, text_eos], dim=-1)))
         else:
             q_skip = 0.15 + 0.70 * torch.sigmoid(self.q_skip_gate(torch.cat([ref_global, text_eos], dim=-1)))
-        vec = F.normalize(fused_proto.mean(dim=1) + q_skip * ref_global, dim=-1)
+        pooled = fused_proto.mean(dim=1)
+        if self.norm_proto_pool:
+            pooled = F.normalize(pooled.float(), dim=-1, eps=1e-6).to(ref_global.dtype)
+        vec = F.normalize(pooled + q_skip * ref_global, dim=-1)
         return vec, fused_proto, q_skip
 
     def encode_gallery(self, f_tgt, tgt_global):
         cup = self._compose_saa(torch.cat([f_tgt, f_tgt], dim=1))
         w_t = self.remain_gate(torch.cat([cup, f_tgt], dim=-1))
         tgt_proto = w_t * f_tgt
-        vec = F.normalize(tgt_proto.mean(dim=1) + self.skip_gal * tgt_global, dim=-1)
+        pooled = tgt_proto.mean(dim=1)
+        if self.norm_proto_pool:
+            pooled = F.normalize(pooled.float(), dim=-1, eps=1e-6).to(tgt_global.dtype)
+        vec = F.normalize(pooled + self.skip_gal * tgt_global, dim=-1)
         return vec, tgt_proto
 
 
@@ -458,7 +466,8 @@ class CIRModelV21(nn.Module):
                  grad_checkpoint=False, clip_dropout=0.0,
                  tangent_edit=False, mrc_weight=0.0, free_skips=False,
                  gate_topk=0, add_erase=None, twin_anneal_k=None,
-                 slot_ortho_weight=0.0, slot_ortho_margin=0.30):
+                 slot_ortho_weight=0.0, slot_ortho_margin=0.30,
+                 norm_proto_pool=False):
         super().__init__()
         if variant not in VARIANT_CONFIG_V21:
             raise ValueError(f"Unknown V2.1/V2.2/V3.0 variant {variant!r}; choose from {sorted(VARIANT_CONFIG_V21)}.")
@@ -473,6 +482,7 @@ class CIRModelV21(nn.Module):
         self.gate_topk = int(gate_topk)
         raw_flags = VARIANT_CONFIG_V21[variant]
         self.add_erase = raw_flags.get("add_erase", False) if add_erase is None else bool(add_erase)
+        self.norm_proto_pool = bool(norm_proto_pool)
         if twin_anneal_k is None:
             self.twin_anneal_k = 4.0 if raw_flags.get("twin_anneal", False) else 0.0
         else:
@@ -523,7 +533,7 @@ class CIRModelV21(nn.Module):
         self.composer = SymmetricComposerV21(
             dim=CLIP_DIM, num_proto=12, num_heads=8, dropout=dropout,
             tangent_edit=self.tangent_edit, free_skips=self.free_skips,
-            add_erase=self.add_erase,
+            add_erase=self.add_erase, norm_proto_pool=self.norm_proto_pool,
         )
 
         # Offline DINOv3 caches have no online crop augmentation, so always keep spherical jitter
@@ -817,10 +827,10 @@ class CIRModelV21(nn.Module):
             if self.hub_scorer is not None:
                 gamma = self.hub_scorer.gamma(text_eos).float()  # [B, 1]
                 gamma_mean = float(gamma.detach().mean().item())
+                # Keep un-annealed P_perp^soft inside training loss_gate so hard in-batch twins
+                # preserve cross-domain gamma self-adaptation (CIRR ~0.034 vs FIQ ~0.098);
+                # Twin-Aware Power Annealing is applied at retrieval scoring time.
                 s_perp_qt = orthogonal_complement_cosine(batch["ref_hub"], batch["tgt_hub"])
-                if self.twin_anneal_k > 0.0:
-                    prox_rt = (v_ref.detach().float() @ v_tgt.detach().float().t()).clamp(0.0, 1.0)
-                    s_perp_qt = (1.0 - prox_rt.pow(self.twin_anneal_k)) * s_perp_qt
                 fused_qt = fused_qt + gamma * s_perp_qt
             if self.gate_topk > 0 and b > 1:
                 # Hard-Boundary Gate Calibration: train gates strictly on each query's positive

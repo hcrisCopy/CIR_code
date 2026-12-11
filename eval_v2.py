@@ -356,6 +356,7 @@ def build_v2_model(clip, variant, meta):
             twin_anneal_k=meta.get("twin_anneal_k", None),
             slot_ortho_weight=meta.get("slot_ortho_weight", 0.0),
             slot_ortho_margin=meta.get("slot_ortho_margin", 0.30),
+            norm_proto_pool=meta.get("norm_proto_pool", False),
         )
     if variant in VARIANT_CONFIG:
         return CIRModelV2(
