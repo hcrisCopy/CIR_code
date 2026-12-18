@@ -444,9 +444,9 @@ def main():
 
         use_dict = not bool(args.no_dict)
         train_bench = load_split(args.data_root, args.dataset, "train", args.limit,
-                                 show_progress=(rank == 0), combiner_training=use_dict)
+                                 show_progress=(rank == 0), combiner_text=use_dict)
         val_bench = load_split(args.data_root, args.dataset, "val", args.val_limit,
-                               show_progress=(rank == 0), combiner_training=use_dict)
+                               show_progress=(rank == 0), combiner_text=use_dict)
 
         cfg = run_config(
             args, train_bench, rank,

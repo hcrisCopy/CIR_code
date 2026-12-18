@@ -314,7 +314,7 @@ def compute_train_qb_biases(model, data_root, assets_root, dataset, gal_union, d
                             use_dict=True, ssl_field="cls", zca_eps=0.05):
     """Precompute static per-gallery Hubness biases strictly from the train split (zero val/test leakage)."""
     src_dataset = qb_dataset or dataset
-    tr_bench = load_split(data_root, src_dataset, "train", 0, show_progress=False, combiner_training=use_dict)
+    tr_bench = load_split(data_root, src_dataset, "train", 0, show_progress=False, combiner_text=use_dict)
     online = bool(getattr(model, "online_vision", False))
     flags = model.flags
     tr_store = V2SplitStore(
@@ -463,7 +463,7 @@ def main():
         use_dict = bool(meta.get("use_dict", True)) if args.no_dict is None else (not bool(args.no_dict))
         benches = [
             load_split(args.data_root, args.dataset, sp, args.limit,
-                       show_progress=(rank == 0), combiner_training=use_dict)
+                       show_progress=(rank == 0), combiner_text=use_dict)
             for sp in eval_splits
         ]
 

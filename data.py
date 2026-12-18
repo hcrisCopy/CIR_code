@@ -252,19 +252,22 @@ def _circo(root: Path, split: str, show_progress: bool) -> Benchmark:
 
 
 def load_split(data_root: str | Path, dataset: str, split: str, limit: int = 0,
-               show_progress: bool = False, *, combiner_training: bool = False) -> Benchmark:
+               show_progress: bool = False, *, combiner_training: bool = False,
+               combiner_text: bool | None = None) -> Benchmark:
     """Limit query count for debugging while preserving every candidate in each gallery."""
     if limit < 0:
         raise ValueError("limit must be non-negative (0 means all queries).")
     root = Path(data_root)
-    # The Qwen training recipe predates TIP26. All evaluation uses the authors' text.
-    combiner_text = split != "train" or combiner_training
+    # Explicit combiner_text overrides default (legacy callers keep val=True, train=combiner_training).
+    use_combiner_text = (
+        (split != "train" or combiner_training) if combiner_text is None else bool(combiner_text)
+    )
     if dataset == "cirr":
         directory = _dataset_directory(root, "CIRR", "cirr_dataset")
-        result = _cirr(directory, split, show_progress, combiner_text)
+        result = _cirr(directory, split, show_progress, use_combiner_text)
     elif dataset == "fashioniq":
         directory = _dataset_directory(root, "FashionIQ", "fashionIQ_dataset")
-        result = _fashioniq(directory, split, show_progress, combiner_text)
+        result = _fashioniq(directory, split, show_progress, use_combiner_text)
     elif dataset == "shoes":
         directory = _dataset_directory(root, "shoes", "Shoes")
         result = _shoes(directory, split, show_progress)
