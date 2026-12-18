@@ -157,17 +157,33 @@ python eval_v2.py --dataset circo --split both --run cirr-v4-ours --tag best_qb 
   --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8
 ```
 
-## 5. 核心消融与诊断探针
+## 5. 已复现 V4.0 正式实测成绩（RTX 4080 32GB，单阶段 + 全库 100% 同超参）
+
+| 数据集 / 协议 | V3.1 正式版（`W_perp` + FIQ 词典 + Shoes 特调） | **V4.0 PPDS-CIR（统一超参 + 无 `W_perp` + `--no-dict`）** | 额外耗时 |
+|---|---:|---:|---:|
+| **CIRR `val`** (`R@1 / R@5 / Rs@1 / Avg`) | `56.25 / 85.82 / 80.46 / 83.14` | **`57.14 / 85.91 / 80.99 / 83.45`** (`+0.31`) | `+1.0 ms/q` |
+| **CIRR `test1` 官方盲测** (`R@1 / R@5 / Rs@1 / Avg`) | `55.47 / 84.58 / 80.84 / 82.71` | **`56.10 / 85.01 / 81.04 / 83.02`** (`+0.31`) | — |
+| **FashionIQ `15.4k Standard`** (`R@10 / R@50 / Avg`) | `60.05 / 78.53 / 69.29` *(含词典)* | **`59.87 / 79.01 / 69.44`** (`+0.15`, `--no-dict`) | `+0.5 ms/q` |
+| **FashionIQ `8.6k COMBINER`** (`R@10 / R@50 / Avg`) | `66.61 / 84.29 / 75.45` *(含词典)* | **`66.65 / 84.57 / 75.61`** (`+0.16`, `--no-dict`) | `+0.4 ms/q` |
+| **Shoes `val`** (`R@1 / R@10 / R@50 / Mean`) | `34.75 / 71.44 / 89.04 / 65.08` *(特调)* | **`34.30 / 71.83 / 89.55 / 65.23`** (`+0.15`, 全统一) | `+0.2 ms/q` |
+| **CIRCO `val` (123k 零样本)** (`mAP@5 / 10 / 25 / 50`) | `19.81 / 20.91 / 23.16 / 23.91` | **`22.00 / 23.11 / 25.42 / 26.26`** (`+2.19`) | — |
+
+## 6. 核心消融、DINOv2 骨干替换与 8 维反事实审计
 
 ```bash
-# 推理期组件拆分（同一权重免重训）：纯 CLIP / +ZCA / +B(T) / 完整 PPDS-CIR
+# 1) 推理期组件拆分（同一权重免重训）：纯 CLIP / +ZCA / +B(T) / 完整 PPDS-CIR
 python eval_v2.py --dataset cirr --split val --run cirr-v4-ours --tag ab_clip --no-ssl-score --edit-alpha 0 --qb-beta 0.50
 python eval_v2.py --dataset cirr --split val --run cirr-v4-ours --tag ab_zca  --edit-alpha 0 --qb-beta 0.50
 python eval_v2.py --dataset cirr --split val --run cirr-v4-ours --tag ab_edit --no-ssl-score --qb-beta 0.50
 
-# 反事实因果审计与历史探针（输出至 ../CIR_data/analysis/）
+# 2) 单向量 DINOv2-ViT-L/14 骨干替换（@336px，训练 dual_kl + 推理 ZCA 全链路切换）
+python probes/extract_ssl_cls.py --dataset cirr --split train --field dinov2_cls --model-path ../CIR_data/pretrained/dinov2-large --resolution 336 --batch-size 128
+python probes/extract_ssl_cls.py --dataset cirr --split val   --field dinov2_cls --model-path ../CIR_data/pretrained/dinov2-large --resolution 336 --batch-size 128
+# 然后在 train_v2.py 中追加 --ssl-field dinov2_cls --run cirr-v4-dinov2 即可（eval_v2.py 自动读取 checkpoint 元信息）
+
+# 3) 正式 8 维反事实因果审计 + alpha_E 敏感性曲线 + 邻近度分布统计（输出至 ../CIR_data/analysis/v4_formal_audit/）
 python probes/selftest_v21.py
-python probes/probe_pi1_causal_audit.py --dataset cirr --run cirr-v31-final --clean
-python probes/probe_pi1_causal_audit.py --dataset fashioniq --run fiq-v31-final --clean
-python probes/probe_pi1_causal_audit.py --dataset shoes --run shoes-v31-final --clean
+python probes/probe_v4_formal_audit.py --dataset cirr      --run cirr-v4-ours       --clean
+python probes/probe_v4_formal_audit.py --dataset fashioniq --run fiq-v4-ours-nodict --clean
+python probes/probe_v4_formal_audit.py --dataset shoes     --run shoes-v4-ours      --clean
 ```
