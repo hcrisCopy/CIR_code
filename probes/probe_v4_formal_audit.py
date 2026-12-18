@@ -125,7 +125,7 @@ def main():
     v_ref_all = q_pack["v_ref"]
     gamma_all = q_pack["gamma"]
     b_ft_all = q_pack["b_ft"]
-    ranks_all = q_pack["ranks"]
+    ranks_all = q_pack["r_ft"]
     ref_rows_all = q_pack["ref_rows"]
 
     gamma_np = gamma_all.squeeze(-1).numpy()
