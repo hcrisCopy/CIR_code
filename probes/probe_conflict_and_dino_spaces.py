@@ -187,23 +187,62 @@ def compute_h2_ortho_components(qv, vr, gv, b_basis, self_mask, chunk=256):
 
 # --------------------------------------------------------------------------- Evaluation Helpers
 def eval_score_dict(bench, cat_packs, score_fn, mask_ref):
-    """Exact metrics via official rank_query & summarize."""
-    recs = []
+    """Exact metrics matching official rank_query & summarize, vectorized on GPU (~1000x faster)."""
+    is_cirr = (bench.dataset == "cirr")
+    all_gr = []
+    all_sr = []
+    cat_metrics = {}
     for cat, pack in cat_packs.items():
-        sc = score_fn(pack).detach().float().cpu().numpy()
-        for li, qi in enumerate(pack["q_idx"]):
-            recs.append(rank_query(bench.queries[qi], pack["names"], sc[li], pack["g_pos"], mask_reference=mask_ref))
-    report = summarize(bench.dataset, recs)
-    return {k: round(float(v), 2) for k, v in report["metrics"].items()}, recs
+        sc = score_fn(pack).detach().float()
+        if mask_ref:
+            sc = sc.clone()
+            sc[pack["row_ar"], pack["src_pos"]] = -1e10
+        y_pos = pack["tgt_pos"]
+        sy = sc[pack["row_ar"], y_pos].unsqueeze(1)
+        col_ar = pack["col_ar"]
+        beat = (sc > sy) | ((sc == sy) & (col_ar < y_pos.unsqueeze(1)))
+        if mask_ref:
+            beat[pack["row_ar"], pack["src_pos"]] = False
+        gr = (1 + beat.sum(dim=1)).cpu().numpy()
+        all_gr.append(gr)
+        if is_cirr:
+            grp_idx = pack["grp_pos"]  # [N_q, 5]
+            grp_beat = beat.gather(1, grp_idx)
+            sr = (1 + grp_beat.sum(dim=1)).cpu().numpy()
+            all_sr.append(sr)
+        else:
+            cat_metrics[cat] = {
+                "R@1": 100.0 * float((gr <= 1).mean()),
+                "R@10": 100.0 * float((gr <= 10).mean()),
+                "R@50": 100.0 * float((gr <= 50).mean()),
+            }
+    gr_all = np.concatenate(all_gr, axis=0)
+    if is_cirr:
+        sr_all = np.concatenate(all_sr, axis=0)
+        m = {
+            "R@1": round(100.0 * float((gr_all <= 1).mean()), 2),
+            "R@5": round(100.0 * float((gr_all <= 5).mean()), 2),
+            "R@10": round(100.0 * float((gr_all <= 10).mean()), 2),
+            "R@50": round(100.0 * float((gr_all <= 50).mean()), 2),
+            "Rs@1": round(100.0 * float((sr_all <= 1).mean()), 2),
+            "Rs@2": round(100.0 * float((sr_all <= 2).mean()), 2),
+            "Rs@3": round(100.0 * float((sr_all <= 3).mean()), 2),
+        }
+        m["mean(R@5,Rs@1)"] = round(0.5 * (m["R@5"] + m["Rs@1"]), 2)
+        return m, {"gr": gr_all, "sr": sr_all}
+    r10 = float(np.mean([v["R@10"] for v in cat_metrics.values()]))
+    r50 = float(np.mean([v["R@50"] for v in cat_metrics.values()]))
+    m = {"R@10": round(r10, 2), "R@50": round(r50, 2), "mean(R@10,R@50)": round(0.5 * (r10 + r50), 2)}
+    return m, {"gr": gr_all, "sr": None}
 
 
 def transition_stats(base_recs, new_recs, dataset):
     """SPARC-style Deg. (correct->wrong), Rep. (wrong->correct), and net gain."""
     if dataset == "cirr":
-        b_ok = np.array([r["subset_rank"] == 1 for r in base_recs], dtype=bool)
-        n_ok = np.array([r["subset_rank"] == 1 for r in new_recs], dtype=bool)
-        b_r5 = np.array([r["global_rank"] <= 5 for r in base_recs], dtype=bool)
-        n_r5 = np.array([r["global_rank"] <= 5 for r in new_recs], dtype=bool)
+        b_ok = (base_recs["sr"] == 1)
+        n_ok = (new_recs["sr"] == 1)
+        b_r5 = (base_recs["gr"] <= 5)
+        n_r5 = (new_recs["gr"] <= 5)
         deg = int((b_ok & (~n_ok)).sum())
         rep = int(((~b_ok) & n_ok).sum())
         deg5 = int((b_r5 & (~n_r5)).sum())
@@ -214,8 +253,8 @@ def transition_stats(base_recs, new_recs, dataset):
             "Rs1_net": rep - deg,
             "R5_net": rep5 - deg5,
         }
-    b_ok = np.array([r["global_rank"] <= 10 for r in base_recs], dtype=bool)
-    n_ok = np.array([r["global_rank"] <= 10 for r in new_recs], dtype=bool)
+    b_ok = (base_recs["gr"] <= 10)
+    n_ok = (new_recs["gr"] <= 10)
     deg = int((b_ok & (~n_ok)).sum())
     rep = int(((~b_ok) & n_ok).sum())
     return {
@@ -991,9 +1030,22 @@ def main():
                 sim_d = (emb[r_u].to(device) @ emb[g_u].to(device).t()).masked_fill(self_m, 0.0)
                 pooled_sims[skey] = sim_d
 
+            g_pos_map = {n: i for i, n in enumerate(names)}
+            src_pos = torch.tensor([g_pos_map[bench.queries[i].reference] for i in q_idx], dtype=torch.long, device=device)
+            tgt_pos = torch.tensor([g_pos_map[bench.queries[i].target] for i in q_idx], dtype=torch.long, device=device)
+            grp_pos = None
+            if bench.dataset == "cirr":
+                grp_pos = torch.tensor(
+                    [[g_pos_map[m] for m in bench.queries[i].group if m != bench.queries[i].reference] for i in q_idx],
+                    dtype=torch.long, device=device,
+                )
+
             cat_packs[cat] = {
-                "q_idx": q_idx, "names": names, "g_pos": {n: i for i, n in enumerate(names)},
+                "q_idx": q_idx, "names": names, "g_pos": g_pos_map,
                 "g_rows": g_rows, "r_rows": r_rows,
+                "row_ar": torch.arange(len(q_idx), dtype=torch.long, device=device),
+                "col_ar": torch.arange(len(names), dtype=torch.long, device=device).unsqueeze(0),
+                "src_pos": src_pos, "tgt_pos": tgt_pos, "grp_pos": grp_pos,
                 "C": s_c, "S_P": s_p, "S_E": s_e,
                 "gam": gam, "anneal": anneal, "vor_relu": vor_relu, "prox": prox, "self_m": self_m,
                 "p_wperp": p_wperp, "pooled": pooled_sims,
