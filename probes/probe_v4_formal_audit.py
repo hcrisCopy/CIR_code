@@ -149,11 +149,8 @@ def main():
     prox_telemetry = {}
     for pname, mask_ref in proto_list:
         g_dict = bench.index_galleries if (bench.dataset == "fashioniq" and pname == "standard") else bench.galleries
-        c_by_cat, zca_by_cat, zca_shuf_by_cat, zca_c1_by_cat = {}, {}, {}, {}
-        prox_by_cat, g_by_cat = {}, {}
-        real_edot, shuf_edot, rand_edot, rbias_by_cat = {}, {}, {}, {}
+        cat_packs = {}
         pos_pi, hardfp_pi, subneg_pi, randneg_pi = [], [], [], []
-        g_info = {}
 
         for cat in dict.fromkeys(q.category for q in bench.queries):
             q_idx = [i for i, q in enumerate(bench.queries) if q.category == cat]
@@ -162,7 +159,6 @@ def main():
             take = torch.tensor([u_pos[n] for n in names], dtype=torch.long, device=device)
             g_rows = [store.row_of[n] for n in names]
             g_pos = {n: i for i, n in enumerate(names)}
-            g_info[cat] = {"names": names, "pos": g_pos}
 
             gv = gal_union[cat]["vec"][take].float()
             qb = gal_union[cat]["qb_bias"][take].float() if "qb_bias" in gal_union[cat] else None
@@ -193,18 +189,37 @@ def main():
             d_shuf = compute_decomposed_subspace_terms(qv, vr, gv, b_shuf_all[q_idx], self_m)
             d_rand = compute_decomposed_subspace_terms(qv, vr, gv, b_rand_all[q_idx], self_m)
 
-            c_by_cat[cat] = c_mat.cpu()
-            zca_by_cat[cat] = s_zca.cpu()
-            zca_shuf_by_cat[cat] = s_zca_shuf.cpu()
-            zca_c1_by_cat[cat] = s_zca_c1.cpu()
-            prox_by_cat[cat] = prox.cpu()
-            g_by_cat[cat] = gm.cpu()
-            real_edot[cat] = d_real["exec_dot"].cpu()
-            shuf_edot[cat] = d_shuf["exec_dot"].cpu()
-            rand_edot[cat] = d_rand["exec_dot"].cpu()
-            rbias_by_cat[cat] = d_real["ref_bias"].cpu()
+            src_pos = torch.tensor([g_pos[bench.queries[i].reference] for i in q_idx], dtype=torch.long, device=device)
+            tgt_pos = torch.tensor([g_pos[bench.queries[i].target] for i in q_idx], dtype=torch.long, device=device)
+            grp_pos = None
+            if bench.dataset == "cirr":
+                grp_pos = torch.tensor(
+                    [[g_pos[m] for m in bench.queries[i].group] for i in q_idx],
+                    dtype=torch.long, device=device,
+                )
 
-            # Collect proximity regime telemetry (Fig. 2b) on primary protocol only.
+            cat_packs[cat] = {
+                "names": names,
+                "row_ar": torch.arange(len(q_idx), device=device),
+                "col_ar": torch.arange(len(names), device=device).unsqueeze(0),
+                "src_pos": src_pos,
+                "tgt_pos": tgt_pos,
+                "grp_pos": grp_pos,
+                "C": c_mat,
+                "prox": prox,
+                "mean_prox": float(prox.mean().item()),
+                "gamma": gm,
+                "zca": s_zca,
+                "zca_shuf": s_zca_shuf,
+                "zca_c1": s_zca_c1,
+                "edot": d_real["exec_dot"],
+                "edot_rms": float(d_real["exec_dot"].pow(2).mean().sqrt().item()),
+                "edot_shuf": d_shuf["exec_dot"],
+                "edot_rand": d_rand["exec_dot"],
+                "ref_bias": d_real["ref_bias"],
+            }
+
+            # Collect proximity regime telemetry (Fig. 2b).
             prox_cpu = prox.cpu().numpy()
             c_cpu = c_mat.cpu()
             if mask_ref:
@@ -226,44 +241,41 @@ def main():
                     for member in q_obj.group:
                         if member != q_obj.reference and member != q_obj.target and member in g_pos:
                             subneg_pi.append(float(prox_cpu[loc_i, g_pos[member]]))
-                # Sample 10 random negatives per query for background distribution.
                 r_samp = rng.integers(0, len(names), size=10)
                 for rj in r_samp:
                     if int(rj) != ti:
                         randneg_pi.append(float(prox_cpu[loc_i, int(rj)]))
 
-        def run_eval(fn):
-            s_dict = {cat: fn(cat) for cat in g_info}
-            return eval_score_dict(bench, g_info, s_dict, mask_ref)
+        def run_eval(score_fn):
+            m, _ = eval_score_dict(bench, cat_packs, score_fn, mask_ref)
+            return m
 
         # 1) Component decomposition
         decomp = {
-            "ab_clip": run_eval(lambda c: c_by_cat[c]),
-            "ab_zca": run_eval(lambda c: c_by_cat[c] + g_by_cat[c] * zca_by_cat[c]),
-            "ab_edit": run_eval(lambda c: c_by_cat[c] + edit_alpha_main * prox_by_cat[c] * real_edot[c]),
-            "ppds_full": run_eval(lambda c: c_by_cat[c] + g_by_cat[c] * zca_by_cat[c] + edit_alpha_main * prox_by_cat[c] * real_edot[c]),
+            "ab_clip": run_eval(lambda p: p["C"]),
+            "ab_zca": run_eval(lambda p: p["C"] + p["gamma"] * p["zca"]),
+            "ab_edit": run_eval(lambda p: p["C"] + edit_alpha_main * p["prox"] * p["edot"]),
+            "ppds_full": run_eval(lambda p: p["C"] + p["gamma"] * p["zca"] + edit_alpha_main * p["prox"] * p["edot"]),
         }
 
         # 2) 8-Control Counterfactual Causal Audit (at edit_alpha_main = 0.35)
-        mean_prox = {c: float(prox_by_cat[c].mean().item()) for c in g_info}
-        rms_edot = {c: float(real_edot[c].pow(2).mean().sqrt().item()) for c in g_info}
         controls = {
             "REAL_ppds": decomp["ppds_full"],
-            "B_SHUF": run_eval(lambda c: c_by_cat[c] + g_by_cat[c] * zca_by_cat[c] + edit_alpha_main * prox_by_cat[c] * shuf_edot[c]),
-            "B_RAND": run_eval(lambda c: c_by_cat[c] + g_by_cat[c] * zca_by_cat[c] + edit_alpha_main * prox_by_cat[c] * rand_edot[c]),
-            "ONLY_ref_bias": run_eval(lambda c: c_by_cat[c] + g_by_cat[c] * zca_by_cat[c] + edit_alpha_main * prox_by_cat[c] * rbias_by_cat[c]),
-            "CONST_prox": run_eval(lambda c: c_by_cat[c] + g_by_cat[c] * zca_by_cat[c] + edit_alpha_main * prox_by_cat[c] * rms_edot[c]),
-            "CONST_pi": run_eval(lambda c: c_by_cat[c] + g_by_cat[c] * zca_by_cat[c] + edit_alpha_main * mean_prox[c] * real_edot[c]),
-            "INVERT_1m_pi": run_eval(lambda c: c_by_cat[c] + g_by_cat[c] * zca_by_cat[c] + edit_alpha_main * (1.0 - prox_by_cat[c]) * real_edot[c]),
-            "DINO_SHUF": run_eval(lambda c: c_by_cat[c] + g_by_cat[c] * zca_shuf_by_cat[c] + edit_alpha_main * prox_by_cat[c] * real_edot[c]),
-            "DINO_CONST1": run_eval(lambda c: c_by_cat[c] + g_by_cat[c] * zca_c1_by_cat[c] + edit_alpha_main * prox_by_cat[c] * real_edot[c]),
+            "B_SHUF": run_eval(lambda p: p["C"] + p["gamma"] * p["zca"] + edit_alpha_main * p["prox"] * p["edot_shuf"]),
+            "B_RAND": run_eval(lambda p: p["C"] + p["gamma"] * p["zca"] + edit_alpha_main * p["prox"] * p["edot_rand"]),
+            "ONLY_ref_bias": run_eval(lambda p: p["C"] + p["gamma"] * p["zca"] + edit_alpha_main * p["prox"] * p["ref_bias"]),
+            "CONST_prox": run_eval(lambda p: p["C"] + p["gamma"] * p["zca"] + edit_alpha_main * p["prox"] * p["edot_rms"]),
+            "CONST_pi": run_eval(lambda p: p["C"] + p["gamma"] * p["zca"] + edit_alpha_main * p["mean_prox"] * p["edot"]),
+            "INVERT_1m_pi": run_eval(lambda p: p["C"] + p["gamma"] * p["zca"] + edit_alpha_main * (1.0 - p["prox"]) * p["edot"]),
+            "DINO_SHUF": run_eval(lambda p: p["C"] + p["gamma"] * p["zca_shuf"] + edit_alpha_main * p["prox"] * p["edot"]),
+            "DINO_CONST1": run_eval(lambda p: p["C"] + p["gamma"] * p["zca_c1"] + edit_alpha_main * p["prox"] * p["edot"]),
         }
 
         # 3) alpha_E Sensitivity Curve
         sweep = {}
         for a_val in alphas:
             sweep[f"{a_val:.2f}"] = run_eval(
-                lambda c, a=a_val: c_by_cat[c] + g_by_cat[c] * zca_by_cat[c] + a * prox_by_cat[c] * real_edot[c]
+                lambda p, a=a_val: p["C"] + p["gamma"] * p["zca"] + a * p["prox"] * p["edot"]
             )
 
         all_results[pname] = {
@@ -306,8 +318,7 @@ def main():
             print(f"    {k:15s}: {json.dumps(v)}")
         print("  [Alpha Sweep]")
         for a_str, v in res["alpha_sweep"].items():
-            key_main = "mean(R@5,Rs@1)" if "mean(R@5,Rs@1)" in v else ("mean(R@10,R@50)" if "mean(R@10,R@50)" in v else "mean(R@1,R@10,R@50)")
-            print(f"    alpha={a_str} -> {key_main}={v[key_main]:.2f} | {json.dumps(v)}")
+            print(f"    alpha={a_str} -> Avg={v['Avg']:.2f} | {json.dumps(v)}")
     print(f"\nSaved -> {out_dir / 'audit.json'}", flush=True)
 
 
