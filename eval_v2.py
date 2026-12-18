@@ -1,4 +1,4 @@
-"""Evaluate a trained CIR V2 checkpoint on FashionIQ (dual protocol) and CIRR (val / test1).
+"""Evaluate a trained CIR V2/V3/V4 checkpoint on FashionIQ, CIRR, Shoes, and zero-shot CIRCO.
 
 Defaults to evaluating `<output-root>/<dataset>/<run>/train/best.pt`.
 Supports single-GPU and single-node multi-GPU DDP (`torchrun --standalone --nproc_per_node=8`),
@@ -44,13 +44,25 @@ def parse_args():
     parser.add_argument("--tag", default="best", help="Output subfolder under eval/.")
     parser.add_argument("--checkpoint", type=Path, help="Defaults to <run>/train/best.pt.")
     parser.add_argument("--hub-dataset", choices=["fashioniq", "cirr", "shoes"], default=None,
-                        help="Source dataset for hub_svd.pt (defaults to checkpoint training dataset).")
+                        help="Source dataset for legacy hub_svd.pt (defaults to checkpoint training dataset).")
+    parser.add_argument("--zca-dataset", choices=["fashioniq", "cirr", "shoes"], default=None,
+                        help="Source dataset for train-only ZCA whitening (defaults to checkpoint dataset).")
     parser.add_argument("--qb-dataset", choices=["fashioniq", "cirr", "shoes"], default=None,
                         help="Source dataset train split for static QB-Norm bank (defaults to checkpoint dataset).")
+    parser.add_argument("--ssl-field", default=None,
+                        help="Frozen SSL global array name ('cls' for DINOv3, 'dinov2_cls' for DINOv2; default: ckpt meta).")
     parser.add_argument("--protocol", choices=["both", "standard", "combiner"], default="both",
                         help="FashionIQ gallery protocol (ignored on CIRR/Shoes/CIRCO).")
     parser.add_argument("--twin-anneal-k", type=float, default=-1.0,
                         help="Override Twin-Aware Power Annealing k (<0 uses checkpoint setting; 0 disables; e.g. 4.0).")
+    parser.add_argument("--edit-alpha", type=float, default=-1.0,
+                        help="Proximity-anchored B(T) edit-verification weight (<0 uses ckpt setting; 0 disables; e.g. 0.35).")
+    parser.add_argument("--edit-rank", type=int, default=-1,
+                        help="Max orthonormal rank for instruction subspace B(T) (<0 uses ckpt setting; default 8).")
+    parser.add_argument("--no-ssl-score", action="store_true",
+                        help="Disable frozen SSL visual-preservation score at inference (ablation switch).")
+    parser.add_argument("--no-dict", action="store_true", default=None,
+                        help="Force raw text without FashionIQ correction dict (default: match checkpoint meta).")
     parser.add_argument("--qb-beta", type=float, default=0.0,
                         help="Static offline train Query-Bank Hubness calibration weight beta (0 disables; e.g. 0.50).")
     parser.add_argument("--qb-tau", type=float, default=14.0,
@@ -126,12 +138,14 @@ def encode_unique_gallery(model, store, gallery_dict, device, batch_size=256, nu
 
     cache = {}
     need_hub = model.flags["hub_phi"]
+    need_zca = model.flags.get("zca_ssl", False)
     for cat, names in gallery_dict.items():
         cat_rows = [store.row_of[n] for n in names]
         take = torch.tensor([row_to_pos[r] for r in cat_rows], dtype=torch.long)
         g_vec = all_vecs[take].to(device)
         g_dino = all_dino[take].to(device) if all_dino is not None else None
         g_hub = store.hub_slice(cat_rows, device) if need_hub else None
+        g_zca = store.zca_slice(cat_rows, device) if need_zca else None
         cache[cat] = {
             "names": names,
             "pos": {n: i for i, n in enumerate(names)},
@@ -139,14 +153,15 @@ def encode_unique_gallery(model, store, gallery_dict, device, batch_size=256, nu
             "vec": g_vec,
             "dino": g_dino,
             "hub": g_hub,
+            "zca": g_zca,
         }
     return cache
 
 
 @torch.inference_mode()
 def encode_all_queries(model, store, queries, device, batch_size=256, num_workers=4,
-                       show_progress=False, image_paths=None):
-    """Encode all query embeddings (and optional Space-2 / hub gates) in batches."""
+                       show_progress=False, image_paths=None, return_edit_dir=False, edit_rank=None):
+    """Encode all query embeddings (and optional Space-2 / hub / B(T) edit direction) in batches."""
     ref_rows = [store.row_of[q.reference] for q in queries]
     online = bool(getattr(model, "online_vision", False))
     if online:
@@ -161,6 +176,7 @@ def encode_all_queries(model, store, queries, device, batch_size=256, num_worker
     q_vecs, aux_chunks = [], []
     use_dino_proto = model.flags["dino_proto"]
     use_dino_comp = model.flags.get("dino_comp", False)
+    is_v21 = isinstance(model, CIRModelV21)
     offset = 0
     for batch in tqdm(loader, desc="Encoding queries", disable=not show_progress, leave=False):
         bs = batch["pixel"].shape[0] if online else batch["global"].shape[0]
@@ -174,20 +190,24 @@ def encode_all_queries(model, store, queries, device, batch_size=256, num_worker
                 px = batch["pixel"].to(device, dtype=torch.bfloat16, non_blocking=True)
                 qv, aux = model.encode_query_batch(
                     caps, ref_dino_cls=d_cls, ref_dino_modes=d_mod, ref_clip_modes=c_mod, ref_pixel=px,
+                    return_edit_dir=return_edit_dir, edit_rank=edit_rank,
                 )
             else:
                 g = batch["global"].to(device, dtype=torch.bfloat16, non_blocking=True)
                 p = batch["patch"].to(device, dtype=torch.bfloat16, non_blocking=True)
                 v = batch["value"].to(device, dtype=torch.bfloat16, non_blocking=True)
-                if use_dino_comp:
-                    qv, aux = model.encode_query_batch(caps, g, p, v, d_cls, d_mod, c_mod)
+                if is_v21:
+                    qv, aux = model.encode_query_batch(
+                        caps, g, p, v, d_cls, d_mod, c_mod if use_dino_comp else None,
+                        return_edit_dir=return_edit_dir, edit_rank=edit_rank,
+                    )
                 else:
                     qv, aux = model.encode_query_batch(caps, g, p, v, d_cls, d_mod)
         q_vecs.append(F.normalize(qv.float(), dim=-1).cpu())
         if aux is not None:
             if isinstance(aux, dict):
                 aux_chunks.append({
-                    k: (F.normalize(val.float(), dim=-1).cpu() if k in ("q_d", "v_ref") else val.float().cpu())
+                    k: (F.normalize(val.float(), dim=-1).cpu() if k in ("q_d", "v_ref", "edit_dir") else val.float().cpu())
                     for k, val in aux.items()
                 })
             else:
@@ -209,9 +229,11 @@ def evaluate_in_memory(model, bench, store, device, protocol="both",
     """Fast in-memory evaluation used by train_v2.py at the end of every epoch (rank 0)."""
     model.eval()
     t0 = time.perf_counter()
+    need_edit = bool(getattr(model, "edit_alpha", 0.0) > 0.0)
     q_all, g_all, ref_rows = encode_all_queries(
         model, store, bench.queries, device, batch_size, num_workers,
         show_progress=show_progress, image_paths=bench.image_paths,
+        return_edit_dir=need_edit,
     )
 
     proto_list = active_protocols(bench.dataset, protocol)
@@ -224,6 +246,7 @@ def evaluate_in_memory(model, bench, store, device, protocol="both",
 
     summary = {}
     need_hub = model.flags["hub_phi"]
+    need_zca = model.flags.get("zca_ssl", False)
     for pname, mask_ref in proto_list:
         g_dict = bench.index_galleries if (bench.dataset == "fashioniq" and pname == "standard") else bench.galleries
         # Slice precomputed embeddings for this protocol gallery without re-running the network.
@@ -245,6 +268,7 @@ def evaluate_in_memory(model, bench, store, device, protocol="both",
                         if gal_union[cat]["dino"] is not None else None
                     ),
                     "hub": store.hub_slice(cat_rows, device) if need_hub else None,
+                    "zca": store.zca_slice(cat_rows, device) if need_zca else None,
                 }
 
         records = []
@@ -262,10 +286,12 @@ def evaluate_in_memory(model, bench, store, device, protocol="both",
                     aux_sub = g_all[sub].to(device)
                 sub_ref_rows = [ref_rows[i] for i in sub]
                 rhub = store.hub_slice(sub_ref_rows, device) if need_hub else None
+                rzca = store.zca_slice(sub_ref_rows, device) if need_zca else None
                 if isinstance(model, CIRModelV21):
                     scores = model.score_queries(
                         qv, g["vec"], aux=aux_sub, ref_hub=rhub, gal_hub=g["hub"],
                         ref_rows=sub_ref_rows, gal_rows=g["rows"], gal_dino=g["dino"],
+                        ref_zca=rzca, gal_zca=g["zca"],
                     ).cpu()
                 else:
                     scores = model.score_queries(qv, g["vec"], gamma=aux_sub, ref_hub=rhub, gal_hub=g["hub"]).cpu()
@@ -284,20 +310,25 @@ def evaluate_in_memory(model, bench, store, device, protocol="both",
 @torch.inference_mode()
 def compute_train_qb_biases(model, data_root, assets_root, dataset, gal_union, device,
                             batch_size=256, num_workers=4, qb_size=4096, qb_tau=14.0,
-                            qb_mode="lse", basis="static", show_progress=False, qb_dataset=None):
+                            qb_mode="lse", basis="static", show_progress=False, qb_dataset=None,
+                            use_dict=True, ssl_field="cls", zca_eps=0.05):
     """Precompute static per-gallery Hubness biases strictly from the train split (zero val/test leakage)."""
     src_dataset = qb_dataset or dataset
-    tr_bench = load_split(data_root, src_dataset, "train", 0, show_progress=False, combiner_training=True)
+    tr_bench = load_split(data_root, src_dataset, "train", 0, show_progress=False, combiner_training=use_dict)
     online = bool(getattr(model, "online_vision", False))
     flags = model.flags
     tr_store = V2SplitStore(
         assets_root, src_dataset, "train",
         need_clip_cache=not online,
-        need_dino_cls=(flags["dual_kl"] or flags["dino_proto"] or flags["hub_phi"]),
+        need_dino_cls=(flags["dual_kl"] or flags["dino_proto"] or flags["hub_phi"] or flags.get("zca_ssl", False)),
         need_dino_modes=flags["dino_proto"],
         need_clip_modes=flags.get("dino_comp", False),
         need_hub=flags["hub_phi"],
         basis=basis,
+        need_zca=flags.get("zca_ssl", False),
+        zca_dataset=src_dataset,
+        zca_eps=zca_eps,
+        ssl_field=ssl_field,
     )
     rng = np.random.default_rng(42)
     pool_idx_by_cat = {}
@@ -320,6 +351,7 @@ def compute_train_qb_biases(model, data_root, assets_root, dataset, gal_union, d
     bank_q_cpu, _, _ = encode_all_queries(
         model, tr_store, sub_queries, device, batch_size, num_workers,
         show_progress=show_progress, image_paths=tr_bench.image_paths,
+        return_edit_dir=False,
     )
     bank_q = bank_q_cpu.to(device)
 
@@ -345,7 +377,7 @@ def compute_train_qb_biases(model, data_root, assets_root, dataset, gal_union, d
 
 
 def build_v2_model(clip, variant, meta):
-    """Unified factory supporting V2.0 (`v2_*`), V2.1/V2.2 (`v21_*`, `v22_*`), and V3.0 (`v3_*`)."""
+    """Unified factory supporting V2.0 (`v2_*`), V2.1/V2.2 (`v21_*`, `v22_*`), V3 (`v3_*`), and V4 (`v4_*`)."""
     if variant in VARIANT_CONFIG_V21:
         return CIRModelV21(
             clip,
@@ -375,6 +407,8 @@ def build_v2_model(clip, variant, meta):
             slot_ortho_weight=meta.get("slot_ortho_weight", 0.0),
             slot_ortho_margin=meta.get("slot_ortho_margin", 0.30),
             norm_proto_pool=meta.get("norm_proto_pool", False),
+            edit_alpha=meta.get("edit_alpha", None),
+            edit_rank=meta.get("edit_rank", 8),
         )
     if variant in VARIANT_CONFIG:
         return CIRModelV2(
@@ -423,32 +457,55 @@ def main():
 
     with distributed() as runtime:
         rank, world, device = runtime
-        benches = [
-            load_split(args.data_root, args.dataset, sp, args.limit,
-                       show_progress=(rank == 0), combiner_training=True)
-            for sp in eval_splits
-        ]
         model, meta = load_v2_checkpoint(ckpt, args.clip_path, device)
         flags = model.flags
 
+        use_dict = bool(meta.get("use_dict", True)) if args.no_dict is None else (not bool(args.no_dict))
+        benches = [
+            load_split(args.data_root, args.dataset, sp, args.limit,
+                       show_progress=(rank == 0), combiner_training=use_dict)
+            for sp in eval_splits
+        ]
+
         online = bool(getattr(model, "online_vision", False))
         hub_dataset = args.hub_dataset or meta.get("dataset", args.dataset)
+        zca_dataset = args.zca_dataset or meta.get("dataset", args.dataset)
         qb_dataset = args.qb_dataset or meta.get("dataset", args.dataset)
+        ssl_field = args.ssl_field or meta.get("ssl_field", "cls")
+        zca_eps = float(meta.get("zca_eps", 0.05))
+        need_zca = bool(flags.get("zca_ssl", False))
+        if rank == 0 and need_zca:
+            from data_v2 import fit_or_load_cls_zca
+            fit_or_load_cls_zca(args.assets_root, zca_dataset, eps=zca_eps, ssl_field=ssl_field)
+        synchronize()
+
         asset_split = "gallery" if args.dataset == "circo" else eval_splits[0]
         store = V2SplitStore(
             args.assets_root, args.dataset, asset_split,
             need_clip_cache=not online,
-            need_dino_cls=(flags["dual_kl"] or flags["dino_proto"] or flags["hub_phi"]),
+            need_dino_cls=(flags["dual_kl"] or flags["dino_proto"] or flags["hub_phi"] or need_zca),
             need_dino_modes=flags["dino_proto"],
             need_clip_modes=flags.get("dino_comp", False),
             need_hub=flags["hub_phi"],
             basis=meta.get("basis", "static"),
             hub_dataset=hub_dataset,
+            need_zca=need_zca,
+            zca_dataset=zca_dataset,
+            zca_eps=zca_eps,
+            ssl_field=ssl_field,
         )
         proto_list = active_protocols(args.dataset, args.protocol)
         eval_anneal_k = (
             float(getattr(model, "twin_anneal_k", 0.0))
             if args.twin_anneal_k < 0.0 else float(args.twin_anneal_k)
+        )
+        eval_edit_alpha = (
+            float(getattr(model, "edit_alpha", 0.0))
+            if args.edit_alpha < 0.0 else float(args.edit_alpha)
+        )
+        eval_edit_rank = (
+            int(getattr(model, "edit_rank", 8))
+            if args.edit_rank < 0 else int(args.edit_rank)
         )
 
         # Encode shared gallery ONCE (for CIRCO --split both, val and test share the 123k gallery).
@@ -469,7 +526,7 @@ def main():
                 batch_size=args.batch_size, num_workers=args.num_workers,
                 qb_size=args.qb_size, qb_tau=args.qb_tau, qb_mode=args.qb_mode,
                 basis=meta.get("basis", "static"), show_progress=(rank == 0),
-                qb_dataset=qb_dataset,
+                qb_dataset=qb_dataset, use_dict=use_dict, ssl_field=ssl_field, zca_eps=zca_eps,
             )
             if rank == 0:
                 print(
@@ -485,11 +542,15 @@ def main():
                     f"qb={args.qb_mode}(src={qb_dataset},beta={args.qb_beta:g},tau={args.qb_tau:g},N={args.qb_size})"
                     if args.qb_beta > 0.0 else "qb=off"
                 )
+                ssl_info = f"zca(src={zca_dataset},field={ssl_field})" if need_zca else f"hub(src={hub_dataset})"
+                if args.no_ssl_score:
+                    ssl_info += "[OFF]"
                 print(
-                    f"Eval V2/V3 | {bench.dataset}/{bench.split} | {len(bench.queries)} queries | "
-                    f"variant={model.variant} | online_vis={online} | hub_src={hub_dataset} | "
+                    f"Eval V2/V3/V4 | {bench.dataset}/{bench.split} | {len(bench.queries)} queries | "
+                    f"variant={model.variant} | online_vis={online} | dict={int(use_dict)} | {ssl_info} | "
                     f"ckpt={ckpt.name} (ep={meta.get('epoch', '?')}) | anneal_k={eval_anneal_k:g} | "
-                    f"{qb_info} | protocols={[p for p, _ in proto_list]} | {output}",
+                    f"edit_a={eval_edit_alpha:g}(r={eval_edit_rank}) | {qb_info} | "
+                    f"protocols={[p for p, _ in proto_list]} | {output}",
                     flush=True,
                 )
                 if args.clean and output.exists():
@@ -522,6 +583,7 @@ def main():
                                 if gal_union[cat]["dino"] is not None else None
                             ),
                             "hub": store.hub_slice(cat_rows, device) if need_hub else None,
+                            "zca": store.zca_slice(cat_rows, device) if need_zca else None,
                             "qb_bias": (
                                 gal_union[cat]["qb_bias"][take.to(device)]
                                 if "qb_bias" in gal_union[cat] else None
@@ -532,6 +594,7 @@ def main():
                 n_blocks = (len(bench.queries) + args.block - 1) // args.block
                 my_blocks = [b for b in range(n_blocks) if b % world == rank]
                 elapsed = 0.0
+                scored_queries = 0
 
                 for b in tqdm(my_blocks, desc=f"{bench.split}/{pname} (rank 0)", unit="block", disable=(rank != 0)):
                     start = b * args.block
@@ -548,6 +611,7 @@ def main():
                     q_all, g_all, ref_rows = encode_all_queries(
                         model, store, sub_queries, device, args.batch_size, num_workers=0,
                         show_progress=False, image_paths=bench.image_paths,
+                        return_edit_dir=(eval_edit_alpha > 0.0), edit_rank=eval_edit_rank,
                     )
                     recs = []
                     for cat in dict.fromkeys(q.category for q in sub_queries):
@@ -562,11 +626,14 @@ def main():
                             aux_sub = g_all[idx].to(device)
                         sub_ref_rows = [ref_rows[i] for i in idx]
                         rhub = store.hub_slice(sub_ref_rows, device) if need_hub else None
+                        rzca = store.zca_slice(sub_ref_rows, device) if need_zca else None
                         if isinstance(model, CIRModelV21):
                             scores = model.score_queries(
                                 qv, g["vec"], aux=aux_sub, ref_hub=rhub, gal_hub=g["hub"],
                                 ref_rows=sub_ref_rows, gal_rows=g["rows"], gal_dino=g["dino"],
                                 twin_anneal_k=eval_anneal_k, qb_bias=g.get("qb_bias"), qb_beta=args.qb_beta,
+                                ref_zca=rzca, gal_zca=g.get("zca"),
+                                edit_alpha=eval_edit_alpha, disable_ssl_score=bool(args.no_ssl_score),
                             ).cpu()
                         else:
                             scores = model.score_queries(qv, g["vec"], gamma=aux_sub, ref_hub=rhub, gal_hub=g["hub"]).cpu()
@@ -576,6 +643,7 @@ def main():
                             recs.append(rank_query(sub_queries[qi], g["names"], scores[local_i],
                                                    g["pos"], mask_reference=mask_ref))
                     elapsed += time.perf_counter() - t0
+                    scored_queries += len(sub_queries)
                     write_json(shard, recs)
                 synchronize()
 
@@ -589,7 +657,7 @@ def main():
                     with (shard_dir / f"{start:06d}-{end:06d}.json").open(encoding="utf-8") as handle:
                         records.extend(json.load(handle))
 
-                ms_per_q = 1e3 * elapsed / max(1, len(bench.queries))
+                ms_per_q = (1e3 * elapsed / scored_queries) if scored_queries > 0 else 0.0
                 if bench.split == "val":
                     report = summarize(bench.dataset, records)
                     report["ms_per_query"] = round(ms_per_q, 2)
@@ -624,8 +692,14 @@ def main():
                     "checkpoint": str(ckpt),
                     "epoch": meta.get("epoch"),
                     "hub_dataset": hub_dataset,
+                    "zca_dataset": zca_dataset if need_zca else None,
+                    "ssl_field": ssl_field,
+                    "use_dict": use_dict,
                     "qb_dataset": qb_dataset if args.qb_beta > 0.0 else None,
                     "twin_anneal_k": eval_anneal_k,
+                    "edit_alpha": eval_edit_alpha,
+                    "edit_rank": eval_edit_rank,
+                    "no_ssl_score": bool(args.no_ssl_score),
                     "qb_beta": args.qb_beta,
                     "qb_tau": args.qb_tau,
                     "qb_size": args.qb_size,

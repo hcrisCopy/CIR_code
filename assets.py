@@ -38,7 +38,10 @@ RAW_SHAPES = {"cpatch": (CLIP_TOKENS, CLIP_DIM), "dpatch_mid": (DINO_TOKENS, 102
 # stored as umode_c = E^T C (CLIP value space) and umode_d = E^T D (DINOv3 last layer, 16x16).
 DERIVED_SHAPES = {"umode_c": (LOCAL_MODES, CLIP_DIM), "umode_d": (LOCAL_MODES, 1024)}
 
-DTYPES = {"global": np.float16, "cls": np.float16,
+# Optional alternative frozen SSL single-vector CLS caches (e.g. DINOv2-ViT-L/14 swap ablation).
+SSL_EXTRA_SHAPES = {"dinov2_cls": (1024,)}
+
+DTYPES = {"global": np.float16, "cls": np.float16, "dinov2_cls": np.float16,
           "cpatch": np.float16, "dpatch_mid": np.float16, "dpatch_last": np.float16,
           "cvalue": np.float16, "umode_c": np.float16, "umode_d": np.float16}
 
@@ -68,7 +71,7 @@ def shapes_for(stage):
 
 
 def row_shape(name):
-    for table in (GLOBAL_SHAPES, RAW_SHAPES, VALUE_SHAPES, DERIVED_SHAPES):
+    for table in (GLOBAL_SHAPES, SSL_EXTRA_SHAPES, RAW_SHAPES, VALUE_SHAPES, DERIVED_SHAPES):
         if name in table:
             return table[name]
     raise KeyError(f"Unknown asset array {name!r}")

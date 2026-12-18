@@ -21,6 +21,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 import json
 import math
+import random
 import time
 from pathlib import Path
 
@@ -135,6 +136,18 @@ def parse_args():
                         help="WRF/SAM adversarial weight perturbation radius (0 disables WRF).")
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--basis", choices=["static", "displacement"], default="static")
+    parser.add_argument("--zca-eps", type=float, default=0.05,
+                        help="Train-only ZCA shrinkage epsilon for V4.0 single-vector SSL preservation.")
+    parser.add_argument("--edit-alpha", type=float, default=-1.0,
+                        help="Proximity-anchored B(T) edit-verification weight (<0 auto: 0.35 for v4_ours, 0 else).")
+    parser.add_argument("--edit-rank", type=int, default=8,
+                        help="Max orthonormal rank for instruction subspace B(T).")
+    parser.add_argument("--ssl-field", default="cls",
+                        help="Frozen SSL global array name ('cls' for DINOv3, 'dinov2_cls' for DINOv2 swap).")
+    parser.add_argument("--no-dict", action="store_true",
+                        help="Disable FashionIQ spelling correction dict (strict raw captions).")
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Global random seed (default 42; use 42/43/44 for multi-seed variance).")
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--val-batch-size", type=int, default=256)
     parser.add_argument("--limit", type=int, default=0,
@@ -342,7 +355,7 @@ def reduce_epoch_metrics(sums, count, device):
 
 
 def resolve_v3_hparams(args):
-    """Resolve auto (-1) V3.0 hyperparameters deterministically from variant & explicit CLI flags."""
+    """Resolve auto (-1) V3/V4 hyperparameters deterministically from variant & explicit CLI flags."""
     raw = ALL_VARIANTS[args.variant]
     add_erase = False if args.no_add_erase else bool(raw.get("add_erase", False))
     if args.twin_anneal_k < 0.0:
@@ -350,15 +363,21 @@ def resolve_v3_hparams(args):
     else:
         twin_anneal_k = float(args.twin_anneal_k)
     if args.slot_ortho_weight < 0.0:
-        slot_ortho_weight = 0.05 if (args.variant.startswith("v3_") and add_erase) else 0.0
+        slot_ortho_weight = 0.05 if (args.variant.startswith(("v3_", "v4_")) and add_erase) else 0.0
     else:
         slot_ortho_weight = float(args.slot_ortho_weight)
+    if args.edit_alpha < 0.0:
+        edit_alpha = 0.35 if raw.get("edit_subspace", False) else 0.0
+    else:
+        edit_alpha = float(args.edit_alpha)
     return {
         "add_erase": add_erase,
         "twin_anneal_k": twin_anneal_k,
         "slot_ortho_weight": slot_ortho_weight,
         "slot_ortho_margin": float(args.slot_ortho_margin),
         "norm_proto_pool": bool(args.norm_proto_pool),
+        "edit_alpha": edit_alpha,
+        "edit_rank": int(args.edit_rank),
     }
 
 
@@ -385,6 +404,11 @@ def build_meta(args, epoch, best_score):
         "slot_ortho_weight": v3_hp["slot_ortho_weight"],
         "slot_ortho_margin": v3_hp["slot_ortho_margin"],
         "norm_proto_pool": v3_hp["norm_proto_pool"],
+        "edit_alpha": v3_hp["edit_alpha"],
+        "edit_rank": v3_hp["edit_rank"],
+        "zca_eps": float(args.zca_eps),
+        "ssl_field": str(args.ssl_field),
+        "use_dict": not bool(args.no_dict),
         "phi_weight": args.phi_weight,
         "ref_margin": args.ref_margin,
         "hard_cluster_size": args.hard_cluster_size,
@@ -400,7 +424,7 @@ def build_meta(args, epoch, best_score):
         "llrd": args.llrd,
         "ema_decay": args.ema_decay,
         "basis": args.basis,
-        "seed": 42,
+        "seed": int(args.seed),
     }
 
 
@@ -413,11 +437,16 @@ def main():
 
     with distributed() as runtime:
         rank, world, device = runtime
-        # Use combiner_training=True so train and val apply identical official text cleaning.
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        torch.cuda.manual_seed_all(args.seed)
+
+        use_dict = not bool(args.no_dict)
         train_bench = load_split(args.data_root, args.dataset, "train", args.limit,
-                                 show_progress=(rank == 0), combiner_training=True)
+                                 show_progress=(rank == 0), combiner_training=use_dict)
         val_bench = load_split(args.data_root, args.dataset, "val", args.val_limit,
-                               show_progress=(rank == 0), combiner_training=True)
+                               show_progress=(rank == 0), combiner_training=use_dict)
 
         cfg = run_config(
             args, train_bench, rank,
@@ -430,7 +459,13 @@ def main():
             need_dino_modes = raw_flags.get("dino_proto", False) or raw_flags.get("dino_comp", False)
             need_clip_modes = raw_flags.get("dino_comp", False)
             need_hub = raw_flags.get("hub_phi", False) or raw_flags.get("pperp", False)
-            need_dino_cls = raw_flags.get("dual_kl", False) or need_dino_modes or need_hub
+            need_zca = raw_flags.get("zca_ssl", False)
+            need_dino_cls = raw_flags.get("dual_kl", False) or need_dino_modes or need_hub or need_zca
+            if rank == 0 and need_zca:
+                from data_v2 import fit_or_load_cls_zca
+                fit_or_load_cls_zca(args.assets_root, args.dataset, eps=args.zca_eps, ssl_field=args.ssl_field)
+            synchronize()
+
             train_store = V2SplitStore(
                 args.assets_root, args.dataset, "train",
                 need_clip_cache=not args.online_vision,
@@ -439,6 +474,10 @@ def main():
                 need_clip_modes=need_clip_modes,
                 need_hub=need_hub,
                 basis=args.basis,
+                need_zca=need_zca,
+                zca_dataset=args.dataset,
+                zca_eps=args.zca_eps,
+                ssl_field=args.ssl_field,
             )
             val_store = (
                 V2SplitStore(
@@ -449,6 +488,10 @@ def main():
                     need_clip_modes=need_clip_modes,
                     need_hub=need_hub,
                     basis=args.basis,
+                    need_zca=need_zca,
+                    zca_dataset=args.dataset,
+                    zca_eps=args.zca_eps,
+                    ssl_field=args.ssl_field,
                 )
                 if rank == 0 else None
             )
@@ -465,7 +508,7 @@ def main():
                     cluster_size=args.hard_cluster_size,
                     world=world,
                     rank=rank,
-                    seed=42,
+                    seed=args.seed,
                 )
                 train_loader = DataLoader(
                     train_ds,
@@ -477,7 +520,7 @@ def main():
                 )
             else:
                 sampler = (
-                    DistributedSampler(train_ds, num_replicas=world, rank=rank, shuffle=True, seed=42, drop_last=True)
+                    DistributedSampler(train_ds, num_replicas=world, rank=rank, shuffle=True, seed=args.seed, drop_last=True)
                     if world > 1 else None
                 )
                 train_loader = DataLoader(
@@ -494,8 +537,8 @@ def main():
             if len(train_loader) == 0:
                 raise ValueError(f"Training set ({len(train_ds)}) is smaller than batch size ({args.batch_size * world}).")
 
-            if args.online_vision and not args.variant.startswith(("v21_", "v22_", "v3_")):
-                raise ValueError("--online-vision is only supported for V2.1/V2.2/V3.0 (`v21_*`, `v22_*`, `v3_*`) variants.")
+            if args.online_vision and not args.variant.startswith(("v21_", "v22_", "v3_", "v4_")):
+                raise ValueError("--online-vision is only supported for V2.1/V2.2/V3/V4 variants.")
             clip = ClipTower(args.clip_path, need_text=True, need_vision=args.online_vision).to(device)
             model_cfg = {**vars(args), **resolve_v3_hparams(args)}
             raw_model = build_v2_model(clip, args.variant, model_cfg).to(device)
@@ -547,14 +590,15 @@ def main():
                 )
                 v3_hp = resolve_v3_hparams(args)
                 print(
-                    f"Train CIR V2/V3 | {args.dataset} | variant={args.variant} | "
+                    f"Train CIR V2/V3/V4 | {args.dataset} | variant={args.variant} | seed={args.seed} | "
+                    f"dict={int(use_dict)} | ssl={args.ssl_field}(zca={int(need_zca)}) | "
                     f"queries={len(train_ds)} | bs={args.batch_size}x{world} | epochs={args.epochs} | "
                     f"text_lr={args.text_lr:g} vis_lr={args.vision_lr:g} head_lr={args.head_lr:g} "
                     f"llrd={args.llrd:g} cdrop={args.clip_dropout:g} drop={args.dropout:g} "
                     f"pdrop={args.patch_drop:g} fnoise={args.feat_noise:g} mrc={args.mrc_weight:g} "
                     f"gtopk={args.gate_topk} add_erase={int(v3_hp['add_erase'])} "
-                    f"anneal_k={v3_hp['twin_anneal_k']:g} ortho={v3_hp['slot_ortho_weight']:g} "
-                    f"npool={int(v3_hp['norm_proto_pool'])} "
+                    f"anneal_k={v3_hp['twin_anneal_k']:g} edit_a={v3_hp['edit_alpha']:g}(r={v3_hp['edit_rank']}) "
+                    f"ortho={v3_hp['slot_ortho_weight']:g} npool={int(v3_hp['norm_proto_pool'])} "
                     f"wrf={args.wrf_rho:g} ema={args.ema_decay:g} | "
                     f"params: text={n_text/1e6:.1f}M ({txt_tag}) {vis_info} head={n_head/1e6:.2f}M | {train_dir}",
                     flush=True,

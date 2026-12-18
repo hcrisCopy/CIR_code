@@ -61,14 +61,50 @@ VARIANT_CONFIG_V21 = {
     "v22_pperp": dict(dino_comp=False, dual_kl=False, pperp=True, add_erase=False, twin_anneal=False),
     "v22_dual_kl": dict(dino_comp=False, dual_kl=True, pperp=False, add_erase=False, twin_anneal=False),
     "v22_ours": dict(dino_comp=False, dual_kl=True, pperp=True, add_erase=False, twin_anneal=False),
-    # V3.0 Symmetric Dual-Space Purification variants (SDP-CIR):
-    #   * v3_base:   Pillar 1 encoder alone (Decorrelated Add-and-Erase composer).
-    #   * v3_anneal: V2.2 + Pillar 2 Twin-Aware Power Annealing consistent in train & eval.
-    #   * v3_ours:   Full V3.0 (Decorrelated Add-and-Erase + Annealed P_perp^soft + Dual-Space KL).
-    "v3_base": dict(dino_comp=False, dual_kl=False, pperp=False, add_erase=True, twin_anneal=False),
-    "v3_anneal": dict(dino_comp=False, dual_kl=True, pperp=True, add_erase=False, twin_anneal=True),
-    "v3_ours": dict(dino_comp=False, dual_kl=True, pperp=True, add_erase=True, twin_anneal=True),
+    # V3.0 Symmetric Dual-Space Purification variants (SDP-CIR, legacy backward compat):
+    "v3_base": dict(dino_comp=False, dual_kl=False, pperp=False, zca_ssl=False, add_erase=True, twin_anneal=False, edit_subspace=False),
+    "v3_anneal": dict(dino_comp=False, dual_kl=True, pperp=True, zca_ssl=False, add_erase=False, twin_anneal=True, edit_subspace=False),
+    "v3_ours": dict(dino_comp=False, dual_kl=True, pperp=True, zca_ssl=False, add_erase=True, twin_anneal=True, edit_subspace=False),
+    # V4.0 Proximity-Partitioned Dual-Space CIR (PPDS-CIR):
+    #   * v4_base: Pure CLIP-H Add-and-Erase composer (NO frozen SSL anywhere).
+    #   * v4_kl:   + Training-time frozen SSL single-vector dual_kl distillation.
+    #   * v4_ours: + Detached single-vector train-ZCA SSL preservation gate (1 - pi^4)
+    #              + Proximity-anchored instruction-subspace B(T) displacement verification (pi * S_E).
+    "v4_base": dict(dino_comp=False, dual_kl=False, pperp=False, zca_ssl=False, add_erase=True, twin_anneal=False, edit_subspace=False),
+    "v4_kl": dict(dino_comp=False, dual_kl=True, pperp=False, zca_ssl=False, add_erase=True, twin_anneal=False, edit_subspace=False),
+    "v4_ours": dict(dino_comp=False, dual_kl=True, pperp=False, zca_ssl=True, add_erase=True, twin_anneal=True, edit_subspace=True),
 }
+
+
+@torch.no_grad()
+def compute_instruction_edit_direction(q_c, v_ref, text_words, text_mask, text_eos, max_rank=8):
+    """Project composed displacement (q_c - v_ref) onto instruction subspace B(T) -> unit vector d_T.
+
+    Because P_{B(T)} = B B^T is an orthogonal projection (P^T = P = P^2), candidate displacement
+    alignment inside B(T) simplifies identically to an O(1) dot product:
+        <normalize(P_T(q - r)), P_T(v_j - r)> == d_T^T v_j - d_T^T v_r,
+    guaranteeing exact zero score on unedited twins (v_j == v_r) and zero [N_q, N_g, r] memory overhead.
+    """
+    bsz, _, dim = text_words.shape
+    w_cpu = text_words.detach().float().cpu()
+    m_cpu = text_mask.detach().bool().cpu()
+    e_cpu = text_eos.detach().float().cpu()
+    dq_cpu = (F.normalize(q_c.detach().float(), dim=-1) - F.normalize(v_ref.detach().float(), dim=-1)).cpu()
+    d_out = torch.zeros((bsz, dim), dtype=torch.float32)
+    eps = 1e-6
+    for i in range(bsz):
+        valid_len = int(m_cpu[i].sum().item())
+        if valid_len > 2:
+            toks = torch.cat([w_cpu[i, 1:valid_len - 1], e_cpu[i:i + 1]], dim=0)
+        else:
+            toks = e_cpu[i:i + 1]
+        u, s, _ = torch.linalg.svd(toks.t(), full_matrices=False)
+        keep = int((s > 1e-4 * s[0]).sum().item())
+        r = max(1, min(int(max_rank), keep))
+        basis = u[:, :r]  # [D, r]
+        proj = basis @ (basis.t() @ dq_cpu[i])
+        d_out[i] = proj / proj.norm().clamp_min(eps)
+    return d_out.to(q_c.device)
 
 
 def slot_decorrelation_loss(protos, margin=0.30):
@@ -467,10 +503,10 @@ class CIRModelV21(nn.Module):
                  tangent_edit=False, mrc_weight=0.0, free_skips=False,
                  gate_topk=0, add_erase=None, twin_anneal_k=None,
                  slot_ortho_weight=0.0, slot_ortho_margin=0.30,
-                 norm_proto_pool=False):
+                 norm_proto_pool=False, edit_alpha=None, edit_rank=8):
         super().__init__()
         if variant not in VARIANT_CONFIG_V21:
-            raise ValueError(f"Unknown V2.1/V2.2/V3.0 variant {variant!r}; choose from {sorted(VARIANT_CONFIG_V21)}.")
+            raise ValueError(f"Unknown V2.1/V2.2/V3/V4 variant {variant!r}; choose from {sorted(VARIANT_CONFIG_V21)}.")
         self.variant = variant
         self.online_vision = bool(online_vision)
         self.unfreeze_vision_layers = int(unfreeze_vision_layers) if self.online_vision else 0
@@ -487,15 +523,25 @@ class CIRModelV21(nn.Module):
             self.twin_anneal_k = 4.0 if raw_flags.get("twin_anneal", False) else 0.0
         else:
             self.twin_anneal_k = float(twin_anneal_k)
+        if edit_alpha is None:
+            self.edit_alpha = 0.35 if raw_flags.get("edit_subspace", False) else 0.0
+        else:
+            self.edit_alpha = float(edit_alpha)
+        self.edit_rank = int(edit_rank)
         self.slot_ortho_weight = float(slot_ortho_weight)
         self.slot_ortho_margin = float(slot_ortho_margin)
+        use_zca = bool(raw_flags.get("zca_ssl", False))
+        use_pperp = bool(raw_flags.get("pperp", False))
+        use_edit_sub = bool(raw_flags.get("edit_subspace", False)) or (self.edit_alpha > 0.0)
         self.flags = {
             "dual_kl": raw_flags["dual_kl"],
             "dino_proto": raw_flags["dino_comp"],
             "dino_comp": raw_flags["dino_comp"],
             "dino_space": raw_flags["dino_comp"],
-            "hub_phi": raw_flags["pperp"],
-            "pperp": raw_flags["pperp"],
+            "hub_phi": use_pperp,
+            "pperp": use_pperp,
+            "zca_ssl": use_zca,
+            "edit_subspace": use_edit_sub,
             "add_erase": self.add_erase,
             "twin_anneal": self.twin_anneal_k > 0.0,
         }
@@ -548,7 +594,7 @@ class CIRModelV21(nn.Module):
         )
         self.hub_scorer = (
             StaticHubScorer(dim=CLIP_DIM, gamma_max=hub_gamma_max, dropout=dropout)
-            if raw_flags["pperp"] else None
+            if (use_pperp or use_zca) else None
         )
 
         # Calm retrieval temperature matching ConText-CIR (1/0.07 ~= 14.3) and Run 1 (72.18),
@@ -642,7 +688,7 @@ class CIRModelV21(nn.Module):
 
     def encode_query_batch(self, captions, ref_global=None, ref_patch=None, ref_value=None,
                            ref_dino_cls=None, ref_dino_modes=None, ref_clip_modes=None,
-                           ref_pixel=None):
+                           ref_pixel=None, return_edit_dir=None, edit_rank=None):
         if ref_pixel is not None:
             device = ref_pixel.device
             ref_global, ref_patch, ref_value = self.clip.encode_images_online(ref_pixel)
@@ -665,16 +711,29 @@ class CIRModelV21(nn.Module):
                 ref_clip_modes, ref_dino_modes, ref_dino_cls, text_words, text_mask, text_eos,
             )
             aux["beta"] = self.dino_head.beta(text_eos)
-        if self.hub_scorer is not None:
-            aux["gamma"] = self.hub_scorer.gamma(text_eos)
+        need_edit = (
+            bool(self.flags.get("edit_subspace", False))
+            if return_edit_dir is None else bool(return_edit_dir)
+        )
+        need_vref = bool(self.hub_scorer is not None or need_edit)
+        if need_vref:
             v_ref, _ = self.composer.encode_gallery(f_ref, g)
             aux["v_ref"] = F.normalize(v_ref, dim=-1)
+        if self.hub_scorer is not None:
+            gate_in = text_eos.detach() if self.flags.get("zca_ssl", False) else text_eos
+            aux["gamma"] = self.hub_scorer.gamma(gate_in)
+        if need_edit:
+            r_eff = self.edit_rank if edit_rank is None else int(edit_rank)
+            aux["edit_dir"] = compute_instruction_edit_direction(
+                q_c, aux["v_ref"], text_words, text_mask, text_eos, max_rank=r_eff,
+            )
         return q_c, (aux if aux else None)
 
     def score_queries(self, q_vec, gal_vec, aux=None, ref_hub=None, gal_hub=None,
                       ref_rows=None, gal_rows=None, gal_dino=None,
-                      twin_anneal_k=None, qb_bias=None, qb_beta=0.0):
-        """Purified Dual-Space score: (q_c^T v_c - beta*b_j) + gamma * alpha(r,j) * P_perp^soft."""
+                      twin_anneal_k=None, qb_bias=None, qb_beta=0.0,
+                      ref_zca=None, gal_zca=None, edit_alpha=None, disable_ssl_score=False):
+        """PPDS-CIR / Dual-Space score: C + gamma*(1 - pi^k)*S_P^{ZCA} + alpha_E*pi*S_E^{B(T)}."""
         sim = q_vec.float() @ gal_vec.float().t()
         if qb_bias is not None and float(qb_beta) > 0.0:
             sim = sim - float(qb_beta) * qb_bias.float().to(sim.device).unsqueeze(0)
@@ -693,19 +752,38 @@ class CIRModelV21(nn.Module):
                 s_dino = s_dino.masked_fill(self_mask, 0.0)
             sim = sim + aux["beta"].float() * s_dino
 
-        if self.hub_scorer is not None:
-            if aux is None or "gamma" not in aux or ref_hub is None or gal_hub is None:
-                raise ValueError("pperp scoring requires aux['gamma'], ref_hub, and gal_hub.")
-            p_perp = orthogonal_complement_cosine(ref_hub, gal_hub)
-            k_eff = self.twin_anneal_k if twin_anneal_k is None else float(twin_anneal_k)
+        k_eff = self.twin_anneal_k if twin_anneal_k is None else float(twin_anneal_k)
+        ea_eff = self.edit_alpha if edit_alpha is None else float(edit_alpha)
+        need_prox = ((self.hub_scorer is not None and not disable_ssl_score and k_eff > 0.0) or (ea_eff > 0.0))
+        prox = None
+        if need_prox:
+            if aux is None or "v_ref" not in aux:
+                raise ValueError("Proximity partitioning requires aux['v_ref'] from encode_query_batch.")
+            prox = (aux["v_ref"].float() @ gal_vec.float().t()).clamp(0.0, 1.0)
+
+        if self.hub_scorer is not None and not disable_ssl_score:
+            if self.flags.get("zca_ssl", False):
+                if aux is None or "gamma" not in aux or ref_zca is None or gal_zca is None:
+                    raise ValueError("zca_ssl scoring requires aux['gamma'], ref_zca, and gal_zca.")
+                s_p = ref_zca.float() @ gal_zca.float().t()
+            else:
+                if aux is None or "gamma" not in aux or ref_hub is None or gal_hub is None:
+                    raise ValueError("pperp scoring requires aux['gamma'], ref_hub, and gal_hub.")
+                s_p = orthogonal_complement_cosine(ref_hub, gal_hub)
             if k_eff > 0.0:
-                if "v_ref" not in aux:
-                    raise ValueError("Twin-Aware Annealing requires aux['v_ref'] from encode_query_batch.")
-                clip_prox = (aux["v_ref"].float() @ gal_vec.float().t()).clamp(0.0, 1.0)
-                p_perp = (1.0 - clip_prox.pow(k_eff)) * p_perp
+                s_p = (1.0 - prox.pow(k_eff)) * s_p
             if self_mask is not None:
-                p_perp = p_perp.masked_fill(self_mask, 0.0)
-            sim = sim + aux["gamma"].float() * p_perp
+                s_p = s_p.masked_fill(self_mask, 0.0)
+            sim = sim + aux["gamma"].float() * s_p
+
+        if ea_eff > 0.0:
+            if aux is None or "edit_dir" not in aux or "v_ref" not in aux:
+                raise ValueError("Instruction-subspace edit verification requires aux['edit_dir'] and aux['v_ref'].")
+            d_t = aux["edit_dir"].float()
+            s_e = (d_t @ gal_vec.float().t()) - (d_t * aux["v_ref"].float()).sum(dim=-1, keepdim=True)
+            if self_mask is not None:
+                s_e = s_e.masked_fill(self_mask, 0.0)
+            sim = sim + ea_eff * prox * s_e
         return sim
 
     def _soft_kl_loss(self, q_vec, v_tgt, tgt_proto, tgt_dino_cls):
@@ -825,13 +903,23 @@ class CIRModelV21(nn.Module):
             if s_dino_qt is not None:
                 fused_qt = fused_qt + beta * s_dino_qt.detach()
             if self.hub_scorer is not None:
-                gamma = self.hub_scorer.gamma(text_eos).float()  # [B, 1]
-                gamma_mean = float(gamma.detach().mean().item())
-                # Keep un-annealed P_perp^soft inside training loss_gate so hard in-batch twins
-                # preserve cross-domain gamma self-adaptation (CIRR ~0.034 vs FIQ ~0.098);
-                # Twin-Aware Power Annealing is applied at retrieval scoring time.
-                s_perp_qt = orthogonal_complement_cosine(batch["ref_hub"], batch["tgt_hub"])
-                fused_qt = fused_qt + gamma * s_perp_qt
+                if self.flags.get("zca_ssl", False):
+                    # Strict gradient isolation from CLIP text tower (text_eos.detach()).
+                    gamma = self.hub_scorer.gamma(text_eos.detach()).float()  # [B, 1]
+                    gamma_mean = float(gamma.detach().mean().item())
+                    # Keep un-annealed single-vector ZCA-SSL similarity inside training loss_gate
+                    # so hard in-batch twins preserve cross-domain gamma self-adaptation.
+                    self_rt = (ref_rows.unsqueeze(1) == tgt_rows.unsqueeze(0))
+                    s_p_qt = (
+                        batch["ref_dino_zca"].float() @ batch["tgt_dino_zca"].float().t()
+                    ).masked_fill(self_rt, 0.0)
+                    fused_qt = fused_qt + gamma * s_p_qt
+                else:
+                    gamma = self.hub_scorer.gamma(text_eos).float()  # [B, 1]
+                    gamma_mean = float(gamma.detach().mean().item())
+                    # Legacy V2.2/V3.1 W_perp path (preserved for exact checkpoint reproducibility).
+                    s_perp_qt = orthogonal_complement_cosine(batch["ref_hub"], batch["tgt_hub"])
+                    fused_qt = fused_qt + gamma * s_perp_qt
             if self.gate_topk > 0 and b > 1:
                 # Hard-Boundary Gate Calibration: train gates strictly on each query's positive
                 # target plus its top-K hardest CLIP confusers so easy random negatives never

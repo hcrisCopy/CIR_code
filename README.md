@@ -1,25 +1,22 @@
-# CIR_code (V3.1 — SDP-CIR)
+# CIR_code (V4.0 — PPDS-CIR)
 
-**解耦双空间对称净化组合图像检索（Symmetric Dual-Space Purification CIR）**，底座为 **CLIP-ViT-H-14** + **100% 冻结离线 DINOv3-ViT-L/16 @ 336px**：
+**近邻互补双空间组合图像检索（Proximity-Partitioned Dual-Space CIR）**，底座为 **CLIP-ViT-H-14** + **100% 冻结离线单向量 SSL（默认 DINOv3-ViT-L/16，可一键替换 DINOv2-ViT-L/14）**：
 
-- **支柱一：纯净显式编辑空间（CLIP 轴）**
-  - **编码端**：CLIP 视觉编码器仅解冻顶层 16/32 层（50%）+ 文本编码器全量微调，单次前向在线抽取 `global + cpatch + cvalue`（256 格）；采用**去坍塌增删双向组合器**（零初始化有符号 Add-and-Erase 门控 + 12 槽正交去坍塌正则 + 单位球面池化归一化 `--norm-proto-pool`），将 12 槽有效秩从 `1.70` 解放至 `4.57`。
-  - **索引端**：建库时离线仅用训练集查询流形预计算每张库图的静态 Hubness 标量偏置（`QB-Norm LSE`，`N=4096, τ=14, β=0.50`），推理零额外矩阵乘、严格单查询独立、零验证/测试集泄漏。
-- **支柱二：纯净隐式保留空间（冻结 DINOv3 轴）**
-  - **全局端**：DINOv3 全程 100% 冻结并离线缓存 `[CLS]`（1024d），按训练集跨协方差 SVD 典则相关谱 $O(K)$ 软剥离共享语义，计算纯非语言视觉保真分 $s_\perp^{\text{soft}}$。
-  - **局部端**：训练期用 Stop-Grad Top-8 难负例自动校准跨域门控 $\gamma(e_T)$（无需任何数据集特判，自动收敛到 CIRR `0.033` vs FashionIQ `0.096`），检索期叠加无阈值**双生幂退火** $(1 - \max(0, v_{c,r}^\top v_{c,j})^4)$ 抑制未编辑克隆双生图。
-- **严格统一**：FashionIQ 与 CIRR 使用 **100% 相同代码与超参**，零外部训练数据，单卡 32GB 可完整复现，原生兼容单机八卡 DDP。
+- **空间一（可训练显式编辑轴 · CLIP）**：解冻 CLIP 视觉顶层 16/32 层 + 全量微调文本塔，配合去坍塌 12 槽双向 Add-and-Erase 组合器（`--norm-proto-pool`）与离线训练集静态 `QB-Norm LSE`（$\beta=0.50, \tau=14, N=4096$）。
+- **空间二（冻结隐式保真轴 · 单向量 ZCA-SSL）**：完全移除 V3.1 的跨模态正交补 `W_perp`，仅用训练集冻结 SSL `[CLS]` 拟合正规化 ZCA 白化（$\varepsilon=0.05$，自动缓存于 `derived/zca_<field>_e0p05.pt`，零 val/test 泄漏）；训练期以单向量 `dual_kl` + **严格梯度隔离**（`text_eos.detach()`）Top-8 难负例门控校准 $\gamma(T)$；推理期以远距权重 $(1-\pi(r,j)^4)$ 抑制视觉漂移。
+- **近邻互补编辑验证（零参数 $B(T)$ 通道）**：仅由指令 token 基底 $B(T)$（秩 $\le 8$）投影出单位编辑方向 $\hat{d}_T(q)$，利用正交投影幂等性以 $O(1)$ 内积计算位移得分 $S_E^{B(T)}(q,r,j) = \hat{d}_T^\top v_j - \hat{d}_T^\top v_r$（在 $v_j=v_r$ 处严格为零），并以近邻权重 $\alpha_E \cdot \pi(r,j)$ 压制未编辑双胞胎。
+- **彻底统一**：CIRR / FashionIQ / Shoes **100% 同一套训练与推理超参**（$\alpha_E=0.35, k=4, \beta=0.50$），原生支持 `--no-dict`、`--seed`、`--ssl-field` 骨干替换，单卡 32GB 可完整复现，兼容单机八卡 DDP。
 
-> 以下所有命令默认在 `CIR_code/` 目录下、激活 `cir` 环境后执行，全部采用相对路径。
+> 以下所有命令默认在 `CIR_code/` 目录下、激活 `cir` 环境后执行，全部使用相对路径。
 
 ## 目录结构
 
 - `CIR_code/`：主流程（`train_v2.py`, `eval_v2.py`, `model_v21.py`, `model_v2.py`, `data_v2.py`）与数据/特征/评测基础模块（`extract.py`, `derive.py`, `data.py`, `assets.py`, `backbone.py`, `metrics.py`, `runtime.py`, `spec.py`, `prepare.py`）。
-- `CIR_code/probes/`：单元测试与诊断探针（`selftest_v21.py`, `probe_big_gaps_autopsy.py`, `probe_v3_qb_anneal_synergy.py`, `probe_v3_evidence_anneal.py` 等）。
+- `CIR_code/probes/`：单元测试、诊断探针与反事实审计脚本（结果统一写入 `../CIR_data/analysis/`）。
 - `../CIR_data/pretrained/`：预训练权重目录。
-- `../CIR_data/datasets/`：FashionIQ 与 CIRR 原始数据集目录。
-- `../CIR_data/assets/`：离线特征与训练集 SVD 投影产物（`global/`, `derived/`）。
-- `../CIR_data/analysis/`：小实验与诊断探针输出目录（与正式训练完全隔离）。
+- `../CIR_data/datasets/`：CIRR / FashionIQ / Shoes / CIRCO 原始数据集目录。
+- `../CIR_data/assets/`：离线单向量全局资产（`global/`）与自动缓存的训练集 ZCA 白化参数（`derived/`）。
+- `../CIR_data/analysis/`：小实验与诊断探针输出目录（与正式训练隔离）。
 - `../CIR_data/runs_v2/`：正式训练权重（`best.pt`, `last.pt`）、`history.json`、`curves.png` 与评测结果。
 
 ## 1. 环境配置
@@ -31,9 +28,9 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 pip install -r requirements.txt
 ```
 
-## 2. 预训练权重与离线特征准备
+## 2. 预训练权重与离线单向量特征准备
 
-在 `CIR_code/` 下直接用 `hf download` 下载预训练权重（不用镜像），保存至 `../CIR_data/pretrained/`：
+在 `CIR_code/` 下直接下载权重至 `../CIR_data/pretrained/`（AutoDL 若遇网络限制可按需加 `HF_ENDPOINT=https://hf-mirror.com`）：
 
 ```bash
 hf download laion/CLIP-ViT-H-14-laion2B-s32B-b79K \
@@ -46,184 +43,131 @@ hf download facebook/dinov3-vitl16-pretrain-lvd1689m \
   --local-dir ../CIR_data/pretrained/dinov3-vitl16-pretrain-lvd1689m
 ```
 
-主方法（`v3_ours --online-vision`）**只需极轻离线资产**：冻结 DINOv3 末层 `[CLS]` 及训练集冻结 CLIP `global`（用于拟合 SVD 基底与视觉邻域批采样），**无需抽取 `raw` / `value` / `modes` 局部缓存**。所有步骤均支持断点续跑，加 `--clean` 清理重跑。
+V4.0 (`v4_* --online-vision`) **仅需极轻单向量离线资产**（`global/<split>/{global.f16, cls.f16}`），**无需运行 `derive.py`，无需抽取局部 patch/modes 缓存**；训练集 ZCA 白化会在训练/评测首步自动计算（<0.5s）并缓存。所有步骤支持断点续跑，加 `--clean` 重跑：
 
 ```bash
-# Step 2.1 抽取全局向量 -> ../CIR_data/assets/<dataset>/global/<split>/{global.f16, cls.f16}
-python extract.py --dataset fashioniq --split train --stage global --batch-size 64
-python extract.py --dataset fashioniq --split val   --stage global --batch-size 64
+# 抽取单向量全局资产 -> ../CIR_data/assets/<dataset>/global/<split>/{global.f16, cls.f16}
+python extract.py --dataset cirr      --split train   --stage global --batch-size 64
+python extract.py --dataset cirr      --split val     --stage global --batch-size 64
+python extract.py --dataset cirr      --split test1   --stage global --batch-size 64
 
-python extract.py --dataset cirr --split train --stage global --batch-size 64
-python extract.py --dataset cirr --split val   --stage global --batch-size 64
-python extract.py --dataset cirr --split test1 --stage global --batch-size 64
+python extract.py --dataset fashioniq --split train   --stage global --batch-size 64
+python extract.py --dataset fashioniq --split val     --stage global --batch-size 64
 
-# Step 2.2 仅在 train 集拟合白化与 SVD 正交投影，再投影各 split 坐标 -> ../CIR_data/assets/<dataset>/derived/
-python derive.py --dataset fashioniq --what hub
-python derive.py --dataset fashioniq --what coords --split train
-python derive.py --dataset fashioniq --what coords --split val
+python extract.py --dataset shoes     --split train   --stage global --batch-size 128 --num-workers 8
+python extract.py --dataset shoes     --split val     --stage global --batch-size 128 --num-workers 8
 
-python derive.py --dataset cirr --what hub
-python derive.py --dataset cirr --what coords --split train
-python derive.py --dataset cirr --what coords --split val
-python derive.py --dataset cirr --what coords --split test1
+python extract.py --dataset circo     --split gallery --stage global --batch-size 128 --num-workers 8
 ```
 
-## 3. 正式训练（V3.1 统一配置，双数据集 100% 同超参）
+## 3. V4.0 正式训练（CIRR / FashionIQ / Shoes 100% 统一超参）
 
 主要变体（`--variant`）：
-- `v22_base`：仅空间 1（V2.2 纯正向组合 + CLIP 软关系 KL）。
-- `v22_ours`：V2.2 完整基线（空间 1 + $P_\perp^{\text{soft}}$ + 双空间 KL）。
-- `v3_base`：V3 仅编码端（去坍塌 Add-and-Erase 双向组合）。
-- `v3_anneal`：V2.2 + 检索期无阈值双生幂退火。
-- `v3_ours`：**V3.1 完整主方法**（需配合 `--norm-proto-pool` 启用单位球面多槽池化归一化）。
+- `v4_base`：纯 CLIP 显式编辑底座（无任何冻结 SSL 监督或打分）。
+- `v4_kl`：`v4_base` + 训练期单向量 `dual_kl` 关系蒸馏。
+- `v4_ours`：**V4.0 PPDS-CIR 完整主方法**（`dual_kl` + 梯度隔离 ZCA-SSL 门控 + 近邻互补 $B(T)$ 验证）。
+- 向后兼容旧版权重评测：`v3_ours`, `v3_base`, `v22_*`, `v21_*`, `v2_*`。
 
-输出产物：`../CIR_data/runs_v2/<dataset>/<run>/train/{best.pt, last.pt, history.json, curves.png}`。  
-说明：
-- `--limit 0 --val-limit 0` 表示全量数据；小样本快速调试可改为 `--limit 64 --val-limit 64 --epochs 2 --batch-size 32`。
-- 默认从 `last.pt` 自动断点续跑；从头重训时在末尾加 `--clean`。
+输出：`../CIR_data/runs_v2/<dataset>/<run>/train/{best.pt, last.pt, history.json, curves.png}`。  
+支持自动断点续跑（重训加 `--clean`），多随机种子加 `--seed 43` / `--seed 44`，FashionIQ 零词典洁净版加 `--no-dict`。
 
-### 单卡正式训练（RTX 4080 32GB 实测配置）
+### 单卡正式训练（RTX 4080 32GB）
 
 ```bash
-# CIRR 主实验（cirr-v31-final）
+# 1) CIRR 正式训练（cirr-v4-ours）
 python train_v2.py \
-  --dataset cirr --variant v3_ours --run cirr-v31-final \
-  --epochs 5 --warmup-epochs 1 --batch-size 64 \
+  --dataset cirr --variant v4_ours --run cirr-v4-ours --seed 42 \
+  --epochs 5 --warmup-epochs 1 --batch-size 64 --hard-cluster-size 8 \
   --text-lr 4e-6 --vision-lr 1e-5 --llrd 0.90 --head-lr 5e-5 --ema-decay 0.995 \
   --online-vision --unfreeze-vision-layers 16 --unfreeze-text-layers 0 \
   --free-skips --norm-proto-pool --grad-checkpoint --clip-dropout 0.0 \
   --weight-decay 0.05 --dropout 0.45 --patch-drop 0.20 --feat-noise 0.0 --label-smoothing 0.05 \
   --kl-temp 0.1 --kl-weight 1.0 --dino-kl-weight 0.35 --hub-gamma-max 0.18 --gate-topk 8 \
-  --twin-anneal-k 4.0 --slot-ortho-weight 0.05 --slot-ortho-margin 0.30 \
-  --hard-cluster-size 8 --wrf-rho 0.03 --grad-clip 1.0 \
+  --twin-anneal-k 4.0 --zca-eps 0.05 --edit-alpha 0.35 --edit-rank 8 \
+  --slot-ortho-weight 0.05 --slot-ortho-margin 0.30 --wrf-rho 0.03 --grad-clip 1.0 \
   --num-workers 8 --val-batch-size 256 --limit 0 --val-limit 0
 
-# FashionIQ 主实验（fiq-v31-final，与 CIRR 100% 同超参）
+# 2) FashionIQ 零词典洁净版正式训练（fiq-v4-ours-nodict，与 CIRR 100% 同超参）
+#    如需与 COMBINER 词典口径逐项对齐，去掉 --no-dict 并改 --run fiq-v4-ours-dict 即可
 python train_v2.py \
-  --dataset fashioniq --variant v3_ours --run fiq-v31-final \
-  --epochs 5 --warmup-epochs 1 --batch-size 64 \
+  --dataset fashioniq --variant v4_ours --run fiq-v4-ours-nodict --no-dict --seed 42 \
+  --epochs 5 --warmup-epochs 1 --batch-size 64 --hard-cluster-size 8 \
   --text-lr 4e-6 --vision-lr 1e-5 --llrd 0.90 --head-lr 5e-5 --ema-decay 0.995 \
   --online-vision --unfreeze-vision-layers 16 --unfreeze-text-layers 0 \
   --free-skips --norm-proto-pool --grad-checkpoint --clip-dropout 0.0 \
   --weight-decay 0.05 --dropout 0.45 --patch-drop 0.20 --feat-noise 0.0 --label-smoothing 0.05 \
   --kl-temp 0.1 --kl-weight 1.0 --dino-kl-weight 0.35 --hub-gamma-max 0.18 --gate-topk 8 \
-  --twin-anneal-k 4.0 --slot-ortho-weight 0.05 --slot-ortho-margin 0.30 \
-  --hard-cluster-size 8 --wrf-rho 0.03 --grad-clip 1.0 \
+  --twin-anneal-k 4.0 --zca-eps 0.05 --edit-alpha 0.35 --edit-rank 8 \
+  --slot-ortho-weight 0.05 --slot-ortho-margin 0.30 --wrf-rho 0.03 --grad-clip 1.0 \
+  --num-workers 8 --val-batch-size 256 --limit 0 --val-limit 0
+
+# 3) Shoes 正式训练（shoes-v4-ours，与 CIRR / FashionIQ 100% 同超参）
+python train_v2.py \
+  --dataset shoes --variant v4_ours --run shoes-v4-ours --seed 42 \
+  --epochs 5 --warmup-epochs 1 --batch-size 64 --hard-cluster-size 8 \
+  --text-lr 4e-6 --vision-lr 1e-5 --llrd 0.90 --head-lr 5e-5 --ema-decay 0.995 \
+  --online-vision --unfreeze-vision-layers 16 --unfreeze-text-layers 0 \
+  --free-skips --norm-proto-pool --grad-checkpoint --clip-dropout 0.0 \
+  --weight-decay 0.05 --dropout 0.45 --patch-drop 0.20 --feat-noise 0.0 --label-smoothing 0.05 \
+  --kl-temp 0.1 --kl-weight 1.0 --dino-kl-weight 0.35 --hub-gamma-max 0.18 --gate-topk 8 \
+  --twin-anneal-k 4.0 --zca-eps 0.05 --edit-alpha 0.35 --edit-rank 8 \
+  --slot-ortho-weight 0.05 --slot-ortho-margin 0.30 --wrf-rho 0.03 --grad-clip 1.0 \
   --num-workers 8 --val-batch-size 256 --limit 0 --val-limit 0
 ```
 
-### 单机八卡 DDP（把 `8` 改为 `1` 即可单卡调试，训练逻辑完全一致）
+### 单机八卡 DDP（`nproc_per_node=8`，改 `1` 即单卡调试）
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train_v2.py \
-  --dataset fashioniq --variant v3_ours --run fiq-v31-final \
-  --epochs 5 --warmup-epochs 1 --batch-size 64 \
+  --dataset cirr --variant v4_ours --run cirr-v4-ours --seed 42 \
+  --epochs 5 --warmup-epochs 1 --batch-size 64 --hard-cluster-size 8 \
   --text-lr 4e-6 --vision-lr 1e-5 --llrd 0.90 --head-lr 5e-5 --ema-decay 0.995 \
   --online-vision --unfreeze-vision-layers 16 --unfreeze-text-layers 0 \
   --free-skips --norm-proto-pool --grad-checkpoint --clip-dropout 0.0 \
   --weight-decay 0.05 --dropout 0.45 --patch-drop 0.20 --feat-noise 0.0 --label-smoothing 0.05 \
   --kl-temp 0.1 --kl-weight 1.0 --dino-kl-weight 0.35 --hub-gamma-max 0.18 --gate-topk 8 \
-  --twin-anneal-k 4.0 --slot-ortho-weight 0.05 --slot-ortho-margin 0.30 \
-  --hard-cluster-size 8 --wrf-rho 0.03 --grad-clip 1.0 \
+  --twin-anneal-k 4.0 --zca-eps 0.05 --edit-alpha 0.35 --edit-rank 8 \
+  --slot-ortho-weight 0.05 --slot-ortho-margin 0.30 --wrf-rho 0.03 --grad-clip 1.0 \
   --num-workers 8 --val-batch-size 256 --limit 0 --val-limit 0
 ```
 
-## 4. 正式评测（含双生幂退火 + 静态训练集 QB-Norm 校准）
+## 4. 正式评测与零样本迁移（统一 $\beta=0.50, k=4, \alpha_E=0.35, r=8$）
 
-默认评测 `<run>/train/best.pt`，输出至 `../CIR_data/runs_v2/<dataset>/<run>/eval/<tag>/<split>/all/`（支持断点续跑、加 `--clean` 重跑；支持单机八卡 `python -m torch.distributed.run --standalone --nproc_per_node=8 -- eval_v2.py ...`；若要评测 0-QB 纯模型版，把 `--qb-beta 0.50` 改为 `--qb-beta 0.0` 即可）：
+`eval_v2.py` 自动从 checkpoint 读取 `variant / use_dict / zca_eps / ssl_field / edit_alpha / twin_anneal_k`；支持 `--edit-alpha 0`、`--no-ssl-score` 快速推理消融，以及 `--qb-beta 0.0` 评测无 QB-Norm 纯模型版：
 
 ```bash
-# FashionIQ val（一次同时输出 15.4k Standard 与 8.6k COMBINER 双协议 -> metrics.json）
-python eval_v2.py \
-  --dataset fashioniq --split val --run fiq-v31-final --tag best_qb --protocol both \
-  --twin-anneal-k 4.0 --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse \
-  --batch-size 256 --num-workers 8 --limit 0
+# CIRR val & 官方 test1 提交包 -> metrics.json / recall.json & recall_subset.json
+python eval_v2.py --dataset cirr --split val   --run cirr-v4-ours --tag best_qb \
+  --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8
+python eval_v2.py --dataset cirr --split test1 --run cirr-v4-ours --tag best_qb \
+  --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8
 
-# CIRR val 评测 -> metrics.json
-python eval_v2.py \
-  --dataset cirr --split val --run cirr-v31-final --tag best_qb \
-  --twin-anneal-k 4.0 --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse \
-  --batch-size 256 --num-workers 8 --limit 0
+# FashionIQ val（一次同时输出 15.4k Standard 与 8.6k COMBINER 双协议）
+python eval_v2.py --dataset fashioniq --split val --run fiq-v4-ours-nodict --tag best_qb --protocol both \
+  --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8
 
-# CIRR test1 官方提交包导出 -> recall.json & recall_subset.json
-python eval_v2.py \
-  --dataset cirr --split test1 --run cirr-v31-final --tag best_qb \
-  --twin-anneal-k 4.0 --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse \
-  --batch-size 256 --num-workers 8 --limit 0
+# Shoes val
+python eval_v2.py --dataset shoes --split val --run shoes-v4-ours --tag best_qb \
+  --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8
+
+# CIRCO 跨库零样本（免重训直接复用 cirr-v4-ours，--split both 一次编码 123k 图库同时出 val mAP 与 test 提交 json）
+python eval_v2.py --dataset circo --split both --run cirr-v4-ours --tag best_qb \
+  --checkpoint ../CIR_data/runs_v2/cirr/cirr-v4-ours/train/best.pt \
+  --zca-dataset cirr --qb-dataset cirr \
+  --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8
 ```
 
-## 4.5 扩展数据集：Shoes（有监督同参）与 CIRCO（CIRR 跨库零样本）
-
-### Shoes（10,000 训 / 4,658 测，`R@1 / R@10 / R@50 / Mean`）
+## 5. 核心消融与诊断探针
 
 ```bash
-# 1) 抽取离线冻结全局特征 -> ../CIR_data/assets/shoes/global/{train,val}/
-python extract.py --dataset shoes --split train --stage global --batch-size 128 --num-workers 8 --limit 0
-python extract.py --dataset shoes --split val   --stage global --batch-size 128 --num-workers 8 --limit 0
+# 推理期组件拆分（同一权重免重训）：纯 CLIP / +ZCA / +B(T) / 完整 PPDS-CIR
+python eval_v2.py --dataset cirr --split val --run cirr-v4-ours --tag ab_clip --no-ssl-score --edit-alpha 0 --qb-beta 0.50
+python eval_v2.py --dataset cirr --split val --run cirr-v4-ours --tag ab_zca  --edit-alpha 0 --qb-beta 0.50
+python eval_v2.py --dataset cirr --split val --run cirr-v4-ours --tag ab_edit --no-ssl-score --qb-beta 0.50
 
-# 2) 拟合训练集正交补 SVD 与各 split 坐标 -> ../CIR_data/assets/shoes/derived/
-python derive.py --dataset shoes --what hub --basis static
-python derive.py --dataset shoes --what coords --split train --basis static
-python derive.py --dataset shoes --what coords --split val   --basis static
-
-# 3) 单阶段端到端训练（与 FIQ/CIRR 100% 同超参）-> ../CIR_data/runs_v2/shoes/shoes-v31-final/
-python train_v2.py \
-  --dataset shoes --variant v3_ours --run shoes-v31-final \
-  --online-vision --unfreeze-vision-layers 16 --unfreeze-text-layers 0 \
-  --grad-checkpoint --clip-dropout 0.10 --llrd 0.90 --ema-decay 0.995 \
-  --epochs 5 --batch-size 128 --hard-cluster-size 32 \
-  --text-lr 3e-6 --vision-lr 1.5e-5 --head-lr 1e-4 \
-  --wrf-rho 0.03 --gate-topk 8 --hub-gamma-max 0.18 \
-  --twin-anneal-k 4.0 --slot-ortho-weight 0.05 --slot-ortho-margin 0.30 \
-  --norm-proto-pool --num-workers 8 --val-batch-size 256 --limit 0 --val-limit 0
-
-# 4) 正式评测（对比 qb=0 与 qb=0.50）-> ../CIR_data/runs_v2/shoes/shoes-v31-final/eval/
-python eval_v2.py \
-  --dataset shoes --split val --run shoes-v31-final --tag best_noqb \
-  --twin-anneal-k 4.0 --qb-beta 0.0 --batch-size 256 --num-workers 8 --limit 0
-python eval_v2.py \
-  --dataset shoes --split val --run shoes-v31-final --tag best_qb \
-  --twin-anneal-k 4.0 --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse \
-  --batch-size 256 --num-workers 8 --limit 0
-```
-
-### CIRCO（123,403 COCO 图库，免重训直接复用 `cirr-v31-final`）
-
-```bash
-# 1) 一次性抽取 123,403 共享图库全局特征 -> ../CIR_data/assets/circo/global/gallery/
-python extract.py --dataset circo --split gallery --stage global --batch-size 128 --num-workers 8 --limit 0
-
-# 2) 用 CIRR 训练集拟合的 hub_svd.pt 投影 CIRCO 图库 -> ../CIR_data/assets/circo/derived/dino_hub_coords_gallery.pt
-python derive.py --dataset circo --what coords --split gallery --hub-dataset cirr --basis static
-
-# 3) 跨库零样本评测（--split both 仅编码一次 123k 图库，同时出 val mAP 与 test 官方提交 json）
-#    输出 -> ../CIR_data/runs_v2/circo/cirr-v31-final/eval/{best_noqb,best_qb}/{val,test}/all/
-python eval_v2.py \
-  --dataset circo --split both --run cirr-v31-final --tag best_noqb \
-  --checkpoint ../CIR_data/runs_v2/cirr/cirr-v31-final/train/best.pt \
-  --hub-dataset cirr --twin-anneal-k 4.0 --qb-beta 0.0 \
-  --batch-size 256 --num-workers 8 --limit 0
-python eval_v2.py \
-  --dataset circo --split both --run cirr-v31-final --tag best_qb \
-  --checkpoint ../CIR_data/runs_v2/cirr/cirr-v31-final/train/best.pt \
-  --hub-dataset cirr --qb-dataset cirr \
-  --twin-anneal-k 4.0 --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse \
-  --batch-size 256 --num-workers 8 --limit 0
-```
-
-## 5. 已复现实测成绩（RTX 4080 32GB，双数据集 100% 同超参）
-
-| 数据集 / 协议 | V2.2 (`best`) | V3.1 纯模型 (`qb=0`) | **V3.1 完整版 (`best_qb`)** |
-|---|---:|---:|---:|
-| **FashionIQ 15.4k Standard** (`R@10 / R@50 / Mean`) | `57.99 / 78.17 / 68.08` | `58.37 / 77.94 / 68.16` | **`60.05 / 78.53 / 69.29`** |
-| **FashionIQ 8.6k COMBINER** (`R@10 / R@50 / Mean`) | `64.87 / 83.37 / 74.12` | `65.54 / 83.72 / 74.63` | **`66.61 / 84.29 / 75.45`** |
-| **CIRR `val`** (`R@1 / R@5 / Rs@1 / Mean`) | `55.03 / 85.24 / 79.65 / 82.44` | `56.30 / 85.46 / 80.29 / 82.87` | **`56.25 / 85.82 / 80.46 / 83.14`** |
-| **CIRR `test1` 官方服务器** (`R@1 / R@5 / Rs@1 / Avg`) | `54.96 / 84.36 / 80.51 / 82.43` | — | **`55.47 / 84.58 / 80.84 / 82.71`** |
-
-## 6. 诊断探针（可选，输出至 `../CIR_data/analysis/`）
-
-```bash
+# 反事实因果审计与历史探针（输出至 ../CIR_data/analysis/）
 python probes/selftest_v21.py
-python probes/probe_big_gaps_autopsy.py --dataset cirr --run cirr-v31-final --clean
-python probes/probe_v3_qb_anneal_synergy.py --dataset fashioniq --run fiq-v31-final --clean
+python probes/probe_pi1_causal_audit.py --dataset cirr --run cirr-v31-final --clean
+python probes/probe_pi1_causal_audit.py --dataset fashioniq --run fiq-v31-final --clean
+python probes/probe_pi1_causal_audit.py --dataset shoes --run shoes-v31-final --clean
 ```

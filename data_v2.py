@@ -11,6 +11,7 @@ Every index alignment is strictly asserted; any mismatch raises immediately.
 """
 
 from collections import OrderedDict
+import os
 from pathlib import Path
 
 import numpy as np
@@ -104,21 +105,75 @@ def load_hub(assets_root, dataset, basis="static"):
     }
 
 
+def zca_cache_path(assets_root, dataset, ssl_field="cls", eps=0.05):
+    """Canonical path for train-only single-vector ZCA whitening parameters."""
+    eps_tag = f"{float(eps):g}".replace(".", "p")
+    return assets.stage_dir(assets_root, dataset, "derived") / f"zca_{ssl_field}_e{eps_tag}.pt"
+
+
+def fit_or_load_cls_zca(assets_root, dataset, eps=0.05, ssl_field="cls"):
+    """Fit or load regularized ZCA whitening strictly on train global/train/<ssl_field>.f16.
+
+    Zero validation/test leakage: uses only the source dataset's training images.
+    Computes in <0.5s on CPU and caches atomically under derived/.
+    """
+    cache_file = zca_cache_path(assets_root, dataset, ssl_field=ssl_field, eps=eps)
+    tr_dir = assets.split_dir(assets_root, dataset, "global", "train")
+    tr_ids = assets.read_index(tr_dir)
+    if cache_file.is_file():
+        payload = torch.load(cache_file, map_location="cpu", weights_only=False)
+        if (
+            payload.get("ssl_field") == ssl_field
+            and abs(float(payload.get("eps", -1.0)) - float(eps)) < 1e-9
+            and int(payload.get("train_count", -1)) == len(tr_ids)
+        ):
+            return payload["mu"].float(), payload["W"].float()
+
+    x_raw = np.array(assets.open_rows(tr_dir, ssl_field, len(tr_ids)), dtype=np.float32)
+    x = F.normalize(torch.from_numpy(x_raw), dim=-1)
+    mu = x.mean(dim=0, keepdim=True)
+    xc = x - mu
+    cov = (xc.t() @ xc) / max(1, x.shape[0] - 1)
+    evals, evecs = torch.linalg.eigh(cov.double())
+    evals = evals.clamp_min(0.0)
+    lam = float(eps) * float(evals.mean().item())
+    inv_sqrt = (evals + lam).rsqrt()
+    w = ((evecs * inv_sqrt.unsqueeze(0)) @ evecs.t()).float()
+    mu_vec = mu.squeeze(0).float()
+
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = cache_file.with_suffix(f".{os.getpid()}.tmp")
+    torch.save({
+        "dataset": dataset,
+        "ssl_field": ssl_field,
+        "eps": float(eps),
+        "train_count": len(tr_ids),
+        "mu": mu_vec,
+        "W": w,
+    }, tmp_file)
+    tmp_file.replace(cache_file)
+    return mu_vec, w
+
+
 class V2SplitStore:
     """Validated offline feature tables for one dataset split."""
 
     def __init__(self, assets_root, dataset, split, *, need_clip_cache=True, need_dino_cls=False,
                  need_dino_modes=False, need_clip_modes=False, need_hub=False, basis="static",
-                 hub_dataset=None):
+                 hub_dataset=None, need_zca=False, zca_dataset=None, zca_eps=0.05, ssl_field="cls"):
         self.assets_root = Path(assets_root)
         self.dataset = dataset
         self.hub_dataset = hub_dataset or dataset
+        self.zca_dataset = zca_dataset or dataset
+        self.zca_eps = float(zca_eps)
+        self.ssl_field = str(ssl_field)
         self.split = split
         self.need_clip_cache = bool(need_clip_cache)
         self.need_dino_cls = bool(need_dino_cls)
         self.need_dino_modes = bool(need_dino_modes)
         self.need_clip_modes = bool(need_clip_modes)
         self.need_hub = bool(need_hub)
+        self.need_zca = bool(need_zca)
         self.basis = basis
 
         self.global_dir = assets.split_dir(assets_root, dataset, "global", split)
@@ -151,9 +206,16 @@ class V2SplitStore:
         self.clip_global = F.normalize(torch.from_numpy(g_raw), dim=-1)
 
         self.dino_cls = None
-        if self.need_dino_cls or self.need_dino_modes or self.need_hub:
-            d_raw = np.array(assets.open_rows(self.global_dir, "cls", self.count), dtype=np.float32)
+        if self.need_dino_cls or self.need_dino_modes or self.need_hub or self.need_zca:
+            d_raw = np.array(assets.open_rows(self.global_dir, self.ssl_field, self.count), dtype=np.float32)
             self.dino_cls = F.normalize(torch.from_numpy(d_raw), dim=-1)
+
+        self.dino_zca = None
+        if self.need_zca:
+            zca_mu, zca_w = fit_or_load_cls_zca(
+                self.assets_root, self.zca_dataset, eps=self.zca_eps, ssl_field=self.ssl_field,
+            )
+            self.dino_zca = F.normalize((self.dino_cls - zca_mu) @ zca_w, dim=-1)
 
         self.white_d, self.z, self.norm_sq, self.hub_sigma = None, None, None, None
         if self.need_hub:
@@ -204,6 +266,8 @@ class V2SplitStore:
         item = {}
         if self.dino_cls is not None:
             item["dino_cls"] = self.dino_cls[row_idx]
+        if self.dino_zca is not None:
+            item["dino_zca"] = self.dino_zca[row_idx]
         if self.need_dino_modes:
             item["dino_modes"] = torch.from_numpy(np.array(self._umode_d[row_idx], dtype=np.float16))
         if self.need_clip_modes:
@@ -234,6 +298,12 @@ class V2SplitStore:
             rows_by_cat[cat] = [self.row_of[n] for n in names]
             pos_by_cat[cat] = {n: i for i, n in enumerate(names)}
         return rows_by_cat, pos_by_cat
+
+    def zca_slice(self, row_indices, device):
+        if self.dino_zca is None:
+            raise ValueError("zca_slice requires V2SplitStore(..., need_zca=True).")
+        idx = torch.as_tensor(row_indices, dtype=torch.long)
+        return self.dino_zca[idx].to(device, non_blocking=True)
 
     def hub_slice(self, row_indices, device):
         idx = torch.as_tensor(row_indices, dtype=torch.long)
@@ -280,6 +350,9 @@ class TrainTripletDataset(Dataset):
         if "dino_cls" in r:
             sample["ref_dino_cls"] = r["dino_cls"]
             sample["tgt_dino_cls"] = t["dino_cls"]
+        if "dino_zca" in r:
+            sample["ref_dino_zca"] = r["dino_zca"]
+            sample["tgt_dino_zca"] = t["dino_zca"]
         if "dino_modes" in r:
             sample["ref_dino_modes"] = r["dino_modes"]
             sample["tgt_dino_modes"] = t["dino_modes"]
@@ -341,6 +414,9 @@ class OnlineTrainTripletDataset(Dataset):
         if "dino_cls" in r:
             sample["ref_dino_cls"] = r["dino_cls"]
             sample["tgt_dino_cls"] = t["dino_cls"]
+        if "dino_zca" in r:
+            sample["ref_dino_zca"] = r["dino_zca"]
+            sample["tgt_dino_zca"] = t["dino_zca"]
         if "dino_modes" in r:
             sample["ref_dino_modes"] = r["dino_modes"]
             sample["tgt_dino_modes"] = t["dino_modes"]
@@ -415,6 +491,7 @@ def collate_train_batch(items):
         out["tgt_patch"] = torch.stack([x["tgt_patch"] for x in items], dim=0)
         out["tgt_value"] = torch.stack([x["tgt_value"] for x in items], dim=0)
     for key in ("ref_anchor", "tgt_anchor", "ref_dino_cls", "tgt_dino_cls",
+                "ref_dino_zca", "tgt_dino_zca",
                 "ref_dino_modes", "tgt_dino_modes", "ref_clip_modes", "tgt_clip_modes"):
         if key in items[0]:
             out[key] = torch.stack([x[key] for x in items], dim=0)
