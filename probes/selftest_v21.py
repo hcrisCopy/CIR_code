@@ -89,6 +89,8 @@ def test_online_vision(device):
         "tgt_pixel": torch.randn(4, 3, 224, 224, device=device, dtype=dtype),
         "ref_dino_cls": base["ref_dino_cls"],
         "tgt_dino_cls": base["tgt_dino_cls"],
+        "ref_dino_zca": F.normalize(torch.randn(4, 1024, device=device), dim=-1).to(dtype),
+        "tgt_dino_zca": F.normalize(torch.randn(4, 1024, device=device), dim=-1).to(dtype),
         "ref_dino_modes": base["ref_dino_modes"],
         "tgt_dino_modes": base["tgt_dino_modes"],
         "ref_clip_modes": F.normalize(torch.randn(4, LOCAL_MODES, CLIP_DIM, device=device), dim=-1).to(dtype),
@@ -101,14 +103,14 @@ def test_online_vision(device):
     hub_w = torch.linspace(0.95, 0.45, batch["ref_hub"]["z"].shape[-1], device=device)
     batch["ref_hub"]["weights"] = hub_w
     batch["tgt_hub"]["weights"] = hub_w
-    for variant in ("v22_base", "v22_ours", "v21_ours"):
+    for variant in ("v22_base", "v22_ours", "v21_ours", "v4_ours"):
         torch.manual_seed(42)
         model = CIRModelV21(
             MockClipOnlineTower().to(device), variant=variant, dropout=0.2,
             patch_drop=0.15, feat_noise=0.0, online_vision=True,
             unfreeze_vision_layers=8, unfreeze_text_layers=0, clip_dropout=0.0,
-            tangent_edit=False, free_skips=(variant == "v22_ours"), mrc_weight=0.0,
-            gate_topk=(8 if variant == "v22_ours" else 0),
+            tangent_edit=False, free_skips=(variant in ("v22_ours", "v4_ours")), mrc_weight=0.0,
+            gate_topk=(8 if variant in ("v22_ours", "v4_ours") else 0),
         ).to(device)
         groups = model.parameter_groups(text_lr=5e-6, head_lr=1e-4, weight_decay=2e-2, vision_lr=1e-5, llrd=0.9)
         names = {g["name"] for g in groups}
@@ -153,13 +155,14 @@ def test_online_vision(device):
             s1 = model.score_queries(
                 q1, v1, aux=aux1, ref_hub=batch["ref_hub"], gal_hub=batch["tgt_hub"],
                 ref_rows=list(range(4)), gal_rows=list(range(4, 8)), gal_dino=vd1,
+                ref_zca=batch["ref_dino_zca"].float(), gal_zca=batch["tgt_dino_zca"].float(),
             )
         state = model.export_state()
         model2 = CIRModelV21(
             MockClipOnlineTower().to(device), variant=variant, dropout=0.2,
             patch_drop=0.15, feat_noise=0.0, online_vision=True, unfreeze_vision_layers=8,
-            tangent_edit=False, free_skips=(variant == "v22_ours"), mrc_weight=0.0,
-            gate_topk=(8 if variant == "v22_ours" else 0),
+            tangent_edit=False, free_skips=(variant in ("v22_ours", "v4_ours")), mrc_weight=0.0,
+            gate_topk=(8 if variant in ("v22_ours", "v4_ours") else 0),
         ).to(device)
         model2.load_exported_state(state)
         model2.eval()
@@ -179,6 +182,7 @@ def test_online_vision(device):
             s2 = model2.score_queries(
                 q2, v2, aux=aux2, ref_hub=batch["ref_hub"], gal_hub=batch["tgt_hub"],
                 ref_rows=list(range(4)), gal_rows=list(range(4, 8)), gal_dino=vd2,
+                ref_zca=batch["ref_dino_zca"].float(), gal_zca=batch["tgt_dino_zca"].float(),
             )
         diff = float((s1 - s2).abs().max().item())
         assert diff < 1e-5, f"online {variant} reload drift {diff}"
@@ -235,6 +239,8 @@ def test_v21_variants(device):
     batch = make_synthetic_batch(6, device, dtype)
     batch["ref_clip_modes"] = F.normalize(torch.randn(6, LOCAL_MODES, CLIP_DIM, device=device), dim=-1).to(dtype)
     batch["tgt_clip_modes"] = F.normalize(torch.randn(6, LOCAL_MODES, CLIP_DIM, device=device), dim=-1).to(dtype)
+    batch["ref_dino_zca"] = F.normalize(torch.randn(6, 1024, device=device), dim=-1).to(dtype)
+    batch["tgt_dino_zca"] = F.normalize(torch.randn(6, 1024, device=device), dim=-1).to(dtype)
 
     for variant in sorted(VARIANT_CONFIG_V21):
         torch.manual_seed(42)
@@ -306,16 +312,28 @@ def test_v21_variants(device):
             s1 = model.score_queries(
                 q1, v1, aux=aux1, ref_hub=batch["ref_hub"], gal_hub=batch["tgt_hub"],
                 ref_rows=list(range(6)), gal_rows=list(range(6, 12)), gal_dino=vd1,
+                ref_zca=batch["ref_dino_zca"].float(), gal_zca=batch["tgt_dino_zca"].float(),
             )
-            # Verify self-reference DINO & P_perp bonuses are strictly zeroed when ref_rows == gal_rows.
-            if model.hub_scorer is not None or model.dino_head is not None:
+            # Verify self-reference DINO / P_perp / ZCA / B(T) bonuses are strictly zeroed when ref_rows == gal_rows.
+            if model.hub_scorer is not None or model.dino_head is not None or model.edit_alpha > 0.0:
                 s_self = model.score_queries(
                     q1, v1, aux=aux1, ref_hub=batch["ref_hub"], gal_hub=batch["ref_hub"],
                     ref_rows=list(range(6)), gal_rows=list(range(6)), gal_dino=vd1,
+                    ref_zca=batch["ref_dino_zca"].float(), gal_zca=batch["ref_dino_zca"].float(),
                 )
                 raw_diag = (q1.float() * v1.float()).sum(dim=-1)
                 assert float((s_self.diag() - raw_diag).abs().max().item()) < 1e-5, \
-                    "Self-reference Space-2 / P_perp bonus was not zeroed!"
+                    "Self-reference Space-2 / P_perp / ZCA / B(T) bonus was not zeroed!"
+            # For V4.0 PPDS-CIR, verify exact physical zero at unedited twin (v_j == v_ref) WITHOUT self_mask.
+            if model.flags.get("zca_ssl", False) and model.edit_alpha > 0.0:
+                v_twin = aux1["v_ref"]
+                s_twin = model.score_queries(
+                    q1, v_twin, aux=aux1, ref_rows=None, gal_rows=None,
+                    ref_zca=batch["ref_dino_zca"].float(), gal_zca=batch["ref_dino_zca"].float(),
+                )
+                raw_twin = (q1.float() * v_twin.float()).sum(dim=-1)
+                assert float((s_twin.diag() - raw_twin).abs().max().item()) < 1e-5, \
+                    "V4.0 twin zero-point failed: (1 - pi^4) and B(T) displacement must vanish at v_j == v_r!"
 
         state = model.export_state()
         model2 = CIRModelV21(MockClipTextTower().to(device), variant=variant, dropout=0.2).to(device)
@@ -335,6 +353,7 @@ def test_v21_variants(device):
             s2 = model2.score_queries(
                 q2, v2, aux=aux2, ref_hub=batch["ref_hub"], gal_hub=batch["tgt_hub"],
                 ref_rows=list(range(6)), gal_rows=list(range(6, 12)), gal_dino=vd2,
+                ref_zca=batch["ref_dino_zca"].float(), gal_zca=batch["tgt_dino_zca"].float(),
             )
         diff = float((s1 - s2).abs().max().item())
         assert diff < 1e-5, f"{variant} reload score drift {diff}"
