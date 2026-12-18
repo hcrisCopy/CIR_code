@@ -907,12 +907,14 @@ class CIRModelV21(nn.Module):
                     # Strict gradient isolation from CLIP text tower (text_eos.detach()).
                     gamma = self.hub_scorer.gamma(text_eos.detach()).float()  # [B, 1]
                     gamma_mean = float(gamma.detach().mean().item())
-                    # Keep un-annealed single-vector ZCA-SSL similarity inside training loss_gate
-                    # so hard in-batch twins preserve cross-domain gamma self-adaptation.
-                    self_rt = (ref_rows.unsqueeze(1) == tgt_rows.unsqueeze(0))
-                    s_p_qt = (
-                        batch["ref_dino_zca"].float() @ batch["tgt_dino_zca"].float().t()
-                    ).masked_fill(self_rt, 0.0)
+                    # Keep un-annealed, off-diagonal unmasked ZCA-SSL inside training loss_gate
+                    # (matching V3.1's unmasked s_perp_qt) so in-batch unedited twins where
+                    # ref_i == tgt_j (5.7% of CIRR top-8 vs 1.7% of FIQ) act as an automatic
+                    # cross-domain brake preventing gamma saturation on CIRR.
+                    s_p_qt = batch["ref_dino_zca"].float() @ batch["tgt_dino_zca"].float().t()
+                    diag_same = (ref_rows == tgt_rows)
+                    if diag_same.any():
+                        s_p_qt = s_p_qt.masked_fill(torch.diag(diag_same), 0.0)
                     fused_qt = fused_qt + gamma * s_p_qt
                 else:
                     gamma = self.hub_scorer.gamma(text_eos).float()  # [B, 1]
