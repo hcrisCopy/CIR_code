@@ -117,7 +117,7 @@ def parse_args():
     parser.add_argument("--gate-topk", type=int, default=0,
                         help="Train P_perp gate strictly on top-K hardest CLIP confusers (0=all batch; e.g. 8).")
     parser.add_argument("--twin-anneal-k", type=float, default=-1.0,
-                        help="Twin-Aware Power Annealing exponent k (<0 uses variant default: 4.0 for v3_*, 0 disables).")
+                        help="Far-range envelope exponent k (<0 auto: 1.0 for v4_ours [1-pi], 4.0 for v3_*, 0 disables).")
     parser.add_argument("--slot-ortho-weight", type=float, default=-1.0,
                         help="12-slot prototype decorrelation weight (<0 uses variant default: 0.05 for v3_base/v3_ours, 0 disables).")
     parser.add_argument("--slot-ortho-margin", type=float, default=0.30,
@@ -139,7 +139,7 @@ def parse_args():
     parser.add_argument("--zca-eps", type=float, default=0.05,
                         help="Train-only ZCA shrinkage epsilon for V4.0 single-vector SSL preservation.")
     parser.add_argument("--edit-alpha", type=float, default=-1.0,
-                        help="Proximity-anchored B(T) edit-verification weight (<0 auto: 0.35 for v4_ours, 0 else).")
+                        help="Proximity-anchored B(T) edit-verification weight (<0 auto: 0.25 for v4_ours, 0 else).")
     parser.add_argument("--edit-rank", type=int, default=8,
                         help="Max orthonormal rank for instruction subspace B(T).")
     parser.add_argument("--ssl-field", default="cls",
@@ -359,7 +359,12 @@ def resolve_v3_hparams(args):
     raw = ALL_VARIANTS[args.variant]
     add_erase = False if args.no_add_erase else bool(raw.get("add_erase", False))
     if args.twin_anneal_k < 0.0:
-        twin_anneal_k = 4.0 if raw.get("twin_anneal", False) else 0.0
+        if raw.get("zca_ssl", False):
+            twin_anneal_k = 1.0
+        elif raw.get("twin_anneal", False):
+            twin_anneal_k = 4.0
+        else:
+            twin_anneal_k = 0.0
     else:
         twin_anneal_k = float(args.twin_anneal_k)
     if args.slot_ortho_weight < 0.0:
@@ -367,7 +372,7 @@ def resolve_v3_hparams(args):
     else:
         slot_ortho_weight = float(args.slot_ortho_weight)
     if args.edit_alpha < 0.0:
-        edit_alpha = 0.35 if raw.get("edit_subspace", False) else 0.0
+        edit_alpha = 0.25 if raw.get("edit_subspace", False) else 0.0
     else:
         edit_alpha = float(args.edit_alpha)
     return {

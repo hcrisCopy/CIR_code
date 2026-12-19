@@ -65,14 +65,15 @@ VARIANT_CONFIG_V21 = {
     "v3_base": dict(dino_comp=False, dual_kl=False, pperp=False, zca_ssl=False, add_erase=True, twin_anneal=False, edit_subspace=False),
     "v3_anneal": dict(dino_comp=False, dual_kl=True, pperp=True, zca_ssl=False, add_erase=False, twin_anneal=True, edit_subspace=False),
     "v3_ours": dict(dino_comp=False, dual_kl=True, pperp=True, zca_ssl=False, add_erase=True, twin_anneal=True, edit_subspace=False),
-    # V4.0 Proximity-Partitioned Dual-Space CIR (PPDS-CIR):
+    # V4.1 Proximity-Partitioned Dual-Space CIR (PPDS-CIR, exact Partition of Unity (1-pi) + pi == 1):
     #   * v4_base: Pure CLIP-H Add-and-Erase composer (NO frozen SSL anywhere).
-    #   * v4_kl:   + Training-time frozen SSL single-vector dual_kl distillation.
-    #   * v4_ours: + Detached single-vector train-ZCA SSL preservation gate (1 - pi^4)
-    #              + Proximity-anchored instruction-subspace B(T) displacement verification (pi * S_E).
+    #   * v4_kl:   Ablation only — adds training-time dual_kl feature coupling.
+    #   * v4_ours: Strict dual-space decoupling (NO dual_kl): pure CLIP-H Space 1 + detached
+    #              single-vector train-ZCA SSL preservation gate with chordal-distance weight (1 - pi)
+    #              + proximity-anchored instruction-subspace B(T) displacement verification (pi * S_E).
     "v4_base": dict(dino_comp=False, dual_kl=False, pperp=False, zca_ssl=False, add_erase=True, twin_anneal=False, edit_subspace=False),
     "v4_kl": dict(dino_comp=False, dual_kl=True, pperp=False, zca_ssl=False, add_erase=True, twin_anneal=False, edit_subspace=False),
-    "v4_ours": dict(dino_comp=False, dual_kl=True, pperp=False, zca_ssl=True, add_erase=True, twin_anneal=True, edit_subspace=True),
+    "v4_ours": dict(dino_comp=False, dual_kl=False, pperp=False, zca_ssl=True, add_erase=True, twin_anneal=True, edit_subspace=True),
 }
 
 
@@ -520,11 +521,16 @@ class CIRModelV21(nn.Module):
         self.add_erase = raw_flags.get("add_erase", False) if add_erase is None else bool(add_erase)
         self.norm_proto_pool = bool(norm_proto_pool)
         if twin_anneal_k is None:
-            self.twin_anneal_k = 4.0 if raw_flags.get("twin_anneal", False) else 0.0
+            if raw_flags.get("zca_ssl", False):
+                self.twin_anneal_k = 1.0  # Exact Partition of Unity: (1 - pi) + pi == 1
+            elif raw_flags.get("twin_anneal", False):
+                self.twin_anneal_k = 4.0  # Legacy V3.1 power annealing
+            else:
+                self.twin_anneal_k = 0.0
         else:
             self.twin_anneal_k = float(twin_anneal_k)
         if edit_alpha is None:
-            self.edit_alpha = 0.35 if raw_flags.get("edit_subspace", False) else 0.0
+            self.edit_alpha = 0.25 if raw_flags.get("edit_subspace", False) else 0.0
         else:
             self.edit_alpha = float(edit_alpha)
         self.edit_rank = int(edit_rank)
