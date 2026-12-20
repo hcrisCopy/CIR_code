@@ -154,11 +154,14 @@ def draw_panel_b_telemetry(axes, audits):
         if has_sub:
             sub = np.array(tel["subset_neg"]["bins"], dtype=float)
             ax.plot(centers, sub, color=PALETTE["amber_main"], lw=1.9, ls="--", label="CIRR Subset Twins")
-            # Annotate why 1-pi^4 leaked 94% at pi=0.50
-            ax.axvline(0.458, color=PALETTE["amber_main"], ls=":", lw=1.1, alpha=0.85)
-            ax.text(0.47, max(pos.max(), sub.max()) * 0.90,
-                    r"Twins $\bar{\pi}=0.46$:" + "\n" + r"$1-\pi^4$ leaks 95%!",
-                    fontsize=7.6, color=PALETTE["amber_main"], fontweight="bold")
+            ax.axvline(0.458, color=PALETTE["amber_main"], ls=":", lw=1.2, alpha=0.85)
+            ax.annotate(
+                r"Twins $\bar{\pi}=0.46$:" + "\n" + r"$1-\pi^4$ leaks 95%",
+                xy=(0.458, 0.088), xytext=(0.03, 0.095),
+                fontsize=7.3, color=PALETTE["amber_main"], fontweight="bold", ha="left", va="top",
+                bbox=dict(boxstyle="round,pad=0.18", fc="white", ec=PALETTE["amber_main"], lw=0.7, alpha=0.92),
+                arrowprops=dict(arrowstyle="->", color=PALETTE["amber_main"], lw=1.0),
+            )
         else:
             ax.plot(centers, rnd * 0.35, color=PALETTE["slate"], lw=1.1, ls=":", alpha=0.75, label="Gallery Negs (×0.35)")
 
@@ -190,9 +193,9 @@ def draw_panel_b_telemetry(axes, audits):
         if idx == 0:
             h1, l1 = ax.get_legend_handles_labels()
             h2, l2 = ax2.get_legend_handles_labels()
-            ax.legend(h1 + h2, l1 + l2, loc="upper right", ncol=2, fontsize=7.2,
-                      handlelength=1.4, columnspacing=0.8, frameon=True,
-                      facecolor="white", edgecolor="#E2E8F0", framealpha=0.92)
+            ax.legend(h1 + h2, l1 + l2, loc="upper right", ncol=2, fontsize=6.9,
+                      handlelength=1.3, columnspacing=0.7, frameon=True,
+                      facecolor="white", edgecolor="#E2E8F0", framealpha=0.94)
 
 
 def draw_panel_c_gate(ax, audits, runs_root):
@@ -241,18 +244,18 @@ def draw_panel_c_gate(ax, audits, runs_root):
             fontsize=8.3, color=PALETTE["coral_main"], fontweight="bold")
 
     ax.set_yticks(y_pos)
-    ax.set_yticklabels(datasets, fontsize=10.2, fontweight="bold")
+    ax.set_yticklabels(datasets, fontsize=10.0, fontweight="bold")
     ax.set_xlim(0.0, 0.195)
-    ax.set_ylim(-0.55, 2.55)
+    ax.set_ylim(-0.62, 2.75)
     ax.set_xlabel(r"Stop-Grad Gate $\gamma(T)$", fontsize=9.6)
     ax.grid(axis="x", color=PALETTE["grid"], lw=0.7, alpha=0.7)
-    ax.legend(loc="lower right", fontsize=8.2, frameon=True, facecolor="white", edgecolor="#E2E8F0")
+    ax.legend(loc="upper left", fontsize=7.9, frameon=True, facecolor="white", edgecolor="#E2E8F0", framealpha=0.95)
 
-    # Add causal interpretation callout box
-    ax.text(0.095, -0.46,
+    # Add causal interpretation callout box cleanly at bottom
+    ax.text(0.095, -0.54,
             "Zero domain tuning: CIRR < Shoes < FIQ\nreproduced across 9 seeds & 2 SSL backbones",
-            ha="center", va="bottom", fontsize=8.0, color=PALETTE["ink"],
-            bbox=dict(boxstyle="round,pad=0.28", fc=PALETTE["teal_soft"], ec=PALETTE["teal_main"], lw=0.8))
+            ha="center", va="bottom", fontsize=7.7, color=PALETTE["ink"],
+            bbox=dict(boxstyle="round,pad=0.25", fc=PALETTE["teal_soft"], ec=PALETTE["teal_main"], lw=0.8))
 
 
 def main():
@@ -265,9 +268,9 @@ def main():
         "shoes": load_json(args.audit_root / "shoes" / "shoes-v41-ours" / "audit.json"),
     }
 
-    fig = plt.figure(figsize=(15.5, 5.8))
-    gs = gridspec.GridSpec(1, 3, width_ratios=[1.05, 1.35, 0.92], wspace=0.26,
-                           left=0.03, right=0.985, top=0.84, bottom=0.11)
+    fig = plt.figure(figsize=(16.2, 5.9))
+    gs = gridspec.GridSpec(1, 3, width_ratios=[1.02, 1.32, 0.96], wspace=0.35,
+                           left=0.025, right=0.985, top=0.84, bottom=0.11)
 
     ax_a = fig.add_subplot(gs[0, 0])
     gs_b = gridspec.GridSpecFromSubplotSpec(3, 1, subplot_spec=gs[0, 1], hspace=0.34)
@@ -279,13 +282,13 @@ def main():
     draw_panel_c_gate(ax_c, audits, args.runs_root)
 
     # Shen-Fei-style pastel narrative ribbons at top
-    add_ribbon_header(fig, 0.03, 0.325, 0.895, 0.068,
+    add_ribbon_header(fig, 0.025, 0.312, 0.895, 0.068,
                       "(A) Hyperspherical Regime Geometry",
                       PALETTE["amber_soft"], PALETTE["ink"], PALETTE["amber_main"], fontsize=10.8)
-    add_ribbon_header(fig, 0.350, 0.720, 0.895, 0.068,
+    add_ribbon_header(fig, 0.340, 0.695, 0.895, 0.068,
                       "(B) Empirical Proximity Telemetry & Partition of Unity",
                       PALETTE["blue_soft"], PALETTE["ink"], PALETTE["blue_mid"], fontsize=10.8)
-    add_ribbon_header(fig, 0.745, 0.985, 0.895, 0.068,
+    add_ribbon_header(fig, 0.740, 0.985, 0.895, 0.068,
                       "(C) Self-Calibrated Gate γ(T)",
                       PALETTE["teal_soft"], PALETTE["ink"], PALETTE["teal_main"], fontsize=10.8)
 

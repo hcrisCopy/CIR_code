@@ -48,6 +48,8 @@ def parse_args():
                    default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"))
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--num-workers", type=int, default=8)
+    p.add_argument("--from-meta", action="store_true",
+                   help="Fast re-render directly from saved fig4_cases_meta.json without re-running GPU mining.")
     p.add_argument("--clean", action="store_true")
     return p.parse_args()
 
@@ -286,24 +288,30 @@ def main():
          r"Joint identity anchoring + edit verification"),
     ]
 
-    cases = []
-    for ds, run, mode, row_tag, role_lbl in specs:
-        c = mine_best_case(ds, run, mode, args, device)
-        c["row_tag"] = row_tag
-        c["role_lbl"] = role_lbl
-        cases.append(c)
-        print(f"[MINED] {ds}: clip_rank={c['clip_rank']} -> 1 | cap={c['caption']!r} | "
-              f"dP={c['tgt']['term_P']-c['fp']['term_P']:+.4f} dE={c['tgt']['term_E']-c['fp']['term_E']:+.4f}", flush=True)
+    meta_path = args.output_dir / "fig4_cases_meta.json"
+    if args.from_meta and meta_path.is_file():
+        cases = json.loads(meta_path.read_text(encoding="utf-8"))
+        print(f"[FROM-META] Loaded {len(cases)} cached cases from {meta_path}", flush=True)
+    else:
+        cases = []
+        for ds, run, mode, row_tag, role_lbl in specs:
+            c = mine_best_case(ds, run, mode, args, device)
+            c["row_tag"] = row_tag
+            c["role_lbl"] = role_lbl
+            cases.append(c)
+            print(f"[MINED] {ds}: clip_rank={c['clip_rank']} -> 1 | cap={c['caption']!r} | "
+                  f"dP={c['tgt']['term_P']-c['fp']['term_P']:+.4f} dE={c['tgt']['term_E']-c['fp']['term_E']:+.4f}", flush=True)
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    (args.output_dir / "fig4_cases_meta.json").write_text(
-        json.dumps(cases, indent=2, ensure_ascii=False), encoding="utf-8",
-    )
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(
+            json.dumps(cases, indent=2, ensure_ascii=False), encoding="utf-8",
+        )
 
-    fig = plt.figure(figsize=(15.2, 10.6))
-    gs = gridspec.GridSpec(3, 5, width_ratios=[1.0, 0.92, 1.0, 1.0, 1.28],
-                           hspace=0.44, wspace=0.22,
-                           left=0.03, right=0.985, top=0.90, bottom=0.05)
+    fig = plt.figure(figsize=(16.0, 10.6))
+    # Explicit spacer column between Col 3 (Target image) and Col 4 (Margin bars) so y-tick labels never touch images
+    gs = gridspec.GridSpec(3, 6, width_ratios=[1.0, 0.90, 1.0, 1.0, 0.28, 1.26],
+                           hspace=0.44, wspace=0.16,
+                           left=0.025, right=0.985, top=0.90, bottom=0.05)
 
     for r_idx, c in enumerate(cases):
         # Col 0: Reference image
@@ -356,8 +364,8 @@ def main():
             rf"$\pi={tg['pi']:.2f},\; S_P={tg['S_P_raw']:.2f},\; S_E={tg['S_E_raw']:+.2f}$",
         )
 
-        # Col 4: Quantitative margin bar chart
-        ax_bar = fig.add_subplot(gs[r_idx, 4])
+        # Col 5: Quantitative margin bar chart (after spacer col 4)
+        ax_bar = fig.add_subplot(gs[r_idx, 5])
         draw_delta_bars(ax_bar, c, c["role_lbl"])
 
     add_ribbon_header(

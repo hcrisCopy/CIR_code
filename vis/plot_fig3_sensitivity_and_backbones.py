@@ -97,7 +97,7 @@ def main():
     ax_a.set_xlim(-0.02, 0.47)
     ax_a.set_ylim(-0.46, 0.56)
     ax_a.set_xlabel(r"Near-Regime Edit Weight $\alpha_E$")
-    ax_a.set_ylabel(r"$\Delta$ Score vs. Pure CLIP (`ab_clip`)")
+    ax_a.set_ylabel(r"$\Delta$ Score vs. Pure CLIP (ab_clip)")
     ax_a.grid(True, color=PALETTE["grid"], lw=0.6, alpha=0.6)
     ax_a.legend(loc="lower left", ncol=2, fontsize=8.0, frameon=True, facecolor="white", edgecolor="#E2E8F0")
 
@@ -127,13 +127,13 @@ def main():
 
     ax_b.set_xticks(x)
     ax_b.set_xticklabels(bmarks, fontweight="bold")
-    ax_b.set_ylim(0.0, 0.62)
-    ax_b.set_ylabel(r"Net Gain $\Delta$ over Pure CLIP (`v4_base`)")
+    ax_b.set_ylim(0.0, 0.69)
+    ax_b.set_ylabel(r"Net Gain $\Delta$ over Pure CLIP (v4_base)")
     ax_b.grid(axis="y", color=PALETTE["grid"], lw=0.65, alpha=0.65)
-    ax_b.legend(loc="upper right", fontsize=8.2, frameon=True, facecolor="white", edgecolor="#E2E8F0")
-    ax_b.text(0.5, 0.80, "4/4 positive gains on BOTH\nDINOv2 & DINOv3 (backbone-agnostic)",
-              transform=ax_b.transAxes, ha="center", va="top", fontsize=8.0, color=PALETTE["ink"],
-              bbox=dict(boxstyle="round,pad=0.25", fc="#F8FAFC", ec="#CBD5E1"))
+    ax_b.legend(loc="upper right", fontsize=8.0, frameon=True, facecolor="white", edgecolor="#E2E8F0")
+    ax_b.text(0.03, 0.95, "4/4 positive gains on BOTH\nDINOv2 & DINOv3",
+              transform=ax_b.transAxes, ha="left", va="top", fontsize=7.9, color=PALETTE["ink"],
+              bbox=dict(boxstyle="round,pad=0.24", fc="#F8FAFC", ec="#CBD5E1", alpha=0.95))
 
     # ---------------- Panel C: Component Synergy (Same-weight Decomposition) ----------------
     ax_c = fig.add_subplot(gs[0, 2])
@@ -165,7 +165,7 @@ def main():
     ax_c.set_xticks(xc)
     ax_c.set_xticklabels(c_bmarks, fontweight="bold")
     ax_c.set_ylim(-0.18, 0.58)
-    ax_c.set_ylabel(r"$\Delta$ over Same-Weight `ab_clip`")
+    ax_c.set_ylabel(r"$\Delta$ over Same-Weight ab_clip")
     ax_c.grid(axis="y", color=PALETTE["grid"], lw=0.65, alpha=0.65)
     ax_c.legend(loc="upper left", fontsize=7.9, frameon=True, facecolor="white", edgecolor="#E2E8F0")
 

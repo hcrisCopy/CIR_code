@@ -117,10 +117,15 @@ def main():
         if p_idx >= 2:
             ax.set_xlabel(r"Performance Change $\Delta$ vs. Full PPDS-CIR (Negative = Causal Drop)", fontsize=9.2)
 
-        # Compact insight callout
-        ax.text(0.02, 0.06, note, transform=ax.transAxes, fontsize=7.9, color=PALETTE["ink"],
-                va="bottom", ha="left",
-                bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#CBD5E1", alpha=0.92))
+        # Place callout in guaranteed empty corner (bottom-left on CIRR; top-left on FIQ/Shoes)
+        if p_idx == 0:
+            ax.text(0.02, 0.06, note, transform=ax.transAxes, fontsize=7.9, color=PALETTE["ink"],
+                    va="bottom", ha="left",
+                    bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#CBD5E1", alpha=0.94))
+        else:
+            ax.text(0.02, 0.95, note, transform=ax.transAxes, fontsize=7.9, color=PALETTE["ink"],
+                    va="top", ha="left",
+                    bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#CBD5E1", alpha=0.94))
 
     add_ribbon_header(
         fig, 0.04, 0.975, 0.915, 0.055,
