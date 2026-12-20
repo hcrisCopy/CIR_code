@@ -72,9 +72,11 @@ class MockClipOnlineTower(MockClipTextTower):
     def encode_images_online(self, pixel_values):
         b = pixel_values.shape[0]
         pooled = F.adaptive_avg_pool2d(pixel_values.float(), (4, 4)).flatten(1)
-        g = F.normalize(self.vis_proj(pooled), dim=-1)
+        v_raw = self.val_proj(pooled)
+        # Real CLIP [CLS] depends on final-layer v_proj via self-attention; mirror that coupling here.
+        g = F.normalize(self.vis_proj(pooled) + 0.1 * v_raw, dim=-1)
         p = g.unsqueeze(1).expand(b, CLIP_TOKENS, -1).contiguous()
-        v = F.normalize(self.val_proj(pooled), dim=-1).unsqueeze(1).expand(b, CLIP_TOKENS, -1).contiguous()
+        v = F.normalize(v_raw, dim=-1).unsqueeze(1).expand(b, CLIP_TOKENS, -1).contiguous()
         return g, p, v
 
 
@@ -103,14 +105,25 @@ def test_online_vision(device):
     hub_w = torch.linspace(0.95, 0.45, batch["ref_hub"]["z"].shape[-1], device=device)
     batch["ref_hub"]["weights"] = hub_w
     batch["tgt_hub"]["weights"] = hub_w
-    for variant in ("v22_base", "v22_ours", "v21_ours", "v4_ours"):
+    online_cases = [
+        ("v22_base", False, 1.0),
+        ("v22_ours", False, 1.0),
+        ("v21_ours", False, 1.0),
+        ("v4_ours", False, 1.0),
+        ("v4_plain", True, 0.0),
+        ("v4_no_dae_comp", False, 1.0),
+        ("v4_ours", True, 0.0),
+    ]
+    for variant, one_way, kl_w in online_cases:
         torch.manual_seed(42)
+        tag = f"{variant}{':1way' if one_way else ''}"
         model = CIRModelV21(
             MockClipOnlineTower().to(device), variant=variant, dropout=0.2,
             patch_drop=0.15, feat_noise=0.0, online_vision=True,
             unfreeze_vision_layers=8, unfreeze_text_layers=0, clip_dropout=0.0,
             tangent_edit=False, free_skips=(variant in ("v22_ours", "v4_ours")), mrc_weight=0.0,
-            gate_topk=(8 if variant in ("v22_ours", "v4_ours") else 0),
+            gate_topk=(8 if variant in ("v22_ours", "v4_ours", "v4_no_dae_comp") else 0),
+            kl_weight=kl_w, one_way_nce=one_way,
         ).to(device)
         groups = model.parameter_groups(text_lr=5e-6, head_lr=1e-4, weight_decay=2e-2, vision_lr=1e-5, llrd=0.9)
         names = {g["name"] for g in groups}
@@ -162,7 +175,8 @@ def test_online_vision(device):
             MockClipOnlineTower().to(device), variant=variant, dropout=0.2,
             patch_drop=0.15, feat_noise=0.0, online_vision=True, unfreeze_vision_layers=8,
             tangent_edit=False, free_skips=(variant in ("v22_ours", "v4_ours")), mrc_weight=0.0,
-            gate_topk=(8 if variant in ("v22_ours", "v4_ours") else 0),
+            gate_topk=(8 if variant in ("v22_ours", "v4_ours", "v4_no_dae_comp") else 0),
+            kl_weight=kl_w, one_way_nce=one_way,
         ).to(device)
         model2.load_exported_state(state)
         model2.eval()
@@ -185,8 +199,8 @@ def test_online_vision(device):
                 ref_zca=batch["ref_dino_zca"].float(), gal_zca=batch["tgt_dino_zca"].float(),
             )
         diff = float((s1 - s2).abs().max().item())
-        assert diff < 1e-5, f"online {variant} reload drift {diff}"
-        print(f"[PASS] online={variant:12s} | loss={metrics['total']:.3f} gal_cos={metrics['gal_cos']:.3f} "
+        assert diff < 1e-5, f"online {tag} reload drift {diff}"
+        print(f"[PASS] online={tag:20s} | loss={metrics['total']:.3f} gal_cos={metrics['gal_cos']:.3f} "
               f"unused=0 reload_err={diff:.2e}")
 
 

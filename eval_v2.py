@@ -409,6 +409,7 @@ def build_v2_model(clip, variant, meta):
             norm_proto_pool=meta.get("norm_proto_pool", False),
             edit_alpha=meta.get("edit_alpha", None),
             edit_rank=meta.get("edit_rank", 8),
+            one_way_nce=meta.get("one_way_nce", False),
         )
     if variant in VARIANT_CONFIG:
         return CIRModelV2(

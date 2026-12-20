@@ -124,6 +124,8 @@ def parse_args():
                         help="Cosine margin for 12-slot decorrelation regularizer.")
     parser.add_argument("--no-add-erase", action="store_true",
                         help="Disable Add-and-Erase signed gates even on v3_* variants (ablation switch).")
+    parser.add_argument("--one-way-nce", action="store_true",
+                        help="Use standard one-way q->targets InfoNCE without bidirectional [targets|refs] hard negatives (ablation switch).")
     parser.add_argument("--norm-proto-pool", action="store_true",
                         help="L2-normalize pooled 12-slot prototype before residual skip so slot decorrelation never shrinks edit norm.")
     parser.add_argument("--phi-weight", type=float, default=0.2,
@@ -357,7 +359,8 @@ def reduce_epoch_metrics(sums, count, device):
 def resolve_v3_hparams(args):
     """Resolve auto (-1) V3/V4 hyperparameters deterministically from variant & explicit CLI flags."""
     raw = ALL_VARIANTS[args.variant]
-    add_erase = False if args.no_add_erase else bool(raw.get("add_erase", False))
+    plain_composer = bool(raw.get("plain_composer", False))
+    add_erase = False if (args.no_add_erase or plain_composer) else bool(raw.get("add_erase", False))
     if args.twin_anneal_k < 0.0:
         if raw.get("zca_ssl", False):
             twin_anneal_k = 1.0
@@ -367,7 +370,9 @@ def resolve_v3_hparams(args):
             twin_anneal_k = 0.0
     else:
         twin_anneal_k = float(args.twin_anneal_k)
-    if args.slot_ortho_weight < 0.0:
+    if plain_composer:
+        slot_ortho_weight = 0.0
+    elif args.slot_ortho_weight < 0.0:
         slot_ortho_weight = 0.05 if (args.variant.startswith(("v3_", "v4_")) and add_erase) else 0.0
     else:
         slot_ortho_weight = float(args.slot_ortho_weight)
@@ -411,6 +416,7 @@ def build_meta(args, epoch, best_score):
         "norm_proto_pool": v3_hp["norm_proto_pool"],
         "edit_alpha": v3_hp["edit_alpha"],
         "edit_rank": v3_hp["edit_rank"],
+        "one_way_nce": bool(args.one_way_nce),
         "zca_eps": float(args.zca_eps),
         "ssl_field": str(args.ssl_field),
         "use_dict": not bool(args.no_dict),
@@ -604,6 +610,7 @@ def main():
                     f"gtopk={args.gate_topk} add_erase={int(v3_hp['add_erase'])} "
                     f"anneal_k={v3_hp['twin_anneal_k']:g} edit_a={v3_hp['edit_alpha']:g}(r={v3_hp['edit_rank']}) "
                     f"ortho={v3_hp['slot_ortho_weight']:g} npool={int(v3_hp['norm_proto_pool'])} "
+                    f"one_way={int(args.one_way_nce)} kl={args.kl_weight:g} "
                     f"wrf={args.wrf_rho:g} ema={args.ema_decay:g} | "
                     f"params: text={n_text/1e6:.1f}M ({txt_tag}) {vis_info} head={n_head/1e6:.2f}M | {train_dir}",
                     flush=True,
