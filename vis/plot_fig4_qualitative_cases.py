@@ -1,4 +1,4 @@
-"""Fig. 4: Qualitative Cases with Exact U/V/S Shared-Weight Interval & Symmetric Counterexamples.
+r"""Fig. 4: Qualitative Cases with Exact U/V/S Shared-Weight Interval & Symmetric Counterexamples.
 
 Uses the exact two-endpoint convex-combination identity:
     U_j = C_j + gamma * P_j,    V_j = C_j + alpha * E_j,    S_j = (1 - p_j) * U_j + p_j * V_j
@@ -42,6 +42,10 @@ def parse_args():
     p.add_argument("--from-meta", action="store_true", help="Kept for CLI parity with generate_all.py.")
     p.add_argument("--clean", action="store_true", help="Kept for CLI parity with generate_all.py.")
     return p.parse_args()
+
+
+def fmt_signed2(v):
+    return "0.00" if abs(v) < 0.005 else f"{v:+.2f}"
 
 
 def square_thumb(img_path, size=300):
@@ -211,7 +215,7 @@ def main():
         from_legacy_case(
             legacy[0],
             row_tag="CIRR · Direction Win (Equal p)",
-            role_lbl=r"Equal $p$: $\Delta V=+0.023$ drives $\Delta S=+0.010$",
+            role_lbl=r"Equal $p$: $\Delta V=+0.023$ drives $\Delta S=+0.009$",
             fp_title="Base C Top-1 (Wrong)",
             tg_title="True Target (Rescued #1)",
         ),
@@ -306,7 +310,7 @@ def main():
         draw_img_card(
             ax_fp, square_thumb(c["comp_path"]),
             c["fp_title"], PALETTE["rose_main"],
-            rf"$p={fp['p']:.2f},\; P={fp['P']:+.2f},\; E={fp['E']:+.2f}$",
+            rf"$p={fp['p']:.2f},\; P={fmt_signed2(fp['P'])},\; E={fmt_signed2(fp['E'])}$",
         )
 
         ax_tg = fig.add_subplot(gs[r_idx, 3])
@@ -314,7 +318,7 @@ def main():
         draw_img_card(
             ax_tg, square_thumb(c["tgt_path"]),
             c["tg_title"], PALETTE["sage_main"] if not is_fail else PALETTE["amber_main"],
-            rf"$p={tg['p']:.2f},\; P={tg['P']:+.2f},\; E={tg['E']:+.2f}$",
+            rf"$p={tg['p']:.2f},\; P={fmt_signed2(tg['P'])},\; E={fmt_signed2(tg['E'])}$",
         )
 
         ax_bar = fig.add_subplot(gs[r_idx, 5])
