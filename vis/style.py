@@ -1,9 +1,10 @@
 """Unified publication figure style for PPDS-CIR visualizations.
 
-Combines the repository's minimalist publication house style (clean spines,
-frameless legends, high-contrast semantic colors, print-safe hatching, 300 DPI)
-with the soft pastel narrative ribbon aesthetic from recent top-venue retrieval
-papers (SPARC, SAVERA, PRAM).
+Follows a refined Shen-Fei (SPARC / SAVERA) Morandi-academic visual system:
+  - Classic academic serif typography (STIX / DejaVu Serif / Times) with STIX math.
+  - Low-saturation harmonious Morandi palette with translucent glass fills and crisp borders.
+  - Minimalist frameless legends, clean top/right spines removed, subtle horizontal gridlines,
+    and soft pastel rounded container ribbons without heavy borders.
 """
 
 from pathlib import Path
@@ -15,71 +16,95 @@ from matplotlib.patches import FancyBboxPatch
 
 
 PALETTE = {
-    # Core semantic colors (scientific-figure-making + SPARC/SAVERA harmony)
-    "blue_main": "#1D4E89",
-    "blue_mid": "#3B75AF",
-    "blue_soft": "#DCE9F7",
-    "amber_main": "#C97A2B",
-    "amber_soft": "#F7E6CE",
-    "coral_main": "#C24D47",
-    "coral_soft": "#F7DCD9",
-    "teal_main": "#3F8C82",
-    "teal_soft": "#D9EFEA",
-    "plum_main": "#7B5EA7",
-    "plum_soft": "#EBE3F5",
-    "green_main": "#3B8C52",
-    "green_soft": "#DCEFE1",
-    "ink": "#1F2937",
-    "slate": "#5B6573",
-    "grid": "#D8DEE6",
-    "neutral": "#C9CED6",
-    "bg_tint": "#FAFBFD",
+    # Primary Morandi-academic tones (inspired by SPARC Fig. 2 & SAVERA Fig. 5)
+    "blue_main": "#4778A8",
+    "blue_mid": "#6897C4",
+    "blue_soft": "#E4EFF9",
+    "teal_main": "#468F94",
+    "teal_soft": "#DDF0F0",
+    "rose_main": "#B8667E",
+    "rose_soft": "#F6E1E7",
+    "coral_main": "#C26D53",
+    "coral_soft": "#F8E6DF",
+    "amber_main": "#C48E44",
+    "amber_soft": "#FBF0DA",
+    "plum_main": "#836FA9",
+    "plum_soft": "#EFEAF8",
+    "sage_main": "#538F6E",
+    "sage_soft": "#DFF0E6",
+    # Neutrals
+    "ink": "#222B38",
+    "slate": "#5B6777",
+    "muted": "#8B97A7",
+    "grid": "#E7ECF2",
+    "line": "#CBD5E1",
+    "card_bg": "#FAFBFD",
 }
 
 
-def apply_style(base_font=11.5):
-    """Apply consistent publication-grade matplotlib rcParams."""
+def apply_style(base_font=11.0):
+    """Apply consistent publication-grade serif matplotlib rcParams."""
     plt.rcParams.update({
-        "font.family": "sans-serif",
-        "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica", "sans-serif"],
+        "font.family": "serif",
+        "font.serif": ["STIXGeneral", "DejaVu Serif", "Times New Roman", "Georgia", "serif"],
+        "mathtext.fontset": "stix",
         "font.size": base_font,
-        "axes.titlesize": base_font + 1.2,
+        "axes.titlesize": base_font + 1.0,
         "axes.titleweight": "bold",
         "axes.labelsize": base_font,
         "axes.labelcolor": PALETTE["ink"],
-        "axes.edgecolor": "#475569",
-        "axes.linewidth": 1.35,
+        "axes.edgecolor": "#4B5563",
+        "axes.linewidth": 1.15,
         "axes.spines.top": False,
         "axes.spines.right": False,
         "xtick.color": PALETTE["ink"],
         "ytick.color": PALETTE["ink"],
         "xtick.labelsize": base_font - 1.0,
         "ytick.labelsize": base_font - 1.0,
+        "xtick.major.width": 1.0,
+        "ytick.major.width": 1.0,
+        "xtick.major.size": 3.5,
+        "ytick.major.size": 3.5,
         "legend.frameon": False,
-        "legend.fontsize": base_font - 1.2,
+        "legend.fontsize": base_font - 1.0,
         "figure.facecolor": "white",
         "axes.facecolor": "white",
         "savefig.facecolor": "white",
         "svg.fonttype": "none",
         "pdf.fonttype": 42,
         "ps.fonttype": 42,
-        "mathtext.fontset": "dejavusans",
     })
 
 
-def add_ribbon_header(fig, x0, x1, y, height, title, fill_color, text_color=None, border_color=None, fontsize=11.5):
-    """Draw a rounded pastel narrative ribbon header across one or more figure columns."""
+def add_section_card(fig, x0, y0, width, height, fill_color, edge_color, lw=1.0, radius=0.016):
+    """Draw a soft SPARC-style outer rounded container card behind a panel group."""
+    patch = FancyBboxPatch(
+        (x0, y0), width, height,
+        boxstyle=f"round,pad=0.004,rounding_size={radius}",
+        transform=fig.transFigure,
+        facecolor=fill_color,
+        edgecolor=edge_color,
+        linewidth=lw,
+        zorder=0,
+    )
+    fig.patches.append(patch)
+    return patch
+
+
+def add_ribbon_header(fig, x0, x1, y, height, title, fill_color, text_color=None,
+                      border_color=None, fontsize=11.2):
+    """Draw a refined, low-contrast pastel pill ribbon header (SPARC Fig. 2 style)."""
     if text_color is None:
         text_color = PALETTE["ink"]
     if border_color is None:
-        border_color = "#CBD5E1"
+        border_color = fill_color
     patch = FancyBboxPatch(
         (x0, y), x1 - x0, height,
-        boxstyle="round,pad=0.004,rounding_size=0.012",
+        boxstyle="round,pad=0.003,rounding_size=0.014",
         transform=fig.transFigure,
         facecolor=fill_color,
         edgecolor=border_color,
-        linewidth=1.1,
+        linewidth=0.85,
         zorder=10,
     )
     fig.patches.append(patch)
@@ -92,7 +117,7 @@ def add_ribbon_header(fig, x0, x1, y, height, title, fill_color, text_color=None
 
 
 def save_figure(fig, out_stem, dpi=300):
-    """Save both PNG and vector PDF cleanly, creating parent directories."""
+    """Save both crisp 300 DPI PNG and vector PDF cleanly."""
     stem = Path(out_stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
     paths = []

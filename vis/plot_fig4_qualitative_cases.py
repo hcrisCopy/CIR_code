@@ -1,14 +1,12 @@
 """Fig. 4: Real Qualitative Retrieval Cases with Quantitative Dual-Channel Score Telemetry.
 
-Loads trained V4.1 PPDS-CIR checkpoints on CIRR, FashionIQ (--no-dict), and Shoes to mine
-genuine cases where Pure CLIP (`ab_clip`) fails (Rank > 1) and PPDS-CIR rescues the true
-target to Rank #1, specifically illustrating:
-  - Row 1 (CIRR): Near-regime unedited twin suppression via pi * S_E^{B(T)}.
-  - Row 2 (FashionIQ): Far-regime fine-grained visual identity anchoring via (1-pi) * S_P^{ZCA}.
-  - Row 3 (Shoes): Fine-grained dual-channel synergy rescue.
+Refined Morandi-academic publication layout:
+  - Crisp thumbnails with subtle refined borders (zero heavy boxy frames).
+  - Editorial quote callouts with thin left accent bar + pill rescue badge.
+  - Borderless Morandi horizontal margin decomposition bars with clean zero axis.
 
-Run from CIR_code/ (requires GPU & dataset images):
-  python vis/plot_fig4_qualitative_cases.py --clean
+Run from CIR_code/:
+  python vis/plot_fig4_qualitative_cases.py --from-meta
 """
 
 import argparse
@@ -22,7 +20,7 @@ from PIL import Image, ImageOps
 import torch
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
-from matplotlib.patches import FancyBboxPatch
+from matplotlib.patches import FancyBboxPatch, Rectangle
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -35,7 +33,7 @@ from data_v2 import V2SplitStore
 from eval_v2 import compute_train_qb_biases, encode_unique_gallery, load_v2_checkpoint
 from probe_dual_regime_unified import encode_queries_pack
 from probe_pi1_causal_audit import compute_decomposed_subspace_terms
-from style import PALETTE, add_ribbon_header, apply_style, save_figure
+from style import PALETTE, add_ribbon_header, add_section_card, apply_style, save_figure
 
 
 def parse_args():
@@ -54,7 +52,7 @@ def parse_args():
     return p.parse_args()
 
 
-def square_thumb(img_path, size=280):
+def square_thumb(img_path, size=300):
     """Load an image and pad cleanly onto a square white canvas preserving aspect ratio."""
     with Image.open(img_path) as im:
         im = im.convert("RGB")
@@ -123,12 +121,8 @@ def mine_best_case(ds, run, mode, args, device):
         full_mat = c_mat + zca_term + edit_term
 
         mask_ref = (ds != "fashioniq")
-        if mask_ref:
-            c_eval = c_mat.masked_fill(self_m, -1e9)
-            f_eval = full_mat.masked_fill(self_m, -1e9)
-        else:
-            c_eval = c_mat
-            f_eval = full_mat
+        c_eval = c_mat.masked_fill(self_m, -1e9) if mask_ref else c_mat
+        f_eval = full_mat.masked_fill(self_m, -1e9) if mask_ref else full_mat
 
         top_c = torch.argmax(c_eval, dim=-1).cpu().numpy()
         top_f = torch.argmax(f_eval, dim=-1).cpu().numpy()
@@ -150,11 +144,9 @@ def mine_best_case(ds, run, mode, args, device):
             fp_j = int(top_c[loc_i])
             if int(top_f[loc_i]) != tgt_j or fp_j == tgt_j:
                 continue
-            # Prefer concise, readable modification text
             cap_text = q.caption.strip()
             if len(cap_text) > 95 or len(cap_text) < 12:
                 continue
-            # Compute CLIP rank of target
             clip_rank = int((c_cpu[loc_i] > c_cpu[loc_i, tgt_j]).sum()) + 1
             if clip_rank < 2 or clip_rank > 15:
                 continue
@@ -165,18 +157,15 @@ def mine_best_case(ds, run, mode, args, device):
             pi_tgt = float(prox_cpu[loc_i, tgt_j])
 
             if mode == "cirr_twin":
-                # Want a CIRR subset twin or high-proximity FP suppressed by near-regime B(T)
                 in_sub = (names[fp_j] in q.group)
                 if not in_sub or pi_fp < 0.45 or d_edit <= 0.015:
                     continue
                 score = d_edit * 12.0 + pi_fp * 1.5 + (0.3 if clip_rank >= 3 else 0.0)
             elif mode == "fiq_identity":
-                # Want far/mid-regime FP rescued strongly by ZCA-SSL identity anchoring
                 if d_zca <= 0.012 or pi_fp > 0.65:
                     continue
                 score = d_zca * 15.0 + (1.0 - pi_tgt) * 1.2 + (0.4 if clip_rank >= 3 else 0.0)
             else:
-                # Shoes: strong combined dual-channel rescue
                 if (d_zca + d_edit) <= 0.015 or d_zca <= 0.005:
                     continue
                 score = (d_zca + d_edit) * 12.0 + d_zca * 6.0 + (0.4 if clip_rank >= 3 else 0.0)
@@ -229,17 +218,18 @@ def draw_img_card(ax, img_arr, title, border_color, subtitle):
     for sp in ax.spines.values():
         sp.set_visible(True)
         sp.set_edgecolor(border_color)
-        sp.set_linewidth(2.6)
-    ax.set_title(title, fontsize=9.2, fontweight="bold", color=border_color, pad=4)
-    ax.set_xlabel(subtitle, fontsize=8.0, color=PALETTE["ink"], labelpad=4)
+        sp.set_linewidth(1.85)
+    ax.set_title(title, fontsize=9.5, fontweight="bold", color=border_color, pad=5)
+    ax.set_xlabel(subtitle, fontsize=8.4, color=PALETTE["slate"], labelpad=5)
 
 
 def draw_delta_bars(ax, case, role_label):
-    """Draw clean horizontal score comparison bars between CLIP FP and Rescued Target."""
+    """Draw refined Morandi glass-style horizontal margin bars (zero heavy black outlines)."""
+    ax.set_facecolor("white")
     metrics = [
-        r"CLIP $C(q,j)$",
-        r"Far $(1-\pi)\gamma S_P$",
-        r"Near $\pi\alpha_E S_E$",
+        r"DAE $C(q,j)$",
+        r"WVER $(1-\pi)\gamma S_P$",
+        r"SPUV $\pi\alpha_E S_E$",
         r"Net $\Delta_{\mathrm{PPDS}}$",
     ]
     fp, tg = case["fp"], case["tgt"]
@@ -250,47 +240,47 @@ def draw_delta_bars(ax, case, role_label):
         (tg["term_P"] + tg["term_E"]) - (fp["term_P"] + fp["term_E"]),
     ]
     y = np.arange(len(metrics))[::-1]
-    colors = [
-        PALETTE["coral_main"] if diffs[0] < 0 else PALETTE["slate"],
-        PALETTE["blue_main"],
-        PALETTE["amber_main"],
-        PALETTE["green_main"],
-    ]
-    ax.axvline(0.0, color=PALETTE["ink"], lw=1.1)
-    ax.barh(y, diffs, height=0.56, color=colors, alpha=0.88, edgecolor=PALETTE["ink"], lw=0.8)
-    lim = max(abs(d) for d in diffs) * 1.48 + 0.005
+    fills = [PALETTE["rose_soft"], PALETTE["blue_soft"], PALETTE["amber_soft"], PALETTE["sage_soft"]]
+    edges = [PALETTE["rose_main"], PALETTE["blue_main"], PALETTE["amber_main"], PALETTE["sage_main"]]
+
+    ax.axvline(0.0, color="#64748B", lw=1.05, zorder=2)
+    ax.barh(y, diffs, height=0.54, color=fills, edgecolor=edges, lw=1.45, zorder=3)
+    lim = max(abs(d) for d in diffs) * 1.50 + 0.005
     ax.set_xlim(-lim, lim)
     ax.set_yticks(y)
-    ax.set_yticklabels(metrics, fontsize=8.0, fontweight="bold")
-    ax.set_title(role_label, fontsize=8.8, fontweight="bold", color=PALETTE["ink"], pad=4)
-    ax.grid(axis="x", color=PALETTE["grid"], lw=0.6, alpha=0.6)
-    for yi, dv in zip(y, diffs):
+    ax.set_yticklabels(metrics, fontsize=8.4, fontweight="bold")
+    ax.set_title(role_label, fontsize=9.2, fontweight="bold", color=PALETTE["ink"], pad=5)
+    ax.grid(axis="x", color=PALETTE["grid"], lw=0.7)
+    for yi, dv, col in zip(y, diffs, edges):
         ha = "left" if dv >= 0 else "right"
-        off = lim * 0.04 if dv >= 0 else -lim * 0.04
-        ax.text(dv + off, yi, f"{dv:+.3f}", va="center", ha=ha, fontsize=7.8, fontweight="bold", color=PALETTE["ink"])
-    ax.set_xlabel(r"Target $-$ CLIP-FP Score Margin", fontsize=7.8)
+        off = lim * 0.045 if dv >= 0 else -lim * 0.045
+        ax.text(dv + off, yi, f"{dv:+.3f}", va="center", ha=ha, fontsize=8.3, fontweight="bold", color=col)
+    ax.set_xlabel(r"Target $-$ DAE-FP Score Margin", fontsize=8.2)
 
 
 def main():
     args = parse_args()
-    apply_style(base_font=9.5)
+    apply_style(base_font=9.8)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     specs = [
         ("cirr", "cirr-v41-ours", "cirr_twin",
          "CIRR · Near-Regime Twin Suppression",
-         r"$\pi\alpha_E S_E^{B(T)}$ penalizes unedited twin"),
+         r"SPUV $\pi\alpha_E S_E^{B(T)}$ penalizes unedited twin"),
         ("fashioniq", "fiq-v41-ours-nodict", "fiq_identity",
          "FashionIQ · Far-Regime Identity Anchoring",
-         r"$(1-\pi)\gamma(T) S_P^{\mathrm{ZCA}}$ prevents visual drift"),
+         r"WVER $(1-\pi)\gamma S_P^{\mathrm{ZCA}}$ prevents visual drift"),
         ("shoes", "shoes-v41-ours", "shoes_synergy",
          "Shoes · Dual-Channel Fine-Grained Synergy",
-         r"Joint identity anchoring + edit verification"),
+         r"Joint WVER anchoring + SPUV edit verification"),
     ]
 
     meta_path = args.output_dir / "fig4_cases_meta.json"
     if args.from_meta and meta_path.is_file():
         cases = json.loads(meta_path.read_text(encoding="utf-8"))
+        for c, (_, _, _, row_tag, role_lbl) in zip(cases, specs):
+            c["row_tag"] = row_tag
+            c["role_lbl"] = role_lbl
         print(f"[FROM-META] Loaded {len(cases)} cached cases from {meta_path}", flush=True)
     else:
         cases = []
@@ -299,79 +289,88 @@ def main():
             c["row_tag"] = row_tag
             c["role_lbl"] = role_lbl
             cases.append(c)
-            print(f"[MINED] {ds}: clip_rank={c['clip_rank']} -> 1 | cap={c['caption']!r} | "
-                  f"dP={c['tgt']['term_P']-c['fp']['term_P']:+.4f} dE={c['tgt']['term_E']-c['fp']['term_E']:+.4f}", flush=True)
-
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        meta_path.write_text(
-            json.dumps(cases, indent=2, ensure_ascii=False), encoding="utf-8",
-        )
+        meta_path.write_text(json.dumps(cases, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    fig = plt.figure(figsize=(16.0, 10.6))
-    # Explicit spacer column between Col 3 (Target image) and Col 4 (Margin bars) so y-tick labels never touch images
-    gs = gridspec.GridSpec(3, 6, width_ratios=[1.0, 0.90, 1.0, 1.0, 0.28, 1.26],
-                           hspace=0.44, wspace=0.16,
-                           left=0.025, right=0.985, top=0.90, bottom=0.05)
+    fig = plt.figure(figsize=(16.0, 10.4))
+    # Subtle soft row container cards
+    row_cards = [
+        (0.015, 0.635, 0.970, 0.285, "#FFFDFA", "#ECD9BC"),
+        (0.015, 0.328, 0.970, 0.285, "#FAFCFF", "#C9DDF2"),
+        (0.015, 0.020, 0.970, 0.285, "#F9FDFC", "#C2E2E0"),
+    ]
+    for x0, y0, rw, rh, fc, ec in row_cards:
+        add_section_card(fig, x0, y0, rw, rh, fc, ec, lw=0.85, radius=0.012)
+
+    gs = gridspec.GridSpec(3, 6, width_ratios=[1.0, 0.92, 1.0, 1.0, 0.30, 1.24],
+                           hspace=0.45, wspace=0.14,
+                           left=0.030, right=0.972, top=0.892, bottom=0.058)
+
+    accents = [
+        (PALETTE["amber_main"], PALETTE["amber_soft"]),
+        (PALETTE["blue_main"], PALETTE["blue_soft"]),
+        (PALETTE["teal_main"], PALETTE["teal_soft"]),
+    ]
 
     for r_idx, c in enumerate(cases):
-        # Col 0: Reference image
+        ac_col, ac_soft = accents[r_idx]
+
         ax_ref = fig.add_subplot(gs[r_idx, 0])
         draw_img_card(
             ax_ref, square_thumb(c["ref_path"]),
-            f"Reference ({c['dataset'].upper()})",
+            f"Reference  ({c['dataset'].upper()})",
             PALETTE["slate"],
             rf"$\gamma(T) = {c['gamma']:.3f}$",
         )
 
-        # Col 1: Modification instruction card
+        # Editorial quote card with crisp left vertical accent bar (no thick box outline)
         ax_txt = fig.add_subplot(gs[r_idx, 1])
         ax_txt.axis("off")
-        wrapped = "\n".join(textwrap.wrap(f'"{c["caption"]}"', width=20))
-        box = FancyBboxPatch(
-            (0.03, 0.14), 0.94, 0.72,
-            boxstyle="round,pad=0.04,rounding_size=0.08",
+        wrapped = "\n".join(textwrap.wrap(f'“{c["caption"]}”', width=20))
+        ax_txt.add_patch(FancyBboxPatch(
+            (0.04, 0.14), 0.92, 0.72,
+            boxstyle="round,pad=0.02,rounding_size=0.06",
             transform=ax_txt.transAxes,
-            facecolor=PALETTE["amber_soft"] if r_idx == 0 else (PALETTE["blue_soft"] if r_idx == 1 else PALETTE["teal_soft"]),
-            edgecolor=PALETTE["amber_main"] if r_idx == 0 else (PALETTE["blue_mid"] if r_idx == 1 else PALETTE["teal_main"]),
-            linewidth=1.3,
-        )
-        ax_txt.add_patch(box)
-        ax_txt.text(0.5, 0.79, c["row_tag"].split(" · ")[1], transform=ax_txt.transAxes,
-                    ha="center", va="top", fontsize=8.3, fontweight="bold", color=PALETTE["ink"])
-        ax_txt.text(0.5, 0.48, wrapped, transform=ax_txt.transAxes,
-                    ha="center", va="center", fontsize=8.8, style="italic", color=PALETTE["ink"])
-        ax_txt.text(0.5, 0.21, f"CLIP Rank #{c['clip_rank']}  →  PPDS #1",
-                    transform=ax_txt.transAxes, ha="center", va="bottom",
-                    fontsize=8.3, fontweight="bold", color=PALETTE["green_main"])
+            facecolor="white", edgecolor="#E2E8F0", linewidth=0.9,
+        ))
+        ax_txt.add_patch(Rectangle(
+            (0.04, 0.14), 0.035, 0.72, transform=ax_txt.transAxes,
+            facecolor=ac_col, edgecolor="none", zorder=3,
+        ))
+        ax_txt.text(0.53, 0.78, c["row_tag"].split(" · ")[1], transform=ax_txt.transAxes,
+                    ha="center", va="top", fontsize=8.4, fontweight="bold", color=ac_col)
+        ax_txt.text(0.53, 0.50, wrapped, transform=ax_txt.transAxes,
+                    ha="center", va="center", fontsize=9.1, style="italic", color=PALETTE["ink"])
+        ax_txt.text(0.53, 0.22, f"DAE Rank #{c['clip_rank']}  →  PPDS #1",
+                    transform=ax_txt.transAxes, ha="center", va="center",
+                    fontsize=8.3, fontweight="bold", color=PALETTE["sage_main"],
+                    bbox=dict(boxstyle="round,pad=0.22", fc=PALETTE["sage_soft"], ec="none"))
 
-        # Col 2: Pure CLIP Top-1 (False Positive)
         ax_fp = fig.add_subplot(gs[r_idx, 2])
         fp = c["fp"]
         draw_img_card(
             ax_fp, square_thumb(c["fp_path"]),
-            "Pure CLIP Top-1 (Wrong)",
-            PALETTE["coral_main"],
+            "Pure DAE Top-1  (Wrong)",
+            PALETTE["rose_main"],
             rf"$\pi={fp['pi']:.2f},\; S_P={fp['S_P_raw']:.2f},\; S_E={fp['S_E_raw']:+.2f}$",
         )
 
-        # Col 3: PPDS-CIR Top-1 (True Target)
         ax_tg = fig.add_subplot(gs[r_idx, 3])
         tg = c["tgt"]
         draw_img_card(
             ax_tg, square_thumb(c["tgt_path"]),
-            "PPDS-CIR Top-1 (True Target)",
-            PALETTE["green_main"],
+            "PPDS-CIR Top-1  (True Target)",
+            PALETTE["sage_main"],
             rf"$\pi={tg['pi']:.2f},\; S_P={tg['S_P_raw']:.2f},\; S_E={tg['S_E_raw']:+.2f}$",
         )
 
-        # Col 5: Quantitative margin bar chart (after spacer col 4)
         ax_bar = fig.add_subplot(gs[r_idx, 5])
         draw_delta_bars(ax_bar, c, c["role_lbl"])
 
     add_ribbon_header(
-        fig, 0.03, 0.985, 0.94, 0.042,
-        "Real Qualitative Rescue Cases with Exact Dual-Channel Score Decomposition (V4.1 PPDS-CIR vs. Pure CLIP)",
-        PALETTE["blue_soft"], PALETTE["ink"], PALETTE["blue_main"], fontsize=11.0,
+        fig, 0.025, 0.975, 0.938, 0.044,
+        "Qualitative Rescue Cases with Quantitative Dual-Channel Margin Decomposition  (PPDS-CIR vs. Pure DAE)",
+        PALETTE["blue_soft"], PALETTE["ink"], "#B6D2EC", fontsize=11.2,
     )
 
     out_paths = save_figure(fig, args.output_dir / "fig4_qualitative_cases", dpi=300)
