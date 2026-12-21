@@ -52,7 +52,6 @@ from data_v2 import V2SplitStore
 from eval_v2 import active_protocols, encode_unique_gallery, load_v2_checkpoint
 from probe_v41_rigorous_audit import (
     apply_qb_bank_to_gallery,
-    cluster_id_for_query,
     compute_edit_matrix,
     encode_qb_bank_once,
     encode_queries_full_pack,
@@ -62,6 +61,13 @@ from probe_v41_rigorous_audit import (
     rank_pack_exact,
 )
 from runtime import write_json
+
+
+def cluster_id_for_query(dataset, q):
+    """Canonical cluster key: CIRR image-group tuple, or reference image ID on FIQ / Shoes."""
+    if dataset == "cirr":
+        return tuple(sorted(q.group))
+    return q.reference
 
 
 def parse_args():
@@ -91,10 +97,10 @@ def compute_paired_ci_fixed(dataset, queries, ranks_a, ranks_b, n_boot=2000, see
     keys = [q.key for q in queries]
     gr_a = np.array([ranks_a[k][0] for k in keys], dtype=np.int32)
     gr_b = np.array([ranks_b[k][0] for k in keys], dtype=np.int32)
-    sr_a = np.array([ranks_a[k][1] for k in keys], dtype=np.int32)
-    sr_b = np.array([ranks_b[k][1] for k in keys], dtype=np.int32)
 
     if dataset == "cirr":
+        sr_a = np.array([ranks_a[k][1] for k in keys], dtype=np.int32)
+        sr_b = np.array([ranks_b[k][1] for k in keys], dtype=np.int32)
         specs = [("R@1", gr_a <= 1, gr_b <= 1), ("R@5", gr_a <= 5, gr_b <= 5), ("Rs@1", sr_a <= 1, sr_b <= 1)]
     elif dataset == "shoes":
         specs = [("R@1", gr_a <= 1, gr_b <= 1), ("R@10", gr_a <= 10, gr_b <= 10), ("R@50", gr_a <= 50, gr_b <= 50)]
