@@ -131,7 +131,7 @@ def main():
                label=r"Far-Regime WVER & Partition Controls (ZCA-SSL & $1-\pi \leftrightarrow \pi$)"),
         Line2D([0], [0], color="#94A3B8", lw=2.0, marker="o", markersize=8.0,
                markerfacecolor="#F1F5F9", markeredgecolor="#94A3B8", markeredgewidth=1.5,
-               label="Non-Dominant Regime Shift ($\geq 0$)"),
+               label=r"Non-Dominant Regime Shift ($\geq 0$)"),
     ]
     fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.56, 0.885),
                ncol=3, fontsize=8.8, frameon=False, columnspacing=1.5)

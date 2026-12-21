@@ -81,13 +81,9 @@ def main():
         get_m("shoes", "shoes-v41-ours", "best_qb", "shoes", "mean(R@1,R@10,R@50)"),
     ]
 
-    fig = plt.figure(figsize=(16.0, 5.45))
-    add_section_card(fig, 0.014, 0.025, 0.345, 0.945, "#FAFCFF", "#C9DDF2", lw=0.9)
-    add_section_card(fig, 0.372, 0.025, 0.305, 0.945, "#FFFDFA", "#ECD9BC", lw=0.9)
-    add_section_card(fig, 0.690, 0.025, 0.296, 0.945, "#F9FDFC", "#C2E2E0", lw=0.9)
-
-    gs = gridspec.GridSpec(1, 3, width_ratios=[1.22, 1.04, 1.02], wspace=0.29,
-                           left=0.056, right=0.975, top=0.77, bottom=0.145)
+    fig = plt.figure(figsize=(16.2, 5.45))
+    gs = gridspec.GridSpec(1, 3, width_ratios=[1.22, 1.04, 1.02], wspace=0.34,
+                           left=0.058, right=0.975, top=0.77, bottom=0.145)
 
     # ---------------- Panel A: Full-System Lift over Plain CLIP-H (Alpha-graded bars) ----------------
     ax_a = fig.add_subplot(gs[0, 0])
@@ -187,15 +183,26 @@ def main():
     ax_c.legend(loc="upper center", bbox_to_anchor=(0.50, 1.15), ncol=2,
                 fontsize=8.1, handlelength=1.2, columnspacing=0.9, frameon=False)
 
-    add_ribbon_header(fig, 0.024, 0.349, 0.892, 0.062,
+    pa = ax_a.get_position()
+    pb = ax_b.get_position()
+    pc = ax_c.get_position()
+    c_a = (0.012, pa.x1 + 0.012)
+    c_b = (pb.x0 - 0.048, pb.x1 + 0.012)
+    c_c = (pc.x0 - 0.048, 0.988)
+
+    add_section_card(fig, c_a[0], 0.024, c_a[1] - c_a[0], 0.946, "#FAFCFF", "#C9DDF2", lw=0.9)
+    add_section_card(fig, c_b[0], 0.024, c_b[1] - c_b[0], 0.946, "#FFFDFA", "#ECD9BC", lw=0.9)
+    add_section_card(fig, c_c[0], 0.024, c_c[1] - c_c[0], 0.946, "#F9FDFC", "#C2E2E0", lw=0.9)
+
+    add_ribbon_header(fig, c_a[0] + 0.009, c_a[1] - 0.009, 0.892, 0.062,
                       "(A) Full-System Module Lift (vs. Plain CLIP-H)",
-                      PALETTE["blue_soft"], PALETTE["ink"], "#B6D2EC", fontsize=10.4)
-    add_ribbon_header(fig, 0.382, 0.667, 0.892, 0.062,
+                      PALETTE["blue_soft"], PALETTE["ink"], "#B6D2EC", fontsize=10.3)
+    add_ribbon_header(fig, c_b[0] + 0.009, c_b[1] - 0.009, 0.892, 0.062,
                       "(B) Target-Regime Surgical Lift (WVER + SPUV)",
-                      PALETTE["amber_soft"], PALETTE["ink"], "#E4C598", fontsize=10.4)
-    add_ribbon_header(fig, 0.700, 0.976, 0.892, 0.062,
+                      PALETTE["amber_soft"], PALETTE["ink"], "#E4C598", fontsize=10.3)
+    add_ribbon_header(fig, c_c[0] + 0.009, c_c[1] - 0.009, 0.892, 0.062,
                       "(C) Frozen SSL Backbone Agnosticity (4/4 Wins)",
-                      PALETTE["teal_soft"], PALETTE["ink"], "#A8D5D5", fontsize=10.4)
+                      PALETTE["teal_soft"], PALETTE["ink"], "#A8D5D5", fontsize=10.3)
 
     out_paths = save_figure(fig, args.output_dir / "fig3_sensitivity_and_backbones", dpi=300)
     print("Saved:", [str(p) for p in out_paths], flush=True)

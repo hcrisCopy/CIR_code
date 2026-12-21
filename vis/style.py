@@ -77,7 +77,7 @@ def apply_style(base_font=11.0):
 
 
 def add_section_card(fig, x0, y0, width, height, fill_color, edge_color, lw=1.0, radius=0.016):
-    """Draw a soft SPARC-style outer rounded container card behind a panel group."""
+    """Draw a soft SPARC-style outer rounded container card BEHIND all axes (zorder=-10)."""
     patch = FancyBboxPatch(
         (x0, y0), width, height,
         boxstyle=f"round,pad=0.004,rounding_size={radius}",
@@ -85,7 +85,7 @@ def add_section_card(fig, x0, y0, width, height, fill_color, edge_color, lw=1.0,
         facecolor=fill_color,
         edgecolor=edge_color,
         linewidth=lw,
-        zorder=0,
+        zorder=-10,
     )
     fig.patches.append(patch)
     return patch

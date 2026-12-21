@@ -284,14 +284,9 @@ def main():
         "shoes": load_json(args.audit_root / "shoes" / "shoes-v41-ours" / "audit.json"),
     }
 
-    fig = plt.figure(figsize=(16.2, 6.0))
-    # Subtle SPARC-style outer pastel containers behind each stage
-    add_section_card(fig, 0.014, 0.025, 0.305, 0.945, "#FFFDFA", "#ECD9BC", lw=0.9)
-    add_section_card(fig, 0.332, 0.025, 0.392, 0.945, "#FAFCFF", "#C9DDF2", lw=0.9)
-    add_section_card(fig, 0.737, 0.025, 0.252, 0.945, "#F9FDFC", "#C2E2E0", lw=0.9)
-
-    gs = gridspec.GridSpec(1, 3, width_ratios=[1.02, 1.32, 0.88], wspace=0.33,
-                           left=0.022, right=0.978, top=0.81, bottom=0.11)
+    fig = plt.figure(figsize=(16.6, 6.1))
+    gs = gridspec.GridSpec(1, 3, width_ratios=[0.96, 1.24, 0.86], wspace=0.42,
+                           left=0.025, right=0.972, top=0.805, bottom=0.11)
 
     ax_a = fig.add_subplot(gs[0, 0])
     gs_b = gridspec.GridSpecFromSubplotSpec(3, 1, subplot_spec=gs[0, 1], hspace=0.36)
@@ -305,15 +300,27 @@ def main():
     draw_panel_b_telemetry(axes_b, audits, fig)
     draw_panel_c_gate(ax_c, audits, args.runs_root)
 
-    add_ribbon_header(fig, 0.024, 0.309, 0.896, 0.062,
+    # Derive exact SPARC-style container cards from real axis bounding boxes (zero clipped labels!)
+    pa = ax_a.get_position()
+    pb = axes_b[0].get_position()
+    pc = ax_c.get_position()
+    c_a = (0.012, pa.x1 + 0.010)
+    c_b = (pb.x0 - 0.048, pb.x1 + 0.046)
+    c_c = (pc.x0 - 0.056, 0.988)
+
+    add_section_card(fig, c_a[0], 0.022, c_a[1] - c_a[0], 0.948, "#FFFDFA", "#ECD9BC", lw=0.9)
+    add_section_card(fig, c_b[0], 0.022, c_b[1] - c_b[0], 0.948, "#FAFCFF", "#C9DDF2", lw=0.9)
+    add_section_card(fig, c_c[0], 0.022, c_c[1] - c_c[0], 0.948, "#F9FDFC", "#C2E2E0", lw=0.9)
+
+    add_ribbon_header(fig, c_a[0] + 0.009, c_a[1] - 0.009, 0.896, 0.062,
                       "(A) Hyperspherical Regime Geometry",
-                      PALETTE["amber_soft"], PALETTE["ink"], "#E4C598", fontsize=11.0)
-    add_ribbon_header(fig, 0.342, 0.714, 0.896, 0.062,
+                      PALETTE["amber_soft"], PALETTE["ink"], "#E4C598", fontsize=10.8)
+    add_ribbon_header(fig, c_b[0] + 0.009, c_b[1] - 0.009, 0.896, 0.062,
                       "(B) Empirical Proximity Telemetry & Partition of Unity",
-                      PALETTE["blue_soft"], PALETTE["ink"], "#B6D2EC", fontsize=11.0)
-    add_ribbon_header(fig, 0.747, 0.979, 0.896, 0.062,
+                      PALETTE["blue_soft"], PALETTE["ink"], "#B6D2EC", fontsize=10.8)
+    add_ribbon_header(fig, c_c[0] + 0.009, c_c[1] - 0.009, 0.896, 0.062,
                       r"(C) Self-Calibrated Gate $\gamma(T)$",
-                      PALETTE["teal_soft"], PALETTE["ink"], "#A8D5D5", fontsize=11.0)
+                      PALETTE["teal_soft"], PALETTE["ink"], "#A8D5D5", fontsize=10.8)
 
     out_paths = save_figure(fig, args.output_dir / "fig1_spherical_regimes", dpi=300)
     print("Saved:", [str(p) for p in out_paths], flush=True)
