@@ -72,11 +72,15 @@ def main():
         get_m("shoes", "shoes-v41-ours", "best_qb", "shoes", "mean(R@1,R@10,R@50)"),
     ]
 
-    # Official rigorous audit files (seed 42 for exact tertile counts; 3-seed summary for visual sources)
-    r_cirr = load_json(args.rigorous_root / "cirr" / "cirr-v41-ours" / "rigorous_audit.json")["results"]["cirr"]
-    r_fiq_s = load_json(args.rigorous_root / "fashioniq" / "fiq-v41-ours-nodict" / "rigorous_audit.json")["results"]["standard"]
-    r_fiq_c = load_json(args.rigorous_root / "fashioniq" / "fiq-v41-ours-nodict" / "rigorous_audit.json")["results"]["combiner"]
-    r_shoes = load_json(args.rigorous_root / "shoes" / "shoes-v41-ours" / "rigorous_audit.json")["results"]["shoes"]
+    # Load all 3 seeds per dataset for exact 3-seed target-p_t regime bins (Far / Mid / Near)
+    cirr_runs = ["cirr-v41-ours", "cirr-v41-ours-s43", "cirr-v41-ours-s44"]
+    fiq_runs = ["fiq-v41-ours-nodict", "fiq-v41-ours-nodict-s43", "fiq-v41-ours-nodict-s44"]
+    shoes_runs = ["shoes-v41-ours", "shoes-v41-ours-s43", "shoes-v41-ours-s44"]
+
+    r_cirr_3 = [load_json(args.rigorous_root / "cirr" / rn / "rigorous_audit.json")["results"]["cirr"] for rn in cirr_runs]
+    r_fiqs_3 = [load_json(args.rigorous_root / "fashioniq" / rn / "rigorous_audit.json")["results"]["standard"] for rn in fiq_runs]
+    r_fiqc_3 = [load_json(args.rigorous_root / "fashioniq" / rn / "rigorous_audit.json")["results"]["combiner"] for rn in fiq_runs]
+    r_shoes_3 = [load_json(args.rigorous_root / "shoes" / rn / "rigorous_audit.json")["results"]["shoes"] for rn in shoes_runs]
     sum_fiq = load_json(args.rigorous_root / "fashioniq" / "summary_3seed.json")["protocols"]["standard"]
 
     fig = plt.figure(figsize=(16.8, 5.55))
@@ -117,50 +121,67 @@ def main():
     ax_a.legend(loc="upper center", bbox_to_anchor=(0.50, 1.15), ncol=3,
                 fontsize=7.6, handlelength=1.1, columnspacing=0.6, frameon=False)
 
-    # ---------------- Panel B: Official All-Tertile Competitor-p_f Gains (Zero Hardcoding!) ----------------
+    # ---------------- Panel B: 3-Seed Target-Proximity p_t Regime Boundaries (Far / Mid / Near) ----------------
     ax_b = fig.add_subplot(gs[0, 1])
     ax_b.set_facecolor("white")
-    r_list = [r_cirr, r_fiq_s, r_fiq_c, r_shoes]
+    r_groups = [r_cirr_3, r_fiqs_3, r_fiqc_3, r_shoes_3]
     xb = np.arange(len(bmarks))
-    wb = 0.23
+    wb = 0.25
 
-    far_v = [r["cauchy_schwarz_and_regime_bins"]["by_top1_competitor_p"]["bins"]["Far"]["dAvg"] for r in r_list]
-    mid_v = [r["cauchy_schwarz_and_regime_bins"]["by_top1_competitor_p"]["bins"]["Mid"]["dAvg"] for r in r_list]
-    near_v = [r["cauchy_schwarz_and_regime_bins"]["by_top1_competitor_p"]["bins"]["Near"]["dAvg"] for r in r_list]
-    glob_v = [r["decomp"]["Full"]["Avg"] - r["decomp"]["C"]["Avg"] for r in r_list]
+    def collect_3seed_bin(bname):
+        arr = [[r["cauchy_schwarz_and_regime_bins"]["by_target_p"]["bins"][bname]["dAvg"] for r in grp]
+               for grp in r_groups]
+        return np.array(arr, dtype=np.float64)
 
-    ax_b.axhline(0.0, color="#475569", lw=1.05, zorder=2)
-    bf = ax_b.bar(xb - wb, far_v, width=wb, color=PALETTE["blue_soft"], edgecolor=PALETTE["blue_main"],
-                  lw=1.15, label="Far Comp. (low $p_f$)", zorder=3)
-    bm = ax_b.bar(xb, mid_v, width=wb, color=PALETTE["amber_soft"], edgecolor=PALETTE["amber_main"],
-                  lw=1.15, label="Mid Comp.", zorder=3)
-    bn = ax_b.bar(xb + wb, near_v, width=wb, color=PALETTE["coral_soft"], edgecolor=PALETTE["coral_main"],
-                  lw=1.15, label="Near Comp. (high $p_f$)", zorder=3)
-    ax_b.scatter(xb, glob_v, s=62, marker="D", facecolor="white", edgecolor=PALETTE["ink"],
-                 lw=1.5, label="Official Global Δ", zorder=6)
+    far_3 = collect_3seed_bin("Far")
+    mid_3 = collect_3seed_bin("Mid")
+    near_3 = collect_3seed_bin("Near")
 
-    for bars, vals, col in [(bf, far_v, PALETTE["blue_main"]),
-                            (bm, mid_v, PALETTE["amber_main"]),
-                            (bn, near_v, PALETTE["coral_main"])]:
-        for bar, v in zip(bars, vals):
-            va = "bottom" if v >= 0 else "top"
-            off = 0.03 if v >= 0 else -0.03
-            ax_b.text(bar.get_x() + bar.get_width() / 2, v + off, f"{v:+.2f}",
-                      ha="center", va=va, fontsize=7.3, fontweight="bold", color=col)
+    far_m, mid_m, near_m = far_3.mean(axis=1), mid_3.mean(axis=1), near_3.mean(axis=1)
+
+    ax_b.axhline(0.0, color="#334155", lw=1.15, zorder=2)
+    bf = ax_b.bar(xb - wb, far_m, width=wb, color=PALETTE["blue_soft"], edgecolor=PALETTE["blue_main"],
+                  lw=1.15, label=r"Far Target (low $p_t$)", zorder=3)
+    bm = ax_b.bar(xb, mid_m, width=wb, color=PALETTE["amber_soft"], edgecolor=PALETTE["amber_main"],
+                  lw=1.15, label=r"Mid Target (4/4 win)", zorder=3)
+    bn = ax_b.bar(xb + wb, near_m, width=wb, color=PALETTE["coral_soft"], edgecolor=PALETTE["coral_main"],
+                  lw=1.15, label=r"Near Target (high $p_t$)", zorder=3)
+
+    # Overlay the 3 individual seeds as crisp dots on each bar
+    jitter = np.array([-0.045, 0.0, 0.045])
+    for off_x, vals_3, col in [(-wb, far_3, PALETTE["blue_main"]),
+                               (0.0, mid_3, PALETTE["amber_main"]),
+                               (wb, near_3, PALETTE["coral_main"])]:
+        for bi in range(len(bmarks)):
+            ax_b.scatter(xb[bi] + off_x + jitter, vals_3[bi], s=18, facecolor="white",
+                         edgecolor=col, lw=1.1, zorder=5)
+
+    for bars, vals_3, vals_m, col in [(bf, far_3, far_m, PALETTE["blue_main"]),
+                                      (bm, mid_3, mid_m, PALETTE["amber_main"]),
+                                      (bn, near_3, near_m, PALETTE["coral_main"])]:
+        for bi, (bar, vm) in enumerate(zip(bars, vals_m)):
+            if vm >= 0:
+                y_txt = max(vm, float(vals_3[bi].max())) + 0.07
+                va = "bottom"
+            else:
+                y_txt = min(vm, float(vals_3[bi].min())) - 0.07
+                va = "top"
+            ax_b.text(bar.get_x() + bar.get_width() / 2, y_txt, f"{vm:+.2f}",
+                      ha="center", va=va, fontsize=7.2, fontweight="bold", color=col)
 
     tick_lbls = [
-        f"CIRR\n(n={r_cirr['cauchy_schwarz_and_regime_bins']['by_top1_competitor_p']['bins']['Near']['n']}/bin)",
-        f"FIQ 15.4k\n(n={r_fiq_s['cauchy_schwarz_and_regime_bins']['by_top1_competitor_p']['bins']['Near']['n']}/bin)",
-        f"FIQ 8.6k\n(n={r_fiq_c['cauchy_schwarz_and_regime_bins']['by_top1_competitor_p']['bins']['Near']['n']}/bin)",
-        f"Shoes\n(n={r_shoes['cauchy_schwarz_and_regime_bins']['by_top1_competitor_p']['bins']['Near']['n']}/bin)",
+        f"CIRR\n(n={r_cirr_3[0]['cauchy_schwarz_and_regime_bins']['by_target_p']['bins']['Mid']['n']}/bin)",
+        f"FIQ 15.4k\n(n={r_fiqs_3[0]['cauchy_schwarz_and_regime_bins']['by_target_p']['bins']['Mid']['n']}/bin)",
+        f"FIQ 8.6k\n(n={r_fiqc_3[0]['cauchy_schwarz_and_regime_bins']['by_target_p']['bins']['Mid']['n']}/bin)",
+        f"Shoes\n(n={r_shoes_3[0]['cauchy_schwarz_and_regime_bins']['by_target_p']['bins']['Mid']['n']}/bin)",
     ]
     ax_b.set_xticks(xb)
-    ax_b.set_xticklabels(tick_lbls, fontsize=8.0, fontweight="bold")
-    ax_b.set_ylim(-0.68, 0.85)
-    ax_b.set_ylabel(r"Same-Weight $\Delta$ Avg (Full $-$ C, pp)")
+    ax_b.set_xticklabels(tick_lbls, fontsize=7.9, fontweight="bold")
+    ax_b.set_ylim(-1.72, 1.82)
+    ax_b.set_ylabel(r"3-Seed $\Delta$ Avg vs. C (pp, dots = seeds)")
     ax_b.grid(axis="y", color=PALETTE["grid"], lw=0.7)
     ax_b.legend(loc="upper center", bbox_to_anchor=(0.50, 1.15), ncol=2,
-                fontsize=7.3, handlelength=1.05, columnspacing=0.65, frameon=False)
+                fontsize=7.1, handlelength=1.05, columnspacing=0.65, frameon=False)
 
     # ---------------- Panel C: Frozen Visual Anchor Whitening (Raw / Centered / ZCA, 3-Seed FIQ 15.4k) ----------------
     ax_c = fig.add_subplot(gs[0, 2])
@@ -213,8 +234,8 @@ def main():
                       "(A) Full-System Module Lift (vs. Plain CLIP-H)",
                       PALETTE["blue_soft"], PALETTE["ink"], "#B6D2EC", fontsize=10.1)
     add_ribbon_header(fig, c_b[0] + 0.008, c_b[1] - 0.008, 0.892, 0.062,
-                      r"(B) Official Competitor-$p_f$ Tertile Gains (All Bins)",
-                      PALETTE["amber_soft"], PALETTE["ink"], "#E4C598", fontsize=10.1)
+                      r"(B) 3-Seed Target-$p_t$ Gain & Failure Boundaries",
+                      PALETTE["amber_soft"], PALETTE["ink"], "#E4C598", fontsize=9.8)
     add_ribbon_header(fig, c_c[0] + 0.008, c_c[1] - 0.008, 0.892, 0.062,
                       "(C) Frozen Visual Anchor ZCA Effect (3-Seed FIQ)",
                       PALETTE["teal_soft"], PALETTE["ink"], "#A8D5D5", fontsize=10.1)

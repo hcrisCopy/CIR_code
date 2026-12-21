@@ -296,7 +296,7 @@ def run_grouped_cv_family(dataset, bench, cat_packs, fold_of_key, n_folds, mask_
 
 
 def analyze_boundary_flips_and_uvs(dataset, cat_packs, alpha_e, mask_ref,
-                                   base_mode="C", export_top_cases=False):
+                                   base_mode="C", export_top_cases=False, image_paths=None):
     """Exact U/V/S decomposition on ACTUAL boundary-crossing competitors and symmetric case mining.
 
     Endpoints:
@@ -371,7 +371,7 @@ def analyze_boundary_flips_and_uvs(dataset, cat_packs, alpha_e, mask_ref,
         B_np, U_np, V_np, S_np = B_m.cpu().numpy(), U_m.cpu().numpy(), V_m.cpu().numpy(), S_m.cpu().numpy()
         C_np, p_np, P_np, E_np = c_m.cpu().numpy(), p_m.cpu().numpy(), P_m.cpu().numpy(), E_m.cpu().numpy()
         gm_np = gm.squeeze(-1).cpu().numpy()
-        g_names = pack["gal_names"]
+        g_names = pack["names"]
 
         def make_entry(qi, ti, fi):
             pt, pf = float(p_np[qi, ti]), float(p_np[qi, fi])
@@ -457,6 +457,9 @@ def analyze_boundary_flips_and_uvs(dataset, cat_packs, alpha_e, mask_ref,
                                 "dataset": dataset, "category": cat, "query_key": q_obj.key,
                                 "caption": q_obj.caption, "ref_name": q_obj.reference,
                                 "comp_name": g_names[f_star], "tgt_name": g_names[ti],
+                                "ref_path": str(image_paths[q_obj.reference]) if image_paths else "",
+                                "comp_path": str(image_paths[g_names[f_star]]) if image_paths else "",
+                                "tgt_path": str(image_paths[g_names[ti]]) if image_paths else "",
                                 "base_C_rank": b_rank, "U_rank": u_rank, "V_rank": v_rank, "Full_rank": s_rank,
                                 "gamma": round(float(gm_np[i]), 4), "alpha_e": alpha_e,
                                 "comp": {"C": round(float(C_np[i, f_star]), 4), "p": round(float(p_np[i, f_star]), 4),
@@ -487,6 +490,9 @@ def analyze_boundary_flips_and_uvs(dataset, cat_packs, alpha_e, mask_ref,
                                 "dataset": dataset, "category": cat, "query_key": q_obj.key,
                                 "caption": q_obj.caption, "ref_name": q_obj.reference,
                                 "comp_name": g_names[f_star], "tgt_name": g_names[ti],
+                                "ref_path": str(image_paths[q_obj.reference]) if image_paths else "",
+                                "comp_path": str(image_paths[g_names[f_star]]) if image_paths else "",
+                                "tgt_path": str(image_paths[g_names[ti]]) if image_paths else "",
                                 "base_C_rank": b_rank, "U_rank": u_rank, "V_rank": v_rank, "Full_rank": s_rank,
                                 "gamma": round(float(gm_np[i]), 4), "alpha_e": alpha_e,
                                 "comp": {"C": round(float(C_np[i, f_star]), 4), "p": round(float(p_np[i, f_star]), 4),
@@ -649,7 +655,7 @@ def audit_single_run_addon(args, run_name, is_first_seed=False):
                        if args.dataset == "cirr" else None)
 
             cat_packs[cat] = {
-                "queries": queries_cat, "gal_names": names,
+                "queries": queries_cat, "names": names, "pos": g_pos,
                 "row_ar": torch.arange(len(queries_cat), device=device),
                 "src_pos": src_pos, "tgt_pos": tgt_pos, "grp_pos": grp_pos,
                 "C": c_mat, "prox": prox, "P_raw": p_raw, "E_raw": e_raw, "E_sref": e_sref, "gamma": gm,
@@ -682,7 +688,8 @@ def audit_single_run_addon(args, run_name, is_first_seed=False):
 
         # 2) Exact boundary-crossing candidate flips & U/V/S decomposition + symmetric case mining
         uvs_vs_C = analyze_boundary_flips_and_uvs(
-            args.dataset, cat_packs, alpha_e, mask_ref, base_mode="C", export_top_cases=is_first_seed,
+            args.dataset, cat_packs, alpha_e, mask_ref, base_mode="C",
+            export_top_cases=is_first_seed, image_paths=bench.image_paths,
         )
         uvs_vs_CP = analyze_boundary_flips_and_uvs(
             args.dataset, cat_packs, alpha_e, mask_ref, base_mode="CP", export_top_cases=False,

@@ -218,11 +218,11 @@ def main():
     add_section_card(fig, c_c[0], 0.022, c_c[1] - c_c[0], 0.950, "#F9FDFC", "#C2E2E0", lw=0.9)
 
     add_ribbon_header(fig, c_a[0] + 0.008, c_a[1] - 0.008, 0.892, 0.064,
-                      "(A) CIRR Same-Weight Hit Conflict (R@5 vs. Rs@1)",
-                      PALETTE["amber_soft"], PALETTE["ink"], "#E4C598", fontsize=10.3)
+                      "(A) CIRR Same-Weight Hit Conflict (s42, R@5 vs. Rs@1)",
+                      PALETTE["amber_soft"], PALETTE["ink"], "#E4C598", fontsize=10.0)
     add_ribbon_header(fig, c_b[0] + 0.008, c_b[1] - 0.008, 0.892, 0.064,
-                      r"(B) Cauchy-Schwarz Envelope $|p_j E_j| \leq p_j\sqrt{2(1-p_j)}$",
-                      PALETTE["blue_soft"], PALETTE["ink"], "#B6D2EC", fontsize=10.3)
+                      r"(B) Cauchy-Schwarz Bound $|p_j E_j| \leq p_j\sqrt{2(1-p_j)}$ (s42)",
+                      PALETTE["blue_soft"], PALETTE["ink"], "#B6D2EC", fontsize=9.8)
     add_ribbon_header(fig, c_c[0] + 0.008, c_c[1] - 0.008, 0.892, 0.064,
                       "(C) Mirror-Image Cross-Domain Protection (3-Seed)",
                       PALETTE["teal_soft"], PALETTE["ink"], "#A8D5D5", fontsize=10.3)

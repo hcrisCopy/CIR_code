@@ -43,6 +43,8 @@ def get_delta_3seed(proto_sum, src_group, key, subkey=None):
     full_v = np.array(proto_sum["decomp_Avg"]["Full"]["values"], dtype=np.float64)
     if src_group == "cf_rms":
         int_v = np.array(proto_sum["counterfactuals_rms_Avg"][key]["values"], dtype=np.float64)
+    elif src_group == "cf_raw":
+        int_v = np.array(proto_sum["counterfactuals_raw_Avg"][key]["values"], dtype=np.float64)
     elif src_group == "const":
         int_v = np.array(proto_sum["constant_fusion_vs_Full"][key]["Avg"]["values"], dtype=np.float64)
     elif src_group == "dir":
@@ -65,8 +67,8 @@ def main():
     controls = [
         ("cf_rms", "TRUE_INVERT_BOTH", None,
          r"True Swap (RMS): $\gamma p P + \alpha(1-p)E$", "partition"),
-        ("cf_rms", "PERM_p_IN_QUERY_5rep", None,
-         r"Permute $p_j$ in Query (5$\times$, RMS)", "partition"),
+        ("cf_raw", "PERM_p_IN_QUERY_5rep", None,
+         r"Permute $p_j$ in Query (5$\times$, Raw)", "partition"),
         ("const", "equal_rms_qgate_agammaP_bE", None,
          r"Equal-RMS Const: $a\gamma P + bE$", "const"),
         ("const", "train_selected_qgate_agammaP_bE", None,
@@ -76,7 +78,7 @@ def main():
         ("cf_rms", "INVERT_E_ONLY", None,
          r"Invert $E$ Only (RMS): $\gamma(1-p)P + \alpha(1-p)E$", "factor"),
         ("dir", "SameRef_DiffCap_B", "with_P",
-         r"Same-Ref Diff-Caption $B(T')$", "signal"),
+         r"Same-Ref Diff-Cap $B(T')$ (mixed)", "signal"),
         ("cf_rms", "DINO_SHUF", None,
          r"Shuffle Gallery ZCA-SSL ($P_{\mathrm{shuf}}$)", "signal"),
     ]
@@ -170,7 +172,7 @@ def main():
 
     add_ribbon_header(
         fig, 0.028, 0.972, 0.904, 0.054,
-        "Rigorous 3-Seed Counterfactual & Constant-Fusion Audit (Official metrics.py Parity, Train-RMS Matched)",
+        "Rigorous 3-Seed Counterfactual & Constant-Fusion Audit (Official metrics.py Parity)",
         PALETTE["plum_soft"], PALETTE["ink"], "#C9BCE4", fontsize=10.8,
     )
 
