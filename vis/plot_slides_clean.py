@@ -71,9 +71,7 @@ def plot_zca_single(audit_root, out_path):
     ax.bar(x + w, zca_m, width=w, yerr=zca_s, color=PALETTE["teal_soft"], edgecolor=PALETTE["teal_main"], lw=1.5,
            capsize=3.0, error_kw=dict(ecolor=PALETTE["ink"], lw=1.1), label="Train-ZCA (Ours)", zorder=4)
 
-    ax.axhline(base_c, color=PALETTE["slate"], lw=1.2, ls="--", zorder=2)
-    ax.text(2.42, base_c + 0.035, f"Base C ({base_c:.2f})", ha="right", va="bottom",
-            fontsize=8.6, color=PALETTE["slate"], fontweight="bold")
+    ax.axhline(base_c, color=PALETTE["slate"], lw=1.3, ls="--", label=f"Base C ({base_c:.2f})", zorder=2)
 
     for xi, r_v, c_v, z_v, z_sd in zip(x, raw_m, cen_m, zca_m, zca_s):
         ax.text(xi - w, r_v + 0.04, f"{r_v:.2f}", ha="center", va="bottom", fontsize=8.3, color=PALETTE["rose_main"])
@@ -86,7 +84,7 @@ def plot_zca_single(audit_root, out_path):
     ax.set_ylabel("FashionIQ 15.4k Mean (%)", fontsize=10.0, fontweight="bold")
     ax.set_ylim(68.25, 70.10)
     ax.grid(axis="y", color=PALETTE["grid"], lw=0.75)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.13), ncol=3, frameon=False, fontsize=9.2)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=2, frameon=False, fontsize=9.0, columnspacing=1.4)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
 
