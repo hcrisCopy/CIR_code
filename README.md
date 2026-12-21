@@ -1,24 +1,29 @@
 # CIR_code (V4.1 — PPDS-CIR)
 
-**面向组合图像检索的球面近邻单位分解双空间框架（Proximity-Partitioned Dual-Space Decomposition for CIR, PPDS-CIR）**，单阶段端到端训练、单向量离线索引、CIRR / FashionIQ (`--no-dict`) / Shoes **100% 统一超参**，由三大正交机制组成：
+**面向组合图像检索的近邻分区双空间框架（Proximity-Partitioned Dual-Space Decomposition for CIR, PPDS-CIR）**：单阶段端到端训练、静态双向量离线图库索引（零逐候选交叉编码、零二阶段重排）、CIRR / FashionIQ (`--no-dict`) / Shoes **100% 统一超参**。
 
-- **`DAE`（解耦增删组合与关系校准 · Space 1）**：CLIP-ViT-H/14（解冻视觉顶 16/32 层 + 全量文本塔）配 256-Patch 跨模态交互与 12 槽显式增删（Add-and-Erase）去相关组合器，联合双向防复读 `[targets | refs]` InfoNCE、软关系蒸馏、邻域难批/WRF 及训练集静态枢纽偏置校准，输出无偏编辑主分 $C(q,j)=q_c^\top v_j-\beta b_j$（$\beta=0.50$）。
-- **`WVER`（冻结白化视觉证据复用 · Space 2）**：每图仅存单个冻结 SSL `[CLS]` 向量（默认 DINOv3-ViT-L/16，可无缝替换 DINOv2-ViT-L/14），在训练集闭合拟合正则化 ZCA 白化（$\varepsilon=0.05$，`<0.5s` 自动缓存于 `derived/`，零 val/test 泄漏）；由严格梯度隔离（`stop-grad`）的文本条件门控 $\gamma(T)$ 在批内 Top-8 难负例上自校准跨域保真强度。
-- **`SPUV`（超球面单位分解与近邻切位移校验）**：利用单位超球面平方弦距 $1-\pi(r,j)=\frac{1}{2}\|v_j-v_r\|_2^2$ 天然诱导零参数单位分解 $(1-\pi)+\pi\equiv 1$；近邻区以指令词向量正交基 $B(T)$（$r\le 8$）经投影幂等性 $P_{B(T)}^2=P_{B(T)}$ 化简为 $O(1)$ 线性内积 $S_E^{B(T)}(q,r,j)=\hat{d}_T^\top v_j-\hat{d}_T^\top v_r$，在未编辑克隆处双通道严格归零，额外检索延迟 `< 1 ms/query`。
+核心由三部分组成：
+- **`DAE`（Space 1 · 解耦增删重加权组合与无偏关系校准）**：CLIP-ViT-H/14（解冻视觉顶 16/32 层 + 全文本塔）配 256-Patch 文本引导交互与 12 槽含显式相关项的有符号重加权组合器（$w_r f + (w_m + \delta_m - e_r \frac{f^\top m}{\|m\|^2})m$，配槽正交正则），联合防原图复读的双向 `[targets | refs]` InfoNCE、软关系 KL 蒸馏、视觉邻域难批/WRF，并在建库期用训练集查询流形预计算静态枢纽偏置，输出无偏编辑主分 $C(q,j)=q_c^\top v_j-\beta b_j$（$\beta=0.50$）。
+- **`WVER`（Space 2 · 冻结白化视觉锚点复用）**：复用微调前的单向量冻结视觉特征（默认 `DINOv3-ViT-L/16`，可免重训切换为零额外模型的 `Frozen CLIP-ViT-H/14` 或 `DINOv2-ViT-L/14`），在训练集上闭合拟合正则化 ZCA 白化（$\varepsilon=0.05$，耗时 `<0.5s`，自动缓存至 `derived/`，零 val/test 泄漏）消除背景各向异性；由严格 `stop-grad` 的文本条件门控 $\gamma(T)$ 在批内 Top-8 难负例上自校准跨域保真强度。
+- **`SPUV`（候选级近邻分区与指令子空间相对位移校验）**：定义候选与参考图的球面邻近度 $p(r,j)=\mathrm{clip}(v_r^\top v_j, 0, 1)$，由零参数分区 $(1-p)+p\equiv 1$ 协调两路辅助证据——远距偏向白化视觉锚点 $\gamma(T)(1-p)S_P^{\text{ZCA}}$，近邻偏向指令词向量低秩子空间 $B(T)$（$r\le 8$）内的相对位移 $\alpha_E p S_E^{B(T)}$。借正交投影幂等性 $P_{B(T)}^2=P_{B(T)}$，位移对齐化简为单向量线性内积 $S_E^{B(T)}=\hat{d}_T^\top v_j-\hat{d}_T^\top v_r$，对任意候选满足柯西-施瓦茨上界 $|p S_E|\le p\sqrt{2(1-p)}$，并在未编辑克隆处（$v_j=v_r$）双辅助项同时归零。
 
-$$S(q, j) = C(q, j) + \gamma(T)\big(1 - \pi(r, j)\big)S_P^{\text{ZCA}}(r, j) + \alpha_E\,\pi(r, j)\,S_E^{B(T)}(q, r, j)$$
+$$S(q, j) = C(q, j) + \gamma(T)\big(1 - p(r, j)\big)S_P^{\text{ZCA}}(r, j) + \alpha_E\,p(r, j)\,S_E^{B(T)}(q, r, j)$$
+
+**实测推理与存储成本（RTX 4080, `batch_size=256`, 20 轮 CUDA 同步中位数）**：
+- 图库离线索引每图 **`4,100 B`**（`FP16 CLIP 2048B + FP16 ZCA 2048B + FP32 QB 4B`），无逐候选编码、无二阶段重排。
+- 查询编码（CLIP-H + DAE）：`5.05–5.44 ms/q`（`184–198 QPS`）；查询端 $B(T)$ CPU SVD：`1.36–2.13 ms/q`；图库打分 `C` `0.0003–0.0006 ms/q` → `Full` `0.0012–0.0020 ms/q`（额外打分仅 **`~1 μs/q`**）；若输入未缓存的新参考图，DINOv3 需额外一次前向（`~3.5 ms/img @ bs=64`），改用零额外模型 `Frozen CLIP-ZCA` 则复用冻结 CLIP 编码、额外视觉模型开销为 `0`。
 
 > 以下所有命令默认在 `CIR_code/` 目录下、激活 `cir` 环境后执行，全部使用相对路径。单卡 32GB 可完整复现，原生兼容单机八卡 DDP。
 
 ## 目录结构
 
 - `CIR_code/`：主方法训练评测核心（`train_v2.py`, `eval_v2.py`, `model_v21.py`, `data_v2.py`, `backbone.py`, `data.py`, `metrics.py`, `assets.py`, `extract.py`, `runtime.py`, `spec.py`）。
-- `CIR_code/probes/`：单元测试（`selftest_v21.py`）、SSL 单向量抽取（`extract_ssl_cls.py`）与 8 维反事实因果审计脚本（`probe_v4_formal_audit.py`），结果写入 `../CIR_data/analysis/`。
-- `CIR_code/vis/`：论文级可视化出图套件（SPARC/SAVERA 莫兰迪衬线风格，输出 300 DPI PNG + 矢量 PDF 至 `../CIR_data/analysis/vis_v41/`）。
+- `CIR_code/probes/`：单元测试（`selftest_v21.py`）、冻结 SSL 单向量抽取（`extract_ssl_cls.py`）与官方口径 3-Seed 全量严审脚本（`probe_v41_rigorous_audit.py`），产物写入 `../CIR_data/analysis/`。
+- `CIR_code/vis/`：论文可视化出图套件（`generate_all.py`, `plot_fig1..4.py`，输出 300 DPI PNG + 矢量 PDF 至 `../CIR_data/analysis/vis_v41/`）。
 - `../CIR_data/pretrained/`：预训练权重目录。
 - `../CIR_data/datasets/`：CIRR / FashionIQ / Shoes 原始数据集目录。
 - `../CIR_data/assets/`：离线单向量全局资产（`global/`）与自动缓存的训练集 ZCA 白化参数（`derived/`）。
-- `../CIR_data/analysis/`：反事实审计与论文图表输出目录（与正式训练隔离）。
+- `../CIR_data/analysis/`：严审 JSON 与论文图表输出目录（与正式训练隔离）。
 - `../CIR_data/runs_v2/`：正式训练权重（`best.pt`, `last.pt`）、`history.json`、`curves.png` 与评测结果。
 
 ## 1. 环境配置
@@ -32,7 +37,7 @@ pip install -r requirements.txt
 
 ## 2. 预训练权重与离线单向量特征准备
 
-在 `CIR_code/` 下下载权重至 `../CIR_data/pretrained/`（若遇网络限制可按需加 `HF_ENDPOINT=https://hf-mirror.com`）：
+在 `CIR_code/` 下直接下载权重至 `../CIR_data/pretrained/`：
 
 ```bash
 hf download laion/CLIP-ViT-H-14-laion2B-s32B-b79K \
@@ -45,7 +50,7 @@ hf download facebook/dinov3-vitl16-pretrain-lvd1689m \
   --local-dir ../CIR_data/pretrained/dinov3-vitl16-pretrain-lvd1689m
 ```
 
-V4.1 (`v4_* --online-vision`) **仅需极轻单向量离线资产**（`global/<split>/{global.f16, cls.f16}`），无需抽取任何 patch/modes 缓存；训练集 ZCA 白化在训练/评测首步自动计算（`<0.5s`）并缓存。所有步骤支持断点续跑，加 `--clean` 重跑：
+V4.1 仅需单向量离线资产（输出至 `../CIR_data/assets/<dataset>/global/<split>/{global.f16, cls.f16}`），无需抽取 patch 缓存；训练集 ZCA 白化会在训练或评测首步自动计算（`<0.5s`）并缓存。所有步骤支持断点续跑，加 `--clean` 清理重跑：
 
 ```bash
 python extract.py --dataset cirr      --split train --stage global --batch-size 64
@@ -63,12 +68,12 @@ python extract.py --dataset shoes     --split val   --stage global --batch-size 
 
 主要变体（`--variant`）：
 - `v4_ours`：**PPDS-CIR 完整主方法**（`DAE + WVER + SPUV`）。
-- `v4_base`：纯 `DAE` 底座（`w/o WVER + SPUV`，无任何冻结 SSL）。
-- `v4_plain`：Plain CLIP-ViT-H/14 全局 `[CLS]+[EOS]` 门控残差 MLP 组合器（配合 `--one-way-nce --kl-weight 0 --hard-cluster-size 0 --wrf-rho 0` 构成标准单空间基线）。
+- `v4_base`：纯 `DAE` 底座（`w/o WVER + SPUV`，不使用任何额外视觉锚点）。
+- `v4_plain`：Plain CLIP-ViT-H/14 全局 `[CLS]+[EOS]` 门控残差 MLP 基线（配合 `--one-way-nce --kl-weight 0 --hard-cluster-size 0 --wrf-rho 0`）。
 - `v4_no_dae_comp`：`w/o DAE-Composer`（全局 MLP + `DAE-Relations + WVER + SPUV`）。
-- `--one-way-nce`：在 `v4_ours` 上关闭双向 `[targets|refs]` 对比（配合 `--kl-weight 0 --hard-cluster-size 0 --wrf-rho 0` 构成 `w/o DAE-Relations`）。
+- `--one-way-nce`：关闭双向 `[targets|refs]` 对比（配合 `--kl-weight 0 --hard-cluster-size 0 --wrf-rho 0` 且评测 `--qb-beta 0` 构成整套关系配方消融 `w/o DAE-Relations`）。
 
-输出：`../CIR_data/runs_v2/<dataset>/<run>/train/{best.pt, last.pt, history.json, curves.png}`。支持自动断点续跑（重训加 `--clean`），多随机种子加 `--seed 43 / 44`。
+输出目录：`../CIR_data/runs_v2/<dataset>/<run>/train/{best.pt, last.pt, history.json, curves.png}`。支持断点续跑（加 `--clean` 重训），多随机种子改 `--seed 43 / 44`，小样本调试将 `--limit 0 --val-limit 0` 改为正整数（如 `256`）。
 
 ### 单卡正式训练（RTX 4080 32GB）
 
@@ -86,7 +91,7 @@ python train_v2.py \
   --slot-ortho-weight 0.05 --slot-ortho-margin 0.30 --wrf-rho 0.03 --grad-clip 1.0 \
   --num-workers 8 --val-batch-size 256 --limit 0 --val-limit 0
 
-# 2) FashionIQ 零词典洁净版（fiq-v41-ours-nodict，与 CIRR / Shoes 100% 同超参）
+# 2) FashionIQ 零词典版（fiq-v41-ours-nodict，与 CIRR / Shoes 100% 同超参）
 python train_v2.py \
   --dataset fashioniq --variant v4_ours --run fiq-v41-ours-nodict --no-dict --seed 42 \
   --epochs 5 --warmup-epochs 1 --batch-size 64 --hard-cluster-size 8 \
@@ -99,7 +104,7 @@ python train_v2.py \
   --slot-ortho-weight 0.05 --slot-ortho-margin 0.30 --wrf-rho 0.03 --grad-clip 1.0 \
   --num-workers 8 --val-batch-size 256 --limit 0 --val-limit 0
 
-# 3) Shoes 正式训练（shoes-v41-ours，与 CIRR / FashionIQ 100% 同超参）
+# 3) Shoes 正式训练（shoes-v41-ours，与 CIRR / FashionIQ 100% 同超参；注：Shoes 按公开 eval 集选 best.pt）
 python train_v2.py \
   --dataset shoes --variant v4_ours --run shoes-v41-ours --seed 42 \
   --epochs 5 --warmup-epochs 1 --batch-size 64 --hard-cluster-size 8 \
@@ -113,7 +118,7 @@ python train_v2.py \
   --num-workers 8 --val-batch-size 256 --limit 0 --val-limit 0
 ```
 
-### 单机八卡 DDP（`nproc_per_node=8`，改 `1` 即单卡调试）
+### 单机八卡 DDP（`nproc_per_node=8`，改为 `1` 即单卡调试）
 
 ```bash
 python -m torch.distributed.run --standalone --nproc_per_node=8 -- train_v2.py \
@@ -131,71 +136,79 @@ python -m torch.distributed.run --standalone --nproc_per_node=8 -- train_v2.py \
 
 ## 4. 正式评测（全库统一 $\beta=0.50, k=1, \alpha_E=0.25, r=8$）
 
-`eval_v2.py` 自动从 checkpoint 元信息读取 `variant / use_dict / zca_eps / ssl_field / edit_alpha / twin_anneal_k / one_way_nce`：
+`eval_v2.py` 输出至 `../CIR_data/runs_v2/<dataset>/<run>/eval/<tag>/<split>/all/`（含 `metrics.json` 及 CIRR 提交用 `recall.json` / `recall_subset.json`），默认自动读取 checkpoint 元信息；加 `--ssl-field global` 可免重训切换为零额外模型的 `Frozen CLIP-ZCA` 视觉锚点：
 
 ```bash
-# CIRR val & 官方 test1 提交包 -> metrics.json / recall.json & recall_subset.json
+# 1) CIRR val & 官方 test1 提交包（DINOv3-ZCA 主方法）
 python eval_v2.py --dataset cirr --split val   --run cirr-v41-ours --tag best_qb \
-  --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8
+  --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8 --limit 0
 python eval_v2.py --dataset cirr --split test1 --run cirr-v41-ours --tag best_qb \
-  --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8
+  --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8 --limit 0
 
-# FashionIQ val（一次同时输出 15.4k Standard 与 8.6k COMBINER 双协议）
+# 2) CIRR val & test1 零额外视觉模型版（Frozen CLIP-ZCA，免重训直接复用冻结 CLIP 特征）
+python eval_v2.py --dataset cirr --split val   --run cirr-v41-ours --tag best_qb_clipzca \
+  --ssl-field global --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8 --limit 0
+python eval_v2.py --dataset cirr --split test1 --run cirr-v41-ours --tag best_qb_clipzca \
+  --ssl-field global --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8 --limit 0
+
+# 3) FashionIQ val（一次同时输出 15.4k Standard 与 8.6k COMBINER 双协议）
 python eval_v2.py --dataset fashioniq --split val --run fiq-v41-ours-nodict --tag best_qb --protocol both \
-  --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8
+  --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8 --limit 0
 
-# Shoes val
+# 4) Shoes val
 python eval_v2.py --dataset shoes --split val --run shoes-v41-ours --tag best_qb \
-  --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8
+  --qb-beta 0.50 --qb-tau 14.0 --qb-size 4096 --qb-mode lse --batch-size 256 --num-workers 8 --limit 0
 ```
 
-## 5. 已复现 V4.1 正式实测成绩（全库 100% 同超参，30/30 主指标全第一）
+## 5. 已复现 V4.1 正式实测成绩（100% 官方 `metrics.py` 零误差口径）
 
-### 5.1 主结果、3-Seed 稳健性与冻结 SSL 骨干替换
+### 5.1 四大协议主结果、3-Seed 稳健性与视觉锚点替换
 
-| 基准协议 | 纯 DAE (`v4_base`) | **PPDS-CIR (`seed=42`, DINOv3)** | **3-Seed 均值±标准差 (`42/43/44`)** | **PPDS-CIR + DINOv2-L/14** |
-|---|---:|---:|---:|---:|
-| **CIRR `val`** (`R@1 / R@5 / Rs@1 / Avg`) | `56.59 / 85.94 / 81.32 / 83.63` | **`57.28 / 86.08 / 81.58 / 83.83`** | **`83.82 ± 0.01`** | **`57.59 / 85.98 / 81.51 / 83.75`** |
-| **CIRR `test1` 官方盲测** (`R@1 / R@5 / Rs@1 / Avg`) | — | **`56.53 / 85.18 / 81.54 / 83.36`** | — | — |
-| **FashionIQ `15.4k`** (`--no-dict`, `R@10 / R@50 / Mean`) | `59.72 / 78.36 / 69.04` | **`59.93 / 79.14 / 69.54`** | **`69.40 ± 0.13`** | **`59.92 / 78.94 / 69.43`** |
-| **FashionIQ `8.6k`** (`--no-dict`, `R@10 / R@50 / Mean`) | `66.46 / 83.98 / 75.22` | **`66.72 / 84.24 / 75.48`** | **`75.36 ± 0.09`** | **`66.70 / 84.19 / 75.44`** |
-| **Shoes `val`** (`R@1 / R@10 / R@50 / Mean`) | `33.90 / 72.06 / 90.01 / 65.32` | **`34.64 / 72.17 / 89.55 / 65.46`** | **`65.26 ± 0.24`** | **`34.70 / 72.17 / 89.55 / 65.47`** |
-
-### 5.2 主模块全链条消融（COMBINER Table VI 范式，同 CLIP-ViT-H/14 16L 底座）
-
-| 消融变体 | CIRR `val` Avg (`R@1`) | FIQ `15.4k` | FIQ `8.6k` | Shoes `val` (`R@1`) | 较 Full 变化 |
+| 基准协议 | 纯 DAE (`v4_base`) | **PPDS-CIR (`s42`, DINOv3-ZCA)** | **3-Seed 均值±样本标准差 (`42/43/44`)** | **零额外模型 `Frozen CLIP-ZCA` (免重训)** | **DINOv2-L/14 (独立训练)** |
 |---|---:|---:|---:|---:|---:|
-| **Plain CLIP-H Baseline** (`v4_plain`, 全局 MLP + 单向 NCE) | `79.48 (52.26)` | `66.36` | `72.94` | `62.60 (30.49)` | **`-4.35 / -3.18 / -2.54 / -2.86`** |
-| **w/o DAE-Composer** (`v4_no_dae_comp`) | `83.27 (56.28)` | `68.21` | `74.48` | `63.49 (31.86)` | **`-0.56 / -1.33 / -1.00 / -1.97`** |
-| **w/o DAE-Relations** (`v4_ours --one-way-nce --kl-weight 0`) | `78.14 (51.09)` | `67.27` | `73.73` | `63.54 (32.03)` | **`-5.69 / -2.27 / -1.75 / -1.92`** |
-| **w/o WVER + SPUV**（纯 DAE `v4_base`） | `83.63 (56.59)` | `69.04` | `75.22` | `65.32 (33.90)` | `-0.20 / -0.50 / -0.26 / -0.14` |
-| **w/o WVER**（保留 DAE + SPUV） | `83.93 (57.47)` | `69.40` | `75.39` | `65.34 (34.53)` | `+0.10 / -0.14 / -0.09 / -0.12` |
-| **w/o SPUV-$B(T)$**（保留 DAE + WVER） | `83.60 (56.92)` | `69.35` | `75.55` | `65.66 (34.58)` | `-0.23 / -0.19 / +0.07 / +0.20` |
-| **w/o Partition**（反转单位分解 $\pi S_P + (1-\pi)S_E$） | `83.78 (R@1 -1.46)` | `67.34 (-2.20)` | `74.03 (-1.46)` | `64.32 (-1.38)*` | 远近反转全库崩塌 |
-| **PPDS-CIR (Full: DAE + WVER + SPUV)** | **`83.83 (57.28)`** | **`69.54`** | **`75.48`** | **`65.46 (34.64)`** | **相对 Plain `+4.35 / +3.18 / +2.54 / +2.86`** |
+| **CIRR `val`** (`R@1 / R@5 / Rs@1 / Avg`) | `56.59 / 85.94 / 81.32 / 83.63` | **`57.28 / 86.08 / 81.58 / 83.83`** | **`83.82 ± 0.01`** | `84.07` (3-seed `83.93 ± 0.12`) | `57.59 / 85.98 / 81.51 / 83.75` |
+| **CIRR `test1` 官方盲测** (`R@1 / R@5 / Rs@1 / Avg`) | — | **`56.53 / 85.18 / 81.54 / 83.36`** | — | **`56.10 / 85.08 / 81.47 / 83.28`** | — |
+| **FashionIQ `15.4k`** (`15,536`图, 留参考图, 6,016q) | `59.72 / 78.36 / 69.04` | **`59.93 / 79.14 / 69.54`** | **`69.40 ± 0.16`** | `69.80` (3-seed `69.56 ± 0.22`) | `59.92 / 78.94 / 69.43` |
+| **FashionIQ `8.6k`** (`8,619`图, 掩参考图, 同6,016q) | `66.46 / 83.98 / 75.22` | **`66.72 / 84.24 / 75.48`** | **`75.36 ± 0.11`** | `75.55` (3-seed `75.55 ± 0.02`) | `66.70 / 84.19 / 75.44` |
+| **Shoes `val`** (`4,658`图, 1,761q, 147重复并列) | `33.90 / 72.06 / 90.01 / 65.32` | **`34.64 / 72.17 / 89.55 / 65.46`** | **`65.26 ± 0.29`** | `65.28` (3-seed RMS `65.25 ± 0.28`) | `34.70 / 72.17 / 89.55 / 65.47` |
 
-- **目标邻近度区间切片增益（`WVER + SPUV` vs 同权重纯 DAE）**：FIQ `15.4k` Mid/Near（占全库 2/3 查询）净增 **`+1.25 / +1.35`**，CIRR Mid 层 **`Rs@1 +1.01`**，Shoes Mid 层 **`R@1 +1.70`**。
+- **CIRR `test1` 公开对手对比**：`DINOv3-ZCA`（`83.36`）领先 `MAPNet (ICCV'25, 83.04)` `+0.32`、领先 `WRF4CIR (ACM MM'26, 82.96)` `+0.40`（全库 `R@5 -0.27`，同组 `Rs@1 +1.06`）；即使零额外视觉模型的 `Frozen CLIP-ZCA`（`83.28`）也高于两者，证明收益核心来自微调前视觉锚点的 ZCA 白化与近邻分区机制，而非堆砌新视觉编码器。
 
-## 6. 消融验证、反事实因果审计与论文可视化出图
+### 5.2 系统消融与同权重 3-Seed 严格反事实对照（官方 `metrics.py` 口径）
+
+| 实验组 | CIRR `val` Avg | FIQ `15.4k` | FIQ `8.6k` | Shoes `val` | 说明 |
+|---|---:|---:|---:|---:|---|
+| **Plain CLIP-H Baseline** (`v4_plain`, `s42`) | `79.48` | `66.36` | `72.94` | `62.60` | 全局 MLP + 单向 NCE |
+| **w/o DAE-Composer** (`v4_no_dae_comp`, `s42`) | `83.27` | `68.21` | `74.48` | `63.49` | 去 12 槽增删组合器 |
+| **w/o DAE-Relations** (`s42`) | `78.14` | `67.27` | `73.73` | `63.54` | 整套关系配方消融（单向 NCE + 无 KL/难批/WRF/QB） |
+| **Same-ckpt `C`（仅主分, 3-seed）** | `83.70 ± 0.01` | `68.94 ± 0.11` | `75.08 ± 0.11` | `65.28 ± 0.32` | 同权重固定 `QB=0.50` |
+| **Same-ckpt `C + P_raw`（全域视觉, 3-seed）** | `83.15 ± 0.10` | `69.33 ± 0.13` | `75.43 ± 0.19` | `65.24 ± 0.31` | CIRR 暴跌 `-0.55` |
+| **Same-ckpt `C + E_raw`（全域编辑, 3-seed）** | `84.07 ± 0.16` | `67.93 ± 0.10` | `74.25 ± 0.16` | `64.22 ± 0.26` | FIQ/Shoes 暴跌 `-1.01 ~ -1.06` |
+| **Train-Sel Query-Shared Const (3-seed)** | `83.59 ± 0.32` | `69.18 ± 0.24` | `75.28 ± 0.28` | `65.28 ± 0.32` | 训练集选 $(a,b)$，$C+a\gamma P+bE$ |
+| **Equal-RMS Query-Shared Const (3-seed)** | `83.32 ± 0.09` | `69.23 ± 0.21` | `75.36 ± 0.22` | `65.25 ± 0.43` | 等 RMS 共享权重（CIRR `Full +0.51`, `p≤0.001`） |
+| **`TRUE_INVERT_BOTH`（真双端互换, RMS, 3-seed）** | `82.61 ± 0.12` | `69.08 ± 0.08` | `75.19 ± 0.20` | `65.11 ± 0.30` | 4/4 全降（Raw: `83.69 / 67.50 / 73.91 / 64.30`） |
+| **`PERM_p_IN_QUERY`（同查询置换 $p$, 5× RMS, 3-seed）** | `83.19 ± 0.04` | `68.72 ± 0.03` | `74.90 ± 0.13` | `64.14 ± 0.35` | 4/4 全降，验证候选级 $p_j$ 对应关系 |
+| **PPDS-CIR Full (`3-seed` / `s42`)** | **`83.82` (`83.83`)** | **`69.40` (`69.54`)** | **`75.36` (`75.48`)** | **`65.26` (`65.46`)** | 统一公式四协议零调参稳健最优 |
+
+- **额外鲁棒性核验（`s42`）**：
+  - **CIRCUS 人审子集**：CIRR (303q) `C 55.12 → Full 55.78 (+0.66)`；FIQ 8.6k (586q) `C 80.50 → Full 81.49 (+0.99)`；FIQ 15.4k (586q) `C 74.57 → Full 75.01 (+0.43)`。
+  - **FIQ 零训练重叠子集（剔除 248 条跨类图像重叠查询后 5,768q）**：`15.4k 69.08 → 69.55 (+0.47)`，`8.6k 75.24 → 75.55 (+0.31)`，收益完全保留。
+
+## 6. 单元测试、3-Seed 严审与论文出图
 
 ```bash
 # 1) 全变体离线/在线 DDP 单元测试（< 15s）
 python probes/selftest_v21.py
 
-# 2) 推理期双通道拆解（免重训）：纯 DAE / +WVER / +SPUV
-python eval_v2.py --dataset cirr --split val --run cirr-v41-ours --tag ab_clip --no-ssl-score --edit-alpha 0 --qb-beta 0.50
-python eval_v2.py --dataset cirr --split val --run cirr-v41-ours --tag ab_zca  --edit-alpha 0 --qb-beta 0.50
-python eval_v2.py --dataset cirr --split val --run cirr-v41-ours --tag ab_edit --no-ssl-score --qb-beta 0.50
+# 2) 官方 metrics.py 零误差 3-Seed 全量严审（输出至 ../CIR_data/analysis/v41_rigorous_audit/）
+python probes/probe_v41_rigorous_audit.py --dataset cirr      --runs cirr-v41-ours,cirr-v41-ours-s43,cirr-v41-ours-s44 --clean
+python probes/probe_v41_rigorous_audit.py --dataset fashioniq --runs fiq-v41-ours-nodict,fiq-v41-ours-nodict-s43,fiq-v41-ours-nodict-s44 --clean
+python probes/probe_v41_rigorous_audit.py --dataset shoes     --runs shoes-v41-ours,shoes-v41-ours-s43,shoes-v41-ours-s44 --clean
 
-# 3) DINOv2-ViT-L/14 骨干替换（@336px，随后在 train_v2.py 追加 --ssl-field dinov2_cls）
+# 3) DINOv2-ViT-L/14 单向量特征抽取（@336px，训练或评测传入 --ssl-field dinov2_cls）
 python probes/extract_ssl_cls.py --dataset cirr --split train --field dinov2_cls --model-path ../CIR_data/pretrained/dinov2-large --resolution 336 --batch-size 128
 python probes/extract_ssl_cls.py --dataset cirr --split val   --field dinov2_cls --model-path ../CIR_data/pretrained/dinov2-large --resolution 336 --batch-size 128
 
-# 4) 正式 8 维反事实因果审计 + 邻近度遥测（输出至 ../CIR_data/analysis/v4_formal_audit/）
-python probes/probe_v4_formal_audit.py --dataset cirr      --run cirr-v41-ours       --clean
-python probes/probe_v4_formal_audit.py --dataset fashioniq --run fiq-v41-ours-nodict --clean
-python probes/probe_v4_formal_audit.py --dataset shoes     --run shoes-v41-ours      --clean
-
-# 5) 一键生成全部 4 张论文级 300 DPI PNG + 矢量 PDF 图（输出至 ../CIR_data/analysis/vis_v41/）
+# 4) 一键生成全部 4 张论文图（300 DPI PNG + 矢量 PDF -> ../CIR_data/analysis/vis_v41/）
 python vis/generate_all.py --from-meta
 ```

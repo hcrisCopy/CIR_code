@@ -92,7 +92,7 @@ def draw_panel_b_envelope(ax, cirr_s42, fiq_s42, shoes_s42):
     ax.plot(xs, cs_curve, color=PALETTE["ink"], lw=2.0, ls="--",
             label=r"CS Bound $p\sqrt{2(1-p)}$ (peak $p=2/3$)", zorder=4)
     ax.axvline(2.0 / 3.0, color=PALETTE["muted"], lw=0.95, ls=":", alpha=0.8, zorder=1)
-    ax.text(0.675, 0.545, r"$p = \frac{2}{3}$", fontsize=8.6, color=PALETTE["slate"], fontweight="bold")
+    ax.text(0.692, 0.556, r"$p = \frac{2}{3}$", fontsize=8.6, color=PALETTE["slate"], fontweight="bold")
 
     specs = [
         ("CIRR (q99 / q90)", cirr_s42["results"]["cirr"]["cauchy_schwarz_and_regime_bins"]["cauchy_schwarz_bins"], PALETTE["blue_main"], "o"),
@@ -159,21 +159,27 @@ def draw_panel_c_mirror(ax, sum_cirr, sum_fiq, sum_shoes):
                  error_kw=dict(ecolor=PALETTE["rose_main"], lw=1.0),
                  label=r"True Swap (RMS-matched)", zorder=3)
 
-    for bars, vals, col in [(b1, d_raw_p, PALETTE["blue_main"]),
-                            (b2, d_raw_e, PALETTE["amber_main"]),
-                            (b3, d_swap, PALETTE["rose_main"])]:
-        for bar, v in zip(bars, vals):
-            ha = "right" if v < 0 else "left"
-            off = -0.06 if v < 0 else 0.06
-            ax.text(v + off, bar.get_y() + bar.get_height() / 2, f"{v:+.2f}",
-                    va="center", ha=ha, fontsize=7.8, fontweight="bold", color=col)
+    for bars, vals, errs, col in [(b1, d_raw_p, e_raw_p, PALETTE["blue_main"]),
+                                  (b2, d_raw_e, e_raw_e, PALETTE["amber_main"]),
+                                  (b3, d_swap, e_swap, PALETTE["rose_main"])]:
+        for bar, v, e in zip(bars, vals, errs):
+            if v < 0:
+                ha = "right"
+                x_pos = min(v - e, 0.0) - 0.045
+            else:
+                ha = "left"
+                x_pos = max(v + e, 0.0) + 0.045
+            ax.text(x_pos, bar.get_y() + bar.get_height() / 2, f"{v:+.2f}",
+                    va="center", ha=ha, fontsize=7.6, fontweight="bold", color=col)
 
     ax.set_yticks(y)
     ax.set_yticklabels(bmarks, fontsize=9.4, fontweight="bold")
-    ax.set_xlim(-1.95, 0.72)
+    ax.set_xlim(-2.05, 0.72)
+    ax.set_ylim(-0.55, len(bmarks) - 0.45)
     ax.set_xlabel(r"3-Seed $\Delta$ Avg vs. Full PPDS-CIR (pp)", fontsize=9.4)
     ax.grid(axis="x", color=PALETTE["grid"], lw=0.7)
-    ax.legend(loc="lower left", fontsize=7.6, frameon=False)
+    ax.legend(loc="lower center", bbox_to_anchor=(0.46, 1.015), ncol=2,
+              fontsize=7.3, frameon=False, columnspacing=0.9, handlelength=1.4)
 
 
 def main():
@@ -189,8 +195,8 @@ def main():
     sum_shoes = load_json(args.rigorous_root / "shoes" / "summary_3seed.json")
 
     fig = plt.figure(figsize=(16.8, 5.5))
-    gs = gridspec.GridSpec(1, 3, width_ratios=[1.0, 1.08, 1.12], wspace=0.33,
-                           left=0.048, right=0.978, top=0.815, bottom=0.135)
+    gs = gridspec.GridSpec(1, 3, width_ratios=[1.0, 1.08, 1.15], wspace=0.33,
+                           left=0.048, right=0.978, top=0.785, bottom=0.135)
 
     ax_a = fig.add_subplot(gs[0, 0])
     ax_b = fig.add_subplot(gs[0, 1])
