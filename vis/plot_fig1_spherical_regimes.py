@@ -44,8 +44,8 @@ def load_json(path):
 def draw_panel_a_geometry(ax):
     """Draw a 3D-shaded SPARC-inspired spherical geometry schematic on S^{D-1}."""
     ax.set_aspect("equal")
-    ax.set_xlim(-1.46, 1.48)
-    ax.set_ylim(-1.32, 1.42)
+    ax.set_xlim(-1.54, 1.64)
+    ax.set_ylim(-1.34, 1.44)
     ax.axis("off")
 
     # Soft radial 3D sphere shading via concentric translucent disks (SPARC Fig. 3 style)
@@ -129,24 +129,24 @@ def draw_panel_a_geometry(ax):
     ax.text(-0.18, 1.13, r"Clone Zero: $1-\pi=0,\; S_E \equiv 0$", fontsize=8.3,
             color=PALETTE["amber_main"], fontweight="bold", ha="center")
 
-    ax.annotate("Unedited Twin\n" + r"($S_E \approx 0$)", xy=(vtw[0] - 0.03, vtw[1]), xytext=(-1.40, 0.68),
-                fontsize=8.6, color=PALETTE["amber_main"], fontweight="bold", ha="left",
+    ax.annotate("Unedited Twin\n" + r"($S_E \approx 0$)", xy=(vtw[0] - 0.03, vtw[1]), xytext=(-1.48, 0.68),
+                fontsize=8.4, color=PALETTE["amber_main"], fontweight="bold", ha="left",
                 arrowprops=dict(arrowstyle="-|>", color=PALETTE["amber_main"], lw=1.0,
                                 connectionstyle="arc3,rad=-0.15"))
 
-    ax.annotate("True Target $v_t$\n(Near + Edit OK)", xy=(vt[0] + 0.04, vt[1] - 0.02), xytext=(0.82, 0.42),
-                fontsize=8.6, color=PALETTE["sage_main"], fontweight="bold", ha="left",
+    ax.annotate("True Target $v_t$\n(Near + Edit OK)", xy=(vt[0] + 0.04, vt[1] - 0.02), xytext=(0.98, 0.44),
+                fontsize=8.4, color=PALETTE["sage_main"], fontweight="bold", ha="left",
                 arrowprops=dict(arrowstyle="-|>", color=PALETTE["sage_main"], lw=1.0,
-                                connectionstyle="arc3,rad=0.15"))
+                                connectionstyle="arc3,rad=0.14"))
 
     ax.annotate("Far Visual Drift\n(WVER anchors\nidentity via $1-\\pi$)",
-                xy=(vfp[0] - 0.02, vfp[1] - 0.04), xytext=(0.24, -0.78),
-                fontsize=8.3, color=PALETTE["blue_main"], fontweight="bold", ha="center",
+                xy=(vfp[0] - 0.02, vfp[1] - 0.04), xytext=(0.18, -0.78),
+                fontsize=8.2, color=PALETTE["blue_main"], fontweight="bold", ha="center",
                 arrowprops=dict(arrowstyle="-|>", color=PALETTE["blue_main"], lw=1.0,
-                                connectionstyle="arc3,rad=-0.18"))
+                                connectionstyle="arc3,rad=-0.16"))
 
-    ax.text(-0.96, -0.68, "Far Regime\n" + r"$(1-\pi)\,S_P^{\mathrm{ZCA}}$",
-            fontsize=8.6, color=PALETTE["blue_main"], fontweight="bold", ha="center")
+    ax.text(-1.18, -0.78, "Far Regime\n" + r"$(1-\pi)\,S_P^{\mathrm{ZCA}}$",
+            fontsize=8.4, color=PALETTE["blue_main"], fontweight="bold", ha="center")
 
     # Minimal bottom equation pill
     ax.text(0.0, -1.21, r"Partition of Unity:  $(1-\pi) + \pi \equiv 1$   (Parameter-Free)",
@@ -178,12 +178,12 @@ def draw_panel_b_telemetry(axes, audits, fig):
             sub = np.array(tel["subset_neg"]["bins"], dtype=float)
             l_tw, = ax.plot(centers, sub, color=PALETTE["amber_main"], lw=1.8, ls="--", label="CIRR Twins")
             ax.axvline(0.458, color=PALETTE["amber_main"], ls=":", lw=1.15, alpha=0.8)
-            ax.text(0.475, 0.095, r"Twins $\bar{\pi}=0.46$ ($1-\pi^4$ leaks 95%)",
+            ax.text(0.475, 0.123, r"Twins $\bar{\pi}=0.46$ ($1-\pi^4$ leaks 95%)",
                     fontsize=7.8, color=PALETTE["amber_main"], fontweight="bold", ha="left", va="top")
 
         ax.set_title(title, fontsize=9.6, pad=4, loc="left", color=PALETTE["ink"])
         ax.set_xlim(0.0, 1.0)
-        ymax = max(pos.max(), hfp.max()) * 1.24
+        ymax = max(pos.max(), hfp.max()) * (1.42 if has_sub else 1.22)
         ax.set_ylim(0.0, ymax)
         ax.set_yticks([0.0, 0.05, 0.10])
         ax.set_ylabel("Density", fontsize=8.8)
@@ -284,9 +284,9 @@ def main():
         "shoes": load_json(args.audit_root / "shoes" / "shoes-v41-ours" / "audit.json"),
     }
 
-    fig = plt.figure(figsize=(16.6, 6.1))
-    gs = gridspec.GridSpec(1, 3, width_ratios=[0.96, 1.24, 0.86], wspace=0.42,
-                           left=0.025, right=0.972, top=0.805, bottom=0.11)
+    fig = plt.figure(figsize=(16.8, 6.1))
+    gs = gridspec.GridSpec(1, 3, width_ratios=[1.02, 1.18, 0.84], wspace=0.46,
+                           left=0.022, right=0.974, top=0.805, bottom=0.11)
 
     ax_a = fig.add_subplot(gs[0, 0])
     gs_b = gridspec.GridSpecFromSubplotSpec(3, 1, subplot_spec=gs[0, 1], hspace=0.36)
@@ -300,13 +300,13 @@ def main():
     draw_panel_b_telemetry(axes_b, audits, fig)
     draw_panel_c_gate(ax_c, audits, args.runs_root)
 
-    # Derive exact SPARC-style container cards from real axis bounding boxes (zero clipped labels!)
+    # Derive exact SPARC-style container cards with clean uniform gaps between cards
     pa = ax_a.get_position()
     pb = axes_b[0].get_position()
     pc = ax_c.get_position()
-    c_a = (0.012, pa.x1 + 0.010)
-    c_b = (pb.x0 - 0.048, pb.x1 + 0.046)
-    c_c = (pc.x0 - 0.056, 0.988)
+    c_a = (0.012, pa.x1 + 0.008)
+    c_b = (pb.x0 - 0.044, pb.x1 + 0.040)
+    c_c = (pc.x0 - 0.050, 0.988)
 
     add_section_card(fig, c_a[0], 0.022, c_a[1] - c_a[0], 0.948, "#FFFDFA", "#ECD9BC", lw=0.9)
     add_section_card(fig, c_b[0], 0.022, c_b[1] - c_b[0], 0.948, "#FAFCFF", "#C9DDF2", lw=0.9)
