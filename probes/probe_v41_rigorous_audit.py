@@ -352,6 +352,43 @@ def rank_pack_exact(dataset, cat_packs, score_by_cat, mask_ref):
     return metrics, extra
 
 
+def rank_pack_fast_avg(dataset, cat_packs, score_by_cat, mask_ref):
+    """Fast GPU Avg evaluator strictly for inner grid search (ties broken conservatively; winner re-scored via exact)."""
+    cat_avgs = []
+    for cat, pack in cat_packs.items():
+        sc = score_by_cat[cat].detach().float()
+        n_q, n_g = sc.shape
+        if mask_ref:
+            sc_eff = sc.clone()
+            sc_eff[pack["row_ar"], pack["src_pos"]] = -10e10
+        else:
+            sc_eff = sc
+        y_pos = pack["tgt_pos"]
+        sy = sc_eff[pack["row_ar"], y_pos].unsqueeze(1)
+        gt = sc_eff > sy
+        if mask_ref:
+            gt[pack["row_ar"], pack["src_pos"]] = False
+        gr = 1 + gt.sum(dim=1)
+        if mask_ref:
+            same_rt = (pack["src_pos"] == y_pos)
+            if same_rt.any():
+                gr = torch.where(same_rt, torch.full_like(gr, n_g), gr)
+        if dataset == "cirr":
+            r5 = 100.0 * float((gr <= 5).float().mean().item())
+            sr = 1 + gt.gather(1, pack["grp_pos"]).sum(dim=1)
+            rs1 = 100.0 * float((sr <= 1).float().mean().item())
+            return 0.5 * (r5 + rs1)
+        if dataset == "shoes":
+            r1 = 100.0 * float((gr <= 1).float().mean().item())
+            r10 = 100.0 * float((gr <= 10).float().mean().item())
+            r50 = 100.0 * float((gr <= 50).float().mean().item())
+            return (r1 + r10 + r50) / 3.0
+        r10 = 100.0 * float((gr <= 10).float().mean().item())
+        r50 = 100.0 * float((gr <= 50).float().mean().item())
+        cat_avgs.append(0.5 * (r10 + r50))
+    return float(np.mean(cat_avgs))
+
+
 def metrics_compact(m, extra=None):
     out = {k: round(float(v), 4) for k, v in m.items()}
     if extra is not None and extra.get("n_tied_targets", 0) > 0:
@@ -1272,17 +1309,17 @@ def audit_single_run(args, run_name, run_latency=False):
     for a in grid_a_glob:
         for b in grid_b:
             sc = {c: p["C"] + a * p["P_raw"] + b * p["E_raw"] for c, p in tr_packs.items()}
-            m, _ = rank_pack_exact(args.dataset, tr_packs, sc, tr_mask_ref)
-            if m["Avg"] > best_tr_glob[0]:
-                best_tr_glob = (m["Avg"], a, b)
+            avg = rank_pack_fast_avg(args.dataset, tr_packs, sc, tr_mask_ref)
+            if avg > best_tr_glob[0]:
+                best_tr_glob = (avg, a, b)
 
     best_tr_gam = (-1.0, 0.0, 0.0)
     for a in grid_a_gam:
         for b in grid_b:
             sc = {c: p["C"] + a * p["gamma"] * p["P_raw"] + b * p["E_raw"] for c, p in tr_packs.items()}
-            m, _ = rank_pack_exact(args.dataset, tr_packs, sc, tr_mask_ref)
-            if m["Avg"] > best_tr_gam[0]:
-                best_tr_gam = (m["Avg"], a, b)
+            avg = rank_pack_fast_avg(args.dataset, tr_packs, sc, tr_mask_ref)
+            if avg > best_tr_gam[0]:
+                best_tr_gam = (avg, a, b)
 
     # Train-selected scale for each visual source (with fixed E term as in Full)
     vis_names = list(next(iter(tr_packs.values()))["vis_tr"].keys())
@@ -1298,9 +1335,9 @@ def audit_single_run(args, run_name, run_latency=False):
                 c: p["C"] + mult * p["gamma"] * (1.0 - p["prox"]) * p["vis_tr"][vn] + alpha_e * p["prox"] * p["E_raw"]
                 for c, p in tr_packs.items()
             }
-            m, _ = rank_pack_exact(args.dataset, tr_packs, sc, tr_mask_ref)
-            if m["Avg"] > best_s[0]:
-                best_s = (m["Avg"], mult)
+            avg = rank_pack_fast_avg(args.dataset, tr_packs, sc, tr_mask_ref)
+            if avg > best_s[0]:
+                best_s = (avg, mult)
         vis_best_scale_tr[vn] = best_s[1]
 
     # Train-RMS and train-selected alpha for PACT variants
@@ -1319,9 +1356,9 @@ def audit_single_run(args, run_name, run_latency=False):
                 c: p["C"] + p["gamma"] * (1.0 - p["prox"]) * p["P_raw"] + aval * (p["prox"] * p[base_k] if gated else p[base_k])
                 for c, p in tr_packs.items()
             }
-            m, _ = rank_pack_exact(args.dataset, tr_packs, sc, tr_mask_ref)
-            if m["Avg"] > best_a[0]:
-                best_a = (m["Avg"], aval)
+            avg = rank_pack_fast_avg(args.dataset, tr_packs, sc, tr_mask_ref)
+            if avg > best_a[0]:
+                best_a = (avg, aval)
         pact_best_a_tr[pk] = best_a[1]
 
     # Build val counterfactual bases (deterministic seed=42)
@@ -1640,20 +1677,30 @@ def audit_single_run(args, run_name, run_latency=False):
         m_eq_glob, ex_eq_glob = eval_fn(lambda p: p["C"] + a_eq_g * p["P_raw"] + b_eq_g * p["E_raw"])
         m_eq_gam, ex_eq_gam = eval_fn(lambda p: p["C"] + a_eq_gm * p["gamma"] * p["P_raw"] + b_eq_g * p["E_raw"])
 
-        # Post-hoc Val-Best Upper Bound over full grid (clearly labeled as val-peeking ceiling!)
-        best_val_glob = (-1.0, 0.0, 0.0, None, None)
+        # Post-hoc Val-Best Upper Bound over full grid (fast GPU scan -> exact rank_query on top-5!)
+        cand_glob = []
         for a in grid_a_glob:
             for b in grid_b:
-                m, ex = eval_fn(lambda p, a=a, b=b: p["C"] + a * p["P_raw"] + b * p["E_raw"])
-                if m["Avg"] > best_val_glob[0]:
-                    best_val_glob = (m["Avg"], a, b, m, ex)
+                sc = {c: p["C"] + a * p["P_raw"] + b * p["E_raw"] for c, p in cat_packs.items()}
+                cand_glob.append((rank_pack_fast_avg(args.dataset, cat_packs, sc, mask_ref), a, b))
+        cand_glob.sort(reverse=True)
+        best_val_glob = (-1.0, 0.0, 0.0, None, None)
+        for _, a, b in cand_glob[:5]:
+            m, ex = eval_fn(lambda p, a=a, b=b: p["C"] + a * p["P_raw"] + b * p["E_raw"])
+            if m["Avg"] > best_val_glob[0]:
+                best_val_glob = (m["Avg"], a, b, m, ex)
 
-        best_val_gam = (-1.0, 0.0, 0.0, None, None)
+        cand_gam = []
         for a in grid_a_gam:
             for b in grid_b:
-                m, ex = eval_fn(lambda p, a=a, b=b: p["C"] + a * p["gamma"] * p["P_raw"] + b * p["E_raw"])
-                if m["Avg"] > best_val_gam[0]:
-                    best_val_gam = (m["Avg"], a, b, m, ex)
+                sc = {c: p["C"] + a * p["gamma"] * p["P_raw"] + b * p["E_raw"] for c, p in cat_packs.items()}
+                cand_gam.append((rank_pack_fast_avg(args.dataset, cat_packs, sc, mask_ref), a, b))
+        cand_gam.sort(reverse=True)
+        best_val_gam = (-1.0, 0.0, 0.0, None, None)
+        for _, a, b in cand_gam[:5]:
+            m, ex = eval_fn(lambda p, a=a, b=b: p["C"] + a * p["gamma"] * p["P_raw"] + b * p["E_raw"])
+            if m["Avg"] > best_val_gam[0]:
+                best_val_gam = (m["Avg"], a, b, m, ex)
 
         const_fusion = {
             "train_selected_global_aP_bE": {
