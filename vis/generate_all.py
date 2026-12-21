@@ -14,6 +14,8 @@ from pathlib import Path
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--output-dir", type=Path, default=Path("../CIR_data/analysis/vis_v41"))
+    p.add_argument("--from-meta", action="store_true",
+                   help="Re-render Fig. 4 rapidly from cached fig4_cases_meta.json without GPU re-mining.")
     p.add_argument("--skip-qualitative", action="store_true",
                    help="Skip Fig. 4 GPU qualitative case mining (runs Figs. 1-3 from JSONs only).")
     p.add_argument("--clean", action="store_true")
@@ -36,7 +38,10 @@ def main():
 
     for sc in scripts:
         print(f"\n>>> Running {sc} ...", flush=True)
-        subprocess.run([sys.executable, sc, "--output-dir", str(args.output_dir)], check=True)
+        cmd = [sys.executable, sc, "--output-dir", str(args.output_dir)]
+        if args.from_meta and sc.endswith("plot_fig4_qualitative_cases.py"):
+            cmd.append("--from-meta")
+        subprocess.run(cmd, check=True)
     print(f"\nAll figures generated under {args.output_dir}", flush=True)
 
 
