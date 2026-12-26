@@ -40,7 +40,7 @@ import assets
 from backbone import ClipTower
 from data import load_split
 from data_v2 import OnlineImageRowDataset, V2SplitStore
-from eval_v2 import active_protocols, build_v2_model
+from eval_v2 import active_protocols, load_v2_checkpoint
 from metrics import rank_query, summarize
 from runtime import write_json
 
@@ -96,18 +96,6 @@ def set_seed(seed=42):
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-
-
-def load_v2_checkpoint(ckpt_path, clip_path, device):
-    if not ckpt_path.exists():
-        raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
-    payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    meta = payload["meta"]
-    clip_tower = ClipTower(clip_path, device=device)
-    model = build_v2_model(meta, clip_tower).to(device)
-    model.load_exported_state(payload["model"])
-    model.eval()
-    return model, meta
 
 
 def project_plane(vecs, a1, a2, eps=1e-6):
