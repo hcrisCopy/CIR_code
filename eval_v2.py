@@ -28,11 +28,12 @@ from backbone import ClipTower
 from data import load_split
 from data_v2 import ImageRowDataset, OnlineImageRowDataset, V2SplitStore
 from metrics import PROTOCOL, circo_submission, cirr_submission, rank_query, scope_signature, summarize
+from model_opfc import OPFCModel, VARIANT_CONFIG_OPFC
 from model_v2 import CIRModelV2, VARIANT_CONFIG
 from model_v21 import CIRModelV21, VARIANT_CONFIG_V21
 from runtime import distributed, experiment_dir, synchronize, write_json
 
-ALL_VARIANTS = {**VARIANT_CONFIG, **VARIANT_CONFIG_V21}
+ALL_VARIANTS = {**VARIANT_CONFIG, **VARIANT_CONFIG_V21, **VARIANT_CONFIG_OPFC}
 
 
 def parse_args():
@@ -66,7 +67,7 @@ def parse_args():
     parser.add_argument("--qb-beta", type=float, default=0.0,
                         help="Static offline train Query-Bank Hubness calibration weight beta (0 disables; e.g. 0.50).")
     parser.add_argument("--qb-tau", type=float, default=14.0,
-                        help="InfoNCE-dual LSE temperature tau for offline train Query-Bank Hubness calibration.")
+                        help="Bidirectional Gibbs dual temperature tau (<=0 auto-locks to learned model.scale).")
     parser.add_argument("--qb-size", type=int, default=4096,
                         help="Max train queries per gallery pool for offline QB-Norm bank (seed=42).")
     parser.add_argument("--qb-mode", choices=["lse", "top20"], default="lse",
@@ -176,7 +177,7 @@ def encode_all_queries(model, store, queries, device, batch_size=256, num_worker
     q_vecs, aux_chunks = [], []
     use_dino_proto = model.flags["dino_proto"]
     use_dino_comp = model.flags.get("dino_comp", False)
-    is_v21 = isinstance(model, CIRModelV21)
+    is_v21 = isinstance(model, (CIRModelV21, OPFCModel))
     offset = 0
     for batch in tqdm(loader, desc="Encoding queries", disable=not show_progress, leave=False):
         bs = batch["pixel"].shape[0] if online else batch["global"].shape[0]
@@ -287,7 +288,7 @@ def evaluate_in_memory(model, bench, store, device, protocol="both",
                 sub_ref_rows = [ref_rows[i] for i in sub]
                 rhub = store.hub_slice(sub_ref_rows, device) if need_hub else None
                 rzca = store.zca_slice(sub_ref_rows, device) if need_zca else None
-                if isinstance(model, CIRModelV21):
+                if isinstance(model, (CIRModelV21, OPFCModel)):
                     scores = model.score_queries(
                         qv, g["vec"], aux=aux_sub, ref_hub=rhub, gal_hub=g["hub"],
                         ref_rows=sub_ref_rows, gal_rows=g["rows"], gal_dino=g["dino"],
@@ -377,7 +378,30 @@ def compute_train_qb_biases(model, data_root, assets_root, dataset, gal_union, d
 
 
 def build_v2_model(clip, variant, meta):
-    """Unified factory supporting V2.0 (`v2_*`), V2.1/V2.2 (`v21_*`, `v22_*`), V3 (`v3_*`), and V4 (`v4_*`)."""
+    """Unified factory supporting V2.0 (`v2_*`), V2.1/V2.2 (`v21_*`, `v22_*`), V3/V4, and OPFC (`opfc`)."""
+    if variant in VARIANT_CONFIG_OPFC:
+        return OPFCModel(
+            clip,
+            variant=variant,
+            dropout=meta.get("dropout", 0.5),
+            patch_drop=meta.get("patch_drop", 0.4),
+            feat_noise=meta.get("feat_noise", 0.25),
+            label_smoothing=meta.get("label_smoothing", 0.05),
+            kl_temp=meta.get("kl_temp", 0.1),
+            kl_weight=meta.get("kl_weight", 1.0),
+            online_vision=meta.get("online_vision", False),
+            unfreeze_vision_layers=meta.get("unfreeze_vision_layers", 0),
+            unfreeze_text_layers=meta.get("unfreeze_text_layers", 0),
+            grad_checkpoint=meta.get("grad_checkpoint", False),
+            clip_dropout=meta.get("clip_dropout", 0.0),
+            slot_ortho_weight=meta.get("slot_ortho_weight", 0.05),
+            slot_ortho_margin=meta.get("slot_ortho_margin", 0.30),
+            one_way_nce=meta.get("one_way_nce", False),
+            num_frames=meta.get("num_frames", 12),
+            off_plane_cap=meta.get("off_plane_cap", 0.0),
+            perp_reg=meta.get("perp_reg", 0.0),
+            ocwp_rho=meta.get("ocwp_rho", 0.0),
+        )
     if variant in VARIANT_CONFIG_V21:
         return CIRModelV21(
             clip,
@@ -521,17 +545,19 @@ def main():
             show_progress=(rank == 0), image_paths=ref_bench.image_paths,
         )
         qb_bank_sizes = None
+        eff_qb_tau = float(model.scale.detach().item()) if args.qb_tau <= 0.0 else float(args.qb_tau)
         if args.qb_beta > 0.0:
             qb_bank_sizes = compute_train_qb_biases(
                 model, args.data_root, args.assets_root, args.dataset, gal_union, device,
                 batch_size=args.batch_size, num_workers=args.num_workers,
-                qb_size=args.qb_size, qb_tau=args.qb_tau, qb_mode=args.qb_mode,
+                qb_size=args.qb_size, qb_tau=eff_qb_tau, qb_mode=args.qb_mode,
                 basis=meta.get("basis", "static"), show_progress=(rank == 0),
                 qb_dataset=qb_dataset, use_dict=use_dict, ssl_field=ssl_field, zca_eps=zca_eps,
             )
             if rank == 0:
                 print(
-                    f"Precomputed static train Query-Bank Hubness biases (src={qb_dataset}): {qb_bank_sizes}",
+                    f"Precomputed static train Query-Bank Dual-Partition biases "
+                    f"(src={qb_dataset}, tau={eff_qb_tau:.4f}): {qb_bank_sizes}",
                     flush=True,
                 )
 
@@ -540,7 +566,7 @@ def main():
             output = run_dir / "eval" / args.tag / bench.split / (f"first-{args.limit}" if args.limit else "all")
             if rank == 0:
                 qb_info = (
-                    f"qb={args.qb_mode}(src={qb_dataset},beta={args.qb_beta:g},tau={args.qb_tau:g},N={args.qb_size})"
+                    f"qb={args.qb_mode}(src={qb_dataset},beta={args.qb_beta:g},tau={eff_qb_tau:.4g},N={args.qb_size})"
                     if args.qb_beta > 0.0 else "qb=off"
                 )
                 ssl_info = f"zca(src={zca_dataset},field={ssl_field})" if need_zca else f"hub(src={hub_dataset})"
@@ -628,7 +654,7 @@ def main():
                         sub_ref_rows = [ref_rows[i] for i in idx]
                         rhub = store.hub_slice(sub_ref_rows, device) if need_hub else None
                         rzca = store.zca_slice(sub_ref_rows, device) if need_zca else None
-                        if isinstance(model, CIRModelV21):
+                        if isinstance(model, (CIRModelV21, OPFCModel)):
                             scores = model.score_queries(
                                 qv, g["vec"], aux=aux_sub, ref_hub=rhub, gal_hub=g["hub"],
                                 ref_rows=sub_ref_rows, gal_rows=g["rows"], gal_dino=g["dino"],
@@ -702,7 +728,7 @@ def main():
                     "edit_rank": eval_edit_rank,
                     "no_ssl_score": bool(args.no_ssl_score),
                     "qb_beta": args.qb_beta,
-                    "qb_tau": args.qb_tau,
+                    "qb_tau": eff_qb_tau,
                     "qb_size": args.qb_size,
                     "qb_mode": args.qb_mode,
                     "qb_bank_sizes": qb_bank_sizes,

@@ -48,6 +48,7 @@ from data_v2 import (
     move_batch,
 )
 from eval_v2 import ALL_VARIANTS, build_v2_model, evaluate_in_memory
+from model_opfc import OPFCModel
 from model_v21 import CIRModelV21
 from runtime import (
     distributed,
@@ -136,6 +137,14 @@ def parse_args():
                         help="Visual-neighborhood chunk size for hard-batch sampling (0 = random shuffle).")
     parser.add_argument("--wrf-rho", type=float, default=0.03,
                         help="WRF/SAM adversarial weight perturbation radius (0 disables WRF).")
+    parser.add_argument("--num-frames", type=int, default=12,
+                        help="Number of incoherent visual frame basis slots U for OPFC.")
+    parser.add_argument("--off-plane-cap", type=float, default=0.0,
+                        help="Smooth spectral norm cap on off-plane residual q_perp in OPFC (0 disables).")
+    parser.add_argument("--perp-reg", type=float, default=0.0,
+                        help="James-Stein L2 shrinkage weight on ||q_perp||^2 in OPFC (0 disables).")
+    parser.add_argument("--ocwp-rho", type=float, default=0.0,
+                        help="1x-cost Orthogonal-Complement Worst-Case Perturbation radius in P_perp (0 disables).")
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--basis", choices=["static", "displacement"], default="static")
     parser.add_argument("--zca-eps", type=float, default=0.05,
@@ -373,7 +382,7 @@ def resolve_v3_hparams(args):
     if plain_composer:
         slot_ortho_weight = 0.0
     elif args.slot_ortho_weight < 0.0:
-        slot_ortho_weight = 0.05 if (args.variant.startswith(("v3_", "v4_")) and add_erase) else 0.0
+        slot_ortho_weight = 0.05 if (args.variant == "opfc" or (args.variant.startswith(("v3_", "v4_")) and add_erase)) else 0.0
     else:
         slot_ortho_weight = float(args.slot_ortho_weight)
     if args.edit_alpha < 0.0:
@@ -424,6 +433,10 @@ def build_meta(args, epoch, best_score):
         "ref_margin": args.ref_margin,
         "hard_cluster_size": args.hard_cluster_size,
         "wrf_rho": args.wrf_rho,
+        "num_frames": int(args.num_frames),
+        "off_plane_cap": float(args.off_plane_cap),
+        "perp_reg": float(args.perp_reg),
+        "ocwp_rho": float(args.ocwp_rho),
         "online_vision": args.online_vision,
         "unfreeze_vision_layers": args.unfreeze_vision_layers if args.online_vision else 0,
         "unfreeze_text_layers": args.unfreeze_text_layers,
@@ -461,7 +474,7 @@ def main():
 
         cfg = run_config(
             args, train_bench, rank,
-            sources=("model_v2.py", "model_v21.py", "data_v2.py", "train_v2.py", "eval_v2.py", "data.py", "metrics.py"),
+            sources=("model_v2.py", "model_v21.py", "model_opfc.py", "data_v2.py", "train_v2.py", "eval_v2.py", "data.py", "metrics.py"),
             model_dir=args.clip_path,
         )
 
@@ -548,8 +561,8 @@ def main():
             if len(train_loader) == 0:
                 raise ValueError(f"Training set ({len(train_ds)}) is smaller than batch size ({args.batch_size * world}).")
 
-            if args.online_vision and not args.variant.startswith(("v21_", "v22_", "v3_", "v4_")):
-                raise ValueError("--online-vision is only supported for V2.1/V2.2/V3/V4 variants.")
+            if args.online_vision and not args.variant.startswith(("v21_", "v22_", "v3_", "v4_", "opfc")):
+                raise ValueError("--online-vision is only supported for V2.1/V2.2/V3/V4/OPFC variants.")
             clip = ClipTower(args.clip_path, need_text=True, need_vision=args.online_vision).to(device)
             model_cfg = {**vars(args), **resolve_v3_hparams(args)}
             raw_model = build_v2_model(clip, args.variant, model_cfg).to(device)
@@ -559,7 +572,7 @@ def main():
                 if world > 1 else raw_model
             )
 
-            if isinstance(raw_model, CIRModelV21):
+            if isinstance(raw_model, (CIRModelV21, OPFCModel)):
                 param_groups = raw_model.parameter_groups(
                     args.text_lr, args.head_lr, args.weight_decay,
                     vision_lr=args.vision_lr, llrd=args.llrd,
@@ -611,7 +624,8 @@ def main():
                     f"anneal_k={v3_hp['twin_anneal_k']:g} edit_a={v3_hp['edit_alpha']:g}(r={v3_hp['edit_rank']}) "
                     f"ortho={v3_hp['slot_ortho_weight']:g} npool={int(v3_hp['norm_proto_pool'])} "
                     f"one_way={int(args.one_way_nce)} kl={args.kl_weight:g} "
-                    f"wrf={args.wrf_rho:g} ema={args.ema_decay:g} | "
+                    f"wrf={args.wrf_rho:g} ocwp={args.ocwp_rho:g} "
+                    f"cap={args.off_plane_cap:g} preg={args.perp_reg:g} ema={args.ema_decay:g} | "
                     f"params: text={n_text/1e6:.1f}M ({txt_tag}) {vis_info} head={n_head/1e6:.2f}M | {train_dir}",
                     flush=True,
                 )
@@ -622,12 +636,16 @@ def main():
                     sampler.set_epoch(epoch)
                 ddp_model.train()
                 active_wrf = (args.wrf_rho > 0.0) and (epoch > args.warmup_epochs)
+                active_ocwp = (args.ocwp_rho > 0.0) and (epoch > args.warmup_epochs)
+                if isinstance(raw_model, OPFCModel):
+                    raw_model.set_ocwp_active(active_ocwp)
 
                 metric_sums = {}
                 steps = 0
+                mode_tag = " [WRF]" if active_wrf else (" [OCWP]" if active_ocwp else "")
                 bar = tqdm(
                     train_loader,
-                    desc=f"Epoch {epoch:02d}/{args.epochs:02d}{' [WRF]' if active_wrf else ''}",
+                    desc=f"Epoch {epoch:02d}/{args.epochs:02d}{mode_tag}",
                     disable=(rank != 0),
                 )
                 for raw_batch in bar:
