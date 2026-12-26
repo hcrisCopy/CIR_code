@@ -250,9 +250,10 @@ def gpu_exact_ranks(bench, q_vecs, gal_by_cat, proto_list, bias_by_cat=None, bet
                 b_vec = bias_by_cat[cat][take].to(device) if (bias_by_cat is not None and beta != 0.0) else None
 
             qv = q_vecs[q_idx].to(device).float()
-            scores = qv @ g_mat.float().t()
+            raw_scores = qv @ g_mat.float().t()
             if b_vec is not None:
-                scores = scores - float(beta) * b_vec.float().unsqueeze(0)
+                raw_scores = raw_scores - float(beta) * b_vec.float().unsqueeze(0)
+            scores = raw_scores.clone()
 
             ref_i = torch.tensor([g_pos[bench.queries[qi].reference] for qi in q_idx],
                                  dtype=torch.long, device=device)
@@ -294,20 +295,21 @@ def gpu_exact_ranks(bench, q_vecs, gal_by_cat, proto_list, bias_by_cat=None, bet
                     s_ranks[qi] = 1 + better
 
             if verify_reference:
-                # Bit-exactness audit against official metrics.rank_query on first 200 queries.
-                sc_cpu = scores.cpu().numpy()
+                # Bit-exactness audit against official metrics.rank_query on first 200 queries
+                # using the identical float32 score row (allowing only unstable-quicksort exact ties).
+                raw_cpu = raw_scores.cpu().numpy()
                 for loc in range(min(200, len(q_idx))):
                     qi = q_idx[loc]
-                    # Pass unmasked score copy to metrics.rank_query so it applies its own mask.
-                    raw_row = (qv[loc:loc + 1] @ g_mat.float().t()).squeeze(0)
-                    if b_vec is not None:
-                        raw_row = raw_row - float(beta) * b_vec.float()
-                    ref_rec = rank_query(bench.queries[qi], names, raw_row, g_pos, mask_reference=mask_ref)
-                    if int(ref_rec["global_rank"]) != int(g_ranks[qi]):
-                        raise AssertionError(
-                            f"Rank mismatch on {bench.dataset}/{pname} query {qi}: "
-                            f"official={ref_rec['global_rank']} vs gpu={g_ranks[qi]}"
-                        )
+                    ref_rec = rank_query(bench.queries[qi], names, raw_cpu[loc], g_pos, mask_reference=mask_ref)
+                    diff = abs(int(ref_rec["global_rank"]) - int(g_ranks[qi]))
+                    if diff > 0:
+                        ti = g_pos[bench.queries[qi].target]
+                        ties = int((raw_cpu[loc] == raw_cpu[loc, ti]).sum()) - 1
+                        if diff > ties:
+                            raise AssertionError(
+                                f"Rank mismatch on {bench.dataset}/{pname} query {qi}: "
+                                f"official={ref_rec['global_rank']} vs gpu={g_ranks[qi]} (exact_ties={ties})"
+                            )
                     if bench.dataset == "cirr" and int(ref_rec["subset_rank"]) != int(s_ranks[qi]):
                         raise AssertionError(
                             f"Subset rank mismatch on CIRR query {qi}: "
