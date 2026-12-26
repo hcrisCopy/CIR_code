@@ -144,7 +144,9 @@ def parse_args():
     parser.add_argument("--perp-reg", type=float, default=0.0,
                         help="James-Stein L2 shrinkage weight on ||q_perp||^2 in OPFC (0 disables).")
     parser.add_argument("--ocwp-rho", type=float, default=0.0,
-                        help="1x-cost Orthogonal-Complement Worst-Case Perturbation radius in P_perp (0 disables).")
+                        help="Optional output-space P_perp perturbation radius for ablation (0 disables).")
+    parser.add_argument("--perp-sam-eta", type=float, default=1.0,
+                        help="Subspace-SAM P_perp ascent amplification factor eta_perp (1.0=isotropic SAM, e.g. 2.0=Subspace-SAM).")
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--basis", choices=["static", "displacement"], default="static")
     parser.add_argument("--zca-eps", type=float, default=0.05,
@@ -240,14 +242,19 @@ def build_scheduler(optimizer, total_steps, warmup_steps):
 
 
 def step_with_optional_wrf(ddp_model, batch, optimizer, grad_clip, wrf_rho, active_wrf):
-    """Run one optimization step with optional DDP-safe two-pass WRF/SAM weight perturbation."""
+    """Run one optimization step with optional DDP-safe two-pass SAM / Subspace-SAM perturbation."""
+    raw = ddp_model.module if hasattr(ddp_model, "module") else ddp_model
+    use_two_pass = bool(active_wrf and wrf_rho > 0.0)
+    if hasattr(raw, "set_sam_pass1"):
+        raw.set_sam_pass1(use_two_pass)
+
     optimizer.zero_grad(set_to_none=True)
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         loss, metrics = ddp_model(batch)
     loss.backward()
 
     trainable = [p for p in ddp_model.parameters() if p.requires_grad and p.grad is not None]
-    if active_wrf and wrf_rho > 0.0 and trainable:
+    if use_two_pass and trainable:
         # Step 1: ascend to worst-case neighborhood theta + e_w (grads already synced by DDP).
         grad_norm = torch.norm(torch.stack([p.grad.detach().float().norm(2) for p in trainable]), 2)
         scale = wrf_rho / (grad_norm + 1e-12)
@@ -258,7 +265,9 @@ def step_with_optional_wrf(ddp_model, batch, optimizer, grad_clip, wrf_rho, acti
                 p.add_(e_w)
                 eps_list.append(e_w)
 
-        # Step 2: compute gradient at perturbed weights, restore original weights, and step.
+        # Step 2: compute exact unmodified gradient at perturbed weights, restore weights, and step.
+        if hasattr(raw, "set_sam_pass1"):
+            raw.set_sam_pass1(False)
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             loss_adv, _ = ddp_model(batch)
@@ -266,6 +275,8 @@ def step_with_optional_wrf(ddp_model, batch, optimizer, grad_clip, wrf_rho, acti
         with torch.no_grad():
             for p, e_w in zip(trainable, eps_list):
                 p.sub_(e_w)
+    elif hasattr(raw, "set_sam_pass1"):
+        raw.set_sam_pass1(False)
 
     if grad_clip > 0.0:
         torch.nn.utils.clip_grad_norm_(ddp_model.parameters(), grad_clip)
@@ -437,6 +448,7 @@ def build_meta(args, epoch, best_score):
         "off_plane_cap": float(args.off_plane_cap),
         "perp_reg": float(args.perp_reg),
         "ocwp_rho": float(args.ocwp_rho),
+        "perp_sam_eta": float(args.perp_sam_eta),
         "online_vision": args.online_vision,
         "unfreeze_vision_layers": args.unfreeze_vision_layers if args.online_vision else 0,
         "unfreeze_text_layers": args.unfreeze_text_layers,
@@ -624,7 +636,7 @@ def main():
                     f"anneal_k={v3_hp['twin_anneal_k']:g} edit_a={v3_hp['edit_alpha']:g}(r={v3_hp['edit_rank']}) "
                     f"ortho={v3_hp['slot_ortho_weight']:g} npool={int(v3_hp['norm_proto_pool'])} "
                     f"one_way={int(args.one_way_nce)} kl={args.kl_weight:g} "
-                    f"wrf={args.wrf_rho:g} ocwp={args.ocwp_rho:g} "
+                    f"wrf={args.wrf_rho:g}(eta={args.perp_sam_eta:g}) ocwp={args.ocwp_rho:g} "
                     f"cap={args.off_plane_cap:g} preg={args.perp_reg:g} ema={args.ema_decay:g} | "
                     f"params: text={n_text/1e6:.1f}M ({txt_tag}) {vis_info} head={n_head/1e6:.2f}M | {train_dir}",
                     flush=True,
@@ -642,7 +654,10 @@ def main():
 
                 metric_sums = {}
                 steps = 0
-                mode_tag = " [WRF]" if active_wrf else (" [OCWP]" if active_ocwp else "")
+                mode_tag = (
+                    (f" [SubSAM x{args.perp_sam_eta:g}]" if abs(args.perp_sam_eta - 1.0) > 1e-6 else " [WRF]")
+                    if active_wrf else (" [OCWP]" if active_ocwp else "")
+                )
                 bar = tqdm(
                     train_loader,
                     desc=f"Epoch {epoch:02d}/{args.epochs:02d}{mode_tag}",
@@ -731,10 +746,11 @@ def main():
                     mrc_str = f" mrc={train_metrics['mrc']:.3f}" if train_metrics.get("mrc", 0.0) > 0.0 else ""
                     ortho_str = f" ortho={train_metrics['ortho']:.3f}" if train_metrics.get("ortho", 0.0) > 0.0 else ""
                     rank_str = f" srank={train_metrics['slot_rank']:.2f}" if "slot_rank" in train_metrics else ""
+                    lam_str = f" lam_p={train_metrics['lam_perp']:.3f}" if "lam_perp" in train_metrics else ""
                     mark = " ★ NEW BEST" if improved else ""
                     print(
                         f"[Ep {epoch:02d}/{args.epochs:02d}] "
-                        f"loss={train_metrics['total']:.3f} (nce={train_metrics['nce']:.3f} kl={train_metrics['kl']:.3f}{mrc_str}{ortho_str} phi={train_metrics['phi']:.3f}) | "
+                        f"loss={train_metrics['total']:.3f} (nce={train_metrics['nce']:.3f} kl={train_metrics['kl']:.3f}{mrc_str}{ortho_str} phi={train_metrics['phi']:.3f}{lam_str}) | "
                         f"gal_cos={train_metrics['gal_cos']:.3f} tau={train_metrics['scale']:.1f} "
                         f"alpha={train_metrics['dino_alpha']:.3f} gamma={train_metrics['hub_gamma']:.3f}{gate_str}{rank_str} | "
                         f"{val_str} | {train_sec:.0f}s+{val_sec:.0f}s{mark}",
