@@ -398,10 +398,6 @@ def build_v2_model(clip, variant, meta):
             slot_ortho_margin=meta.get("slot_ortho_margin", 0.30),
             one_way_nce=meta.get("one_way_nce", False),
             num_frames=meta.get("num_frames", 12),
-            off_plane_cap=meta.get("off_plane_cap", 0.0),
-            perp_reg=meta.get("perp_reg", 0.0),
-            ocwp_rho=meta.get("ocwp_rho", 0.0),
-            perp_sam_eta=meta.get("perp_sam_eta", 1.0),
         )
     if variant in VARIANT_CONFIG_V21:
         return CIRModelV21(

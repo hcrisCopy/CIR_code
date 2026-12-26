@@ -1,30 +1,31 @@
-"""Orthogonal-Plane Factorized Frame CIR (OPFC v2): Pure Single-Backbone Subspace Retrieval.
+"""Pre-Collapse Factorized Transport & Bidirectional Gibbs CIR (Pure Two-Module Single-Backbone).
 
 Unifies Composed Image Retrieval on a single CLIP-ViT-H/14 hypersphere (ZERO DINOv3, ZERO Pillar 2,
-ZERO COMBINER SAA/UPC, ZERO Add-and-Erase) into two tightly coupled geometric components:
+ZERO COMBINER SAA/UPC, ZERO Add-and-Erase) into two tightly coupled geometric modules:
 
-  1. Subspace-Factorized Orthogonal-Plane Composition (IncoherentVisualFrame + IncoherentTextFrame
-     + OrthogonalPlaneComposer):
-     * Visual U-Frame F_V in S^{(d-1) x U}: partitioned multi-carrier readout over [CLS; cpatch;
-       cvalue] via geometry-preserving multi-head carrier routing (values stay strictly unscrambled
-       CLIP carriers at step 0), regularized by Welch-margin incoherence L_frame(F).
+  1. Pre-Collapse Multi-Carrier Factorized Transport (IncoherentVisualFrame + IncoherentTextFrame
+     + FactorizedFrameComposer):
+     * Visual U-Frame F_V in S^{(d-1) x U}: partitioned multi-carrier readout over pre-collapse
+       [CLS; cpatch; cvalue] via geometry-preserving multi-head carrier routing (values stay
+       strictly unscrambled CLIP carriers at step 0), constrained by Welch-margin incoherence
+       potential L_frame(F).
      * Text U-Frame E_T in S^{(d-1) x U}: matched multi-carrier readout over [EOS; word tokens].
-     * Full-Rank Subspace Transport & James-Stein Off-Plane Shrinkage: F_r undergoes word-level
-       cross-attention and edit-conditioned 256-patch spatial re-grounding, fuses slotwise with
-       E_T at full O(1) scale (z = h_bar + q_skip * v_r), and explicitly decomposes on
-       P(r, T) (+) P_perp(r, T) where P(r, T) = span(v_r, e_T):
-           z_par  = Pi_{P}(z),      z_perp = Pi_{P_perp}(z),
-           q      = Normalize( z_par + lambda_perp(v_r, e_T) * z_perp ),
-       with bounded query-adaptive James-Stein shrinkage lambda_perp in [0.25, 1.0].
+     * Query composition: word-level cross-attention -> edit-conditioned 256-patch spatial
+       re-grounding -> full-rank slotwise transport gate + query-adaptive reference anchor ->
+       single query vector q in S^{d-1}.
+     * Gallery indexing: lightweight slot reliability gate + global residual anchor -> single
+       offline gallery vector v_j in S^{d-1}.
 
-  2. Local-Manifold Symmetric Bidirectional Gibbs Energy, Subspace-SAM & Exact Dual-Partition Scoring:
-     * Trained on Voronoi visual-neighborhood batches with symmetric bidirectional [targets|refs]
-       Gibbs contrastive loss L_Bi-Gibbs, target-frame Frobenius metric isometry L_iso, and
-       anisotropic Subspace-Targeted Flatness (Subspace-SAM: amplifies ascent gradient inside the
-       (d-2)-D overfitting complement P_perp by eta_perp while preserving crisp 2-D in-plane fit).
-     * Inference restores the exact zero-free-parameter symmetric Gibbs log-posterior at
-       tau = tau_train, beta = 0.50:
+  2. Local-Manifold Symmetric Bidirectional Gibbs Energy & Exact Dual-Partition Scoring:
+     * Training: on spherical Voronoi visual-neighborhood batches (hc=8), jointly minimizes
+       symmetric bidirectional [targets | refs] Gibbs contrastive energy L_Bi-Gibbs and target-frame
+       Frobenius local metric isometry KL L_iso.
+     * Inference: evaluates the exact zero-free-parameter MAP log-posterior of the same symmetric
+       Gibbs distribution at tau = tau_train, beta = 0.50:
            s*(q, v_j) = q^T v_j - (1 / (2 * tau_train)) * log E_{q'}[exp(tau_train * q'^T v_j)].
+
+Also exposes `--variant opfc_plain` (global [CLS]+[EOS] gated residual MLP) inside the exact same
+codebase for 100%-parity 2x2 factorial ablations.
 """
 
 import math
@@ -34,7 +35,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from model_v21 import masked_smooth_ce, slot_decorrelation_loss
+from model_v21 import PlainGlobalComposer, masked_smooth_ce, slot_decorrelation_loss
 from spec import CLIP_DIM, CLIP_TOKENS
 
 
@@ -50,24 +51,18 @@ VARIANT_CONFIG_OPFC = {
         plain_composer=False,
         opfc=True,
     ),
+    "opfc_plain": dict(
+        dino_comp=False,
+        dual_kl=False,
+        pperp=False,
+        zca_ssl=False,
+        add_erase=False,
+        twin_anneal=False,
+        edit_subspace=False,
+        plain_composer=True,
+        opfc=True,
+    ),
 }
-
-
-def orthonormal_plane_basis(a1, a2, eps=1e-6):
-    """Gram-Schmidt orthonormal basis (u1, u2) spanning the 2D semantic plane P = span(a1, a2)."""
-    u1 = F.normalize(a1.float(), dim=-1, eps=eps)
-    v2 = a2.float() - (a2.float() * u1).sum(dim=-1, keepdim=True) * u1
-    v2_norm = v2.norm(dim=-1, keepdim=True)
-    u2 = torch.where(v2_norm > 1e-5, v2 / v2_norm.clamp_min(eps), torch.zeros_like(v2))
-    return u1, u2
-
-
-def project_orthogonal_complement(x, u1, u2):
-    """Project vector x onto P_perp = span(u1, u2)^perp using detached orthonormal basis (u1, u2)."""
-    xf = x.float()
-    c1 = (xf * u1).sum(dim=-1, keepdim=True)
-    c2 = (xf * u2).sum(dim=-1, keepdim=True)
-    return xf - c1 * u1 - c2 * u2
 
 
 class MultiHeadCarrierRouting(nn.Module):
@@ -115,7 +110,7 @@ class MultiHeadCarrierRouting(nn.Module):
 
 
 class IncoherentVisualFrame(nn.Module):
-    """Partitioned multi-carrier visual U-frame over [CLS; cpatch; cvalue] (zero COMBINER SAA)."""
+    """Partitioned multi-carrier visual U-frame over pre-collapse [CLS; cpatch; cvalue]."""
 
     def __init__(self, dim=CLIP_DIM, num_frames=12, num_heads=8, dropout=0.45,
                  patch_drop=0.20, feat_noise=0.0):
@@ -130,7 +125,7 @@ class IncoherentVisualFrame(nn.Module):
         self.patch_drop = float(patch_drop)
         self.feat_noise = float(feat_noise)
 
-        # Global carrier views (zero-init residual keeps step-0 CLIP hypersphere exact).
+        # Global carrier views (zero-init residual preserves step-0 CLIP hypersphere).
         self.glob_norm = nn.LayerNorm(dim)
         self.glob_views = nn.Sequential(
             nn.Dropout(dropout),
@@ -205,7 +200,7 @@ class IncoherentVisualFrame(nn.Module):
 
 
 class IncoherentTextFrame(nn.Module):
-    """Matched multi-carrier text U-frame over [EOS; word tokens] (zero COMBINER SAA)."""
+    """Matched multi-carrier text U-frame over [EOS; word tokens]."""
 
     def __init__(self, dim=CLIP_DIM, num_frames=12, num_heads=8, dropout=0.45):
         super().__init__()
@@ -245,21 +240,18 @@ class IncoherentTextFrame(nn.Module):
         return torch.cat([e_glob, e_word], dim=1)  # [B, U, D]
 
 
-class OrthogonalPlaneComposer(nn.Module):
-    """Full-rank frame transport + explicit P(r, T) (+) P_perp(r, T) James-Stein shrinkage head.
+class FactorizedFrameComposer(nn.Module):
+    """Word-level edit -> 256-patch spatial re-grounding -> full-rank slotwise transport.
 
-    Eliminates COMBINER's compose_saa1/2 + RemainGate + Add-and-Erase stack while maintaining
+    Eliminates COMBINER's SAA/UPC, RemainGate, and Add-and-Erase stack while maintaining
     full O(1) carrier gradient flow on both gallery and query from step 0.
     """
 
-    def __init__(self, dim=CLIP_DIM, num_heads=8, dropout=0.45, off_plane_cap=0.0,
-                 shrink_min=0.25):
+    def __init__(self, dim=CLIP_DIM, num_heads=8, dropout=0.45):
         super().__init__()
         self.dim = int(dim)
-        self.off_plane_cap = float(off_plane_cap)
-        self.shrink_min = float(shrink_min)
 
-        # Gallery side: direct per-slot reliability gate + safe global residual anchor (init 1.20).
+        # Gallery side: per-slot reliability gate + safe global residual anchor (init 1.20).
         self.gal_gate = nn.Sequential(
             nn.LayerNorm(dim * 2),
             nn.Linear(dim * 2, dim // 4),
@@ -278,7 +270,7 @@ class OrthogonalPlaneComposer(nn.Module):
         nn.init.zeros_(self.txt_attn.out_proj.bias)
         self.txt_drop = nn.Dropout(dropout)
 
-        # Query Step 2: Text-conditioned U-frame re-grounds over all 256 fused spatial tokens.
+        # Query Step 2: Edit-conditioned U-frame re-grounds over all 256 fused spatial tokens.
         self.sp_q_norm = nn.LayerNorm(dim)
         self.sp_kv_norm = nn.LayerNorm(dim)
         self.sp_pos_emb = nn.Parameter(torch.zeros(1, CLIP_TOKENS, dim))
@@ -297,7 +289,7 @@ class OrthogonalPlaneComposer(nn.Module):
             nn.Sigmoid(),
         )
 
-        # Query Step 4a: Query-adaptive reference global anchor skip in [0.0, 0.80] (init 0.40).
+        # Query Step 4: Query-adaptive reference global anchor skip in [0.0, 0.80] (init 0.40).
         self.q_skip_gate = nn.Sequential(
             nn.LayerNorm(dim * 2),
             nn.Dropout(dropout),
@@ -308,20 +300,6 @@ class OrthogonalPlaneComposer(nn.Module):
         )
         nn.init.zeros_(self.q_skip_gate[-1].weight)
         nn.init.zeros_(self.q_skip_gate[-1].bias)
-
-        # Query Step 4b: Bounded James-Stein off-plane shrinkage gate lambda_perp in [shrink_min, 1.0].
-        # Initialized near 0.78 so z_perp receives strong learning gradients from step 0 while being
-        # free to shrink down on fine-grained datasets where P_perp overfits 14x faster than P.
-        self.shrink_gate = nn.Sequential(
-            nn.LayerNorm(dim * 3),
-            nn.Dropout(dropout),
-            nn.Linear(dim * 3, dim // 4),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(dim // 4, 1),
-        )
-        nn.init.zeros_(self.shrink_gate[-1].weight)
-        nn.init.constant_(self.shrink_gate[-1].bias, 0.85)
 
     @property
     def skip_gal(self):
@@ -335,7 +313,7 @@ class OrthogonalPlaneComposer(nn.Module):
         v_gal = F.normalize(pooled + self.skip_gal.to(tgt_global.dtype) * tgt_global, dim=-1)
         return v_gal, tgt_slots
 
-    def compose_query(self, f_ref, ref_global, v_ref, spatial_256, patch_mask,
+    def compose_query(self, f_ref, ref_global, spatial_256, patch_mask,
                       f_mod, text_words, text_mask, text_eos):
         # 1. Word-level cross-attention updates reference U-frame with edit semantics.
         ctx_t, _ = self.txt_attn(
@@ -347,7 +325,7 @@ class OrthogonalPlaneComposer(nn.Module):
         )
         f_edit = F.normalize(f_ref + self.txt_drop(ctx_t), dim=-1)
 
-        # 2. Edit-conditioned 256-patch spatial re-grounding verifies unedited visual regions.
+        # 2. Edit-conditioned 256-patch spatial re-grounding anchors unedited visual regions.
         q_sp = self.sp_q_norm(f_edit + f_mod)
         kv_sp = self.sp_kv_norm(
             spatial_256 + self.sp_pos_emb[:, :spatial_256.shape[1], :].to(spatial_256.dtype)
@@ -355,51 +333,33 @@ class OrthogonalPlaneComposer(nn.Module):
         ctx_s, _ = self.sp_attn(q_sp, kv_sp, kv_sp, key_padding_mask=~patch_mask, need_weights=False)
         f_hat = F.normalize(f_edit + self.sp_drop(ctx_s), dim=-1)
 
-        # 3. Direct slotwise frame transport (full O(1) visual & text frame flow from step 0).
+        # 3. Direct slotwise frame transport + query-adaptive reference global anchor.
         t_in = torch.cat([f_hat, f_mod, f_hat * f_mod], dim=-1)
         w_rm = self.transport_gate(t_in)  # [B, U, 2]
         h_slots = w_rm[..., 0:1] * f_hat + w_rm[..., 1:2] * f_mod  # [B, U, D]
         h_bar = F.normalize(h_slots.mean(dim=1).float(), dim=-1, eps=1e-6)
 
-        # 4. Explicit P(r, T) (+) P_perp(r, T) decomposition with James-Stein off-plane shrinkage.
         q_skip = 0.80 * torch.sigmoid(
             self.q_skip_gate(torch.cat([ref_global, text_eos], dim=-1)).float()
         )
-        z = h_bar + q_skip * ref_global.float()
-
-        with torch.no_grad():
-            u1, u2 = orthonormal_plane_basis(v_ref, text_eos)
-        z_par = (z * u1).sum(dim=-1, keepdim=True) * u1 + (z * u2).sum(dim=-1, keepdim=True) * u2
-        z_perp = z - z_par
-
-        shrink_in = torch.cat([v_ref, text_eos, h_bar.to(v_ref.dtype)], dim=-1)
-        lam_perp = self.shrink_min + (1.0 - self.shrink_min) * torch.sigmoid(
-            self.shrink_gate(shrink_in).float()
-        )
-        q_perp_raw = lam_perp * z_perp
-
-        if self.off_plane_cap > 0.0:
-            cap = self.off_plane_cap
-            r = q_perp_raw.norm(dim=-1, keepdim=True)
-            q_perp_raw = q_perp_raw * (cap / torch.sqrt(cap * cap + r * r))
-
-        q_vec = F.normalize(z_par + q_perp_raw, dim=-1, eps=1e-6).to(ref_global.dtype)
-        return q_vec, h_slots, q_skip, q_perp_raw, lam_perp, (u1, u2)
+        q_vec = F.normalize(h_bar + q_skip * ref_global.float(), dim=-1, eps=1e-6).to(ref_global.dtype)
+        return q_vec, h_slots, q_skip
 
 
 class OPFCModel(nn.Module):
-    """Full Orthogonal-Plane Factorized Frame CIR model (DDP-safe, zero unused params)."""
+    """Pure two-module single-backbone CIR model (DDP-safe, zero unused parameters)."""
 
     def __init__(self, clip_tower, variant="opfc", dropout=0.45, patch_drop=0.20,
                  feat_noise=0.0, label_smoothing=0.05, kl_temp=0.1, kl_weight=1.0,
                  online_vision=False, unfreeze_vision_layers=16, unfreeze_text_layers=0,
                  grad_checkpoint=False, clip_dropout=0.0, slot_ortho_weight=0.05,
-                 slot_ortho_margin=0.30, one_way_nce=False, num_frames=12,
-                 off_plane_cap=0.0, perp_reg=0.0, ocwp_rho=0.0, perp_sam_eta=1.0):
+                 slot_ortho_margin=0.30, one_way_nce=False, num_frames=12):
         super().__init__()
         if variant not in VARIANT_CONFIG_OPFC:
             raise ValueError(f"Unknown OPFC variant {variant!r}; choose from {sorted(VARIANT_CONFIG_OPFC)}.")
+        cfg = VARIANT_CONFIG_OPFC[variant]
         self.variant = variant
+        self.plain_composer = bool(cfg["plain_composer"])
         self.online_vision = bool(online_vision)
         self.unfreeze_vision_layers = int(unfreeze_vision_layers) if self.online_vision else 0
         self.unfreeze_text_layers = int(unfreeze_text_layers)
@@ -407,20 +367,13 @@ class OPFCModel(nn.Module):
         self.label_smoothing = float(label_smoothing)
         self.kl_temp = float(kl_temp)
         self.kl_weight = float(kl_weight)
-        self.slot_ortho_weight = float(slot_ortho_weight)
+        self.slot_ortho_weight = 0.0 if self.plain_composer else float(slot_ortho_weight)
         self.slot_ortho_margin = float(slot_ortho_margin)
         self.one_way_nce = bool(one_way_nce)
         self.num_frames = int(num_frames)
-        self.off_plane_cap = float(off_plane_cap)
-        self.perp_reg = float(perp_reg)
-        self.ocwp_rho = float(ocwp_rho)
-        self.perp_sam_eta = float(perp_sam_eta)
-        self.ocwp_active = False   # Optional output-space ablation toggle.
-        self.sam_pass1 = False     # Toggled by train_v2 during Subspace-SAM ascent pass.
         self.edit_alpha = 0.0
         self.twin_anneal_k = 0.0
         self.edit_rank = 0
-        self.plain_composer = False
 
         self.flags = {
             "dual_kl": False,
@@ -433,7 +386,7 @@ class OPFCModel(nn.Module):
             "edit_subspace": False,
             "add_erase": False,
             "twin_anneal": False,
-            "plain_composer": False,
+            "plain_composer": self.plain_composer,
             "one_way_nce": self.one_way_nce,
             "opfc": True,
         }
@@ -452,27 +405,23 @@ class OPFCModel(nn.Module):
                 attn_dropout=self.clip_dropout,
             )
 
-        self.visual = IncoherentVisualFrame(
-            dim=CLIP_DIM, num_frames=self.num_frames, num_heads=8,
-            dropout=dropout, patch_drop=patch_drop, feat_noise=feat_noise,
-        )
-        self.text_enc = IncoherentTextFrame(
-            dim=CLIP_DIM, num_frames=self.num_frames, num_heads=8, dropout=dropout,
-        )
-        self.composer = OrthogonalPlaneComposer(
-            dim=CLIP_DIM, num_heads=8, dropout=dropout, off_plane_cap=self.off_plane_cap,
-        )
+        if self.plain_composer:
+            self.composer = PlainGlobalComposer(dim=CLIP_DIM, dropout=dropout, feat_noise=feat_noise)
+        else:
+            self.visual = IncoherentVisualFrame(
+                dim=CLIP_DIM, num_frames=self.num_frames, num_heads=8,
+                dropout=dropout, patch_drop=patch_drop, feat_noise=feat_noise,
+            )
+            self.text_enc = IncoherentTextFrame(
+                dim=CLIP_DIM, num_frames=self.num_frames, num_heads=8, dropout=dropout,
+            )
+            self.composer = FactorizedFrameComposer(dim=CLIP_DIM, num_heads=8, dropout=dropout)
+
         self.logit_scale = nn.Parameter(torch.tensor(math.log(14.0)))
 
     @property
     def scale(self):
         return self.logit_scale.exp().clamp(8.0, 18.0)
-
-    def set_ocwp_active(self, flag):
-        self.ocwp_active = bool(flag)
-
-    def set_sam_pass1(self, flag):
-        self.sam_pass1 = bool(flag)
 
     def parameter_groups(self, text_lr, head_lr, weight_decay, vision_lr=1e-5, llrd=1.0):
         """Uniform text LR + vision top-to-bottom LLRD + head + zero-wd temperature."""
@@ -541,6 +490,8 @@ class OPFCModel(nn.Module):
                              dino_cls=None, dino_modes=None, pixel_values=None):
         if pixel_values is not None:
             clip_global, clip_patch, clip_value = self.clip.encode_images_online(pixel_values)
+        if self.plain_composer:
+            return self.composer.encode_gallery(clip_global)
         f_vis, g = self.visual(clip_global, clip_patch, clip_value, return_spatial=False)
         return self.composer.encode_gallery(f_vis, g)
 
@@ -553,13 +504,15 @@ class OPFCModel(nn.Module):
         else:
             device = ref_global.device
         text_words, text_mask, text_eos = self.clip.encode_text(captions, device)
+        if self.plain_composer:
+            q_c, _, _ = self.composer.compose_query(ref_global, text_eos)
+            return q_c, None
         f_ref, g, spatial_256, patch_mask = self.visual(
             ref_global, ref_patch, ref_value, return_spatial=True,
         )
         f_mod = self.text_enc(text_eos, text_words, text_mask)
-        v_ref, _ = self.composer.encode_gallery(f_ref, g)
-        q_c, _, _, _, _, _ = self.composer.compose_query(
-            f_ref, g, v_ref, spatial_256, patch_mask, f_mod, text_words, text_mask, text_eos,
+        q_c, _, _ = self.composer.compose_query(
+            f_ref, g, spatial_256, patch_mask, f_mod, text_words, text_mask, text_eos,
         )
         return q_c, None
 
@@ -587,7 +540,7 @@ class OPFCModel(nn.Module):
         return 0.5 * (loss_q2t + loss_t2q), sim_qt
 
     def _frame_isometry_loss(self, q_vec, v_tgt, tgt_frame):
-        """Local target-frame Frobenius isometry KL: preserves multi-factor neighborhood metric."""
+        """Local target-frame Frobenius isometry KL: preserves fine-grained neighborhood topology."""
         proto_flat = F.normalize(F.normalize(tgt_frame.float(), dim=-1).flatten(1), dim=-1)
         sim_tt = proto_flat @ proto_flat.t()
         sim_qt = q_vec.float() @ v_tgt.float().t()
@@ -621,71 +574,46 @@ class OPFCModel(nn.Module):
         valid_t2q = ~dup_t.t()
 
         text_words, text_mask, text_eos = self.clip.encode_text(batch["captions"], device)
-        f_ref, r_g, r_sp256, r_pmask = self.visual(
-            ref_global, ref_patch, ref_value, return_spatial=True,
-        )
-        f_tgt, t_g = self.visual(
-            tgt_global, tgt_patch, tgt_value, return_spatial=False,
-        )
-        f_mod = self.text_enc(text_eos, text_words, text_mask)
 
-        v_ref, _ = self.composer.encode_gallery(f_ref, r_g)
-        v_tgt, tgt_frame = self.composer.encode_gallery(f_tgt, t_g)
-        q_c, q_frame, q_skip, q_perp_raw, lam_perp, (u1, u2) = self.composer.compose_query(
-            f_ref, r_g, v_ref, r_sp256, r_pmask, f_mod, text_words, text_mask, text_eos,
-        )
+        if self.plain_composer:
+            v_ref, _ = self.composer.encode_gallery(ref_global)
+            v_tgt, tgt_frame = self.composer.encode_gallery(tgt_global)
+            q_c, q_frame, q_skip = self.composer.compose_query(ref_global, text_eos)
+        else:
+            f_ref, r_g, r_sp256, r_pmask = self.visual(
+                ref_global, ref_patch, ref_value, return_spatial=True,
+            )
+            f_tgt, t_g = self.visual(
+                tgt_global, tgt_patch, tgt_value, return_spatial=False,
+            )
+            f_mod = self.text_enc(text_eos, text_words, text_mask)
+            v_ref, _ = self.composer.encode_gallery(f_ref, r_g)
+            v_tgt, tgt_frame = self.composer.encode_gallery(f_tgt, t_g)
+            q_c, q_frame, q_skip = self.composer.compose_query(
+                f_ref, r_g, r_sp256, r_pmask, f_mod, text_words, text_mask, text_eos,
+            )
 
         scale = self.scale.float()
-
-        # Subspace-SAM Pass 1: exact straight-through P_perp gradient amplification (zero forward shift).
-        q_for_nce = q_c
-        if self.training and self.sam_pass1 and abs(self.perp_sam_eta - 1.0) > 1e-6:
-            q_f = q_c.float()
-            q_par_u = (q_f * u1).sum(dim=-1, keepdim=True) * u1 + (q_f * u2).sum(dim=-1, keepdim=True) * u2
-            q_perp_u = q_f - q_par_u
-            eta = float(self.perp_sam_eta)
-            q_for_nce = (q_par_u + eta * q_perp_u + (1.0 - eta) * q_perp_u.detach()).to(q_c.dtype)
-        elif self.training and self.ocwp_active and self.ocwp_rho > 0.0:
-            # Optional output-space perturbation ablation switch.
-            with torch.enable_grad():
-                q_det = q_c.detach().float().requires_grad_(True)
-                l_tmp, _ = self._bi_gibbs_nce(
-                    q_det, v_tgt.detach(), v_ref.detach(), labels, dup_t, valid_q2t, valid_t2q, scale.detach(),
-                )
-                g_q = torch.autograd.grad(l_tmp, q_det, create_graph=False)[0]
-            g_perp = project_orthogonal_complement(g_q, u1, u2)
-            delta_perp = self.ocwp_rho * F.normalize(g_perp, dim=-1, eps=1e-6)
-            q_for_nce = F.normalize(q_c.float() + delta_perp.detach(), dim=-1, eps=1e-6).to(q_c.dtype)
-
         loss_nce, _ = self._bi_gibbs_nce(
-            q_for_nce, v_tgt, v_ref, labels, dup_t, valid_q2t, valid_t2q, scale,
+            q_c, v_tgt, v_ref, labels, dup_t, valid_q2t, valid_t2q, scale,
         )
         loss_kl = (
             self._frame_isometry_loss(q_c, v_tgt, tgt_frame)
             if self.kl_weight > 0.0 else torch.zeros((), device=device)
         )
 
-        l_oq, rank_q = slot_decorrelation_loss(q_frame, margin=self.slot_ortho_margin)
-        if self.slot_ortho_weight > 0.0:
+        if self.slot_ortho_weight > 0.0 and not self.plain_composer:
+            l_oq, rank_q = slot_decorrelation_loss(q_frame, margin=self.slot_ortho_margin)
             l_ot, _ = slot_decorrelation_loss(tgt_frame, margin=self.slot_ortho_margin)
             loss_ortho = 0.5 * (l_oq + l_ot)
         else:
             loss_ortho = torch.zeros((), device=device)
+            rank_q = 1.0
 
-        perp_sq = q_perp_raw.float().square().sum(dim=-1).mean()
-        loss_perp = self.perp_reg * perp_sq if self.perp_reg > 0.0 else torch.zeros((), device=device)
-
-        total = (
-            loss_nce
-            + self.kl_weight * loss_kl
-            + self.slot_ortho_weight * loss_ortho
-            + loss_perp
-        )
+        total = loss_nce + self.kl_weight * loss_kl + self.slot_ortho_weight * loss_ortho
 
         with torch.no_grad():
             gal_clip_cos = float((v_tgt.float() * tgt_global.detach().float()).sum(dim=-1).mean().item())
-            q_perp_unit_norm = float(project_orthogonal_complement(q_c.detach(), u1, u2).norm(dim=-1).mean().item())
-            lam_perp_mean = float(lam_perp.detach().mean().item())
 
         metrics = {
             "total": float(total.detach().item()),
@@ -694,8 +622,7 @@ class OPFCModel(nn.Module):
             "mrc": 0.0,
             "ortho": float(loss_ortho.detach().item()),
             "slot_rank": rank_q,
-            "phi": q_perp_unit_norm,
-            "lam_perp": lam_perp_mean,
+            "phi": 0.0,
             "scale": float(self.scale.detach().item()),
             "gal_cos": gal_clip_cos,
             "dino_alpha": 0.0,
