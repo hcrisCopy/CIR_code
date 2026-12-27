@@ -1,6 +1,5 @@
-"""Shared launch, experiment metadata and atomic output for single-node runs."""
+"""Shared distributed launch, atomic IO, stage locking, and experiment manifest helpers."""
 
-import argparse
 from contextlib import contextmanager
 from datetime import timedelta
 import hashlib
@@ -26,12 +25,12 @@ def experiment_dir(args):
 
 @contextmanager
 def distributed():
-    """Plain `python x.py` works on a single GPU; torchrun gives one process per GPU."""
+    """Supports both plain single-GPU `python` and `torchrun --standalone --nproc_per_node=N`."""
     local = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(local)
     device = torch.device("cuda", local)
     if not torch.cuda.is_bf16_supported():
-        raise RuntimeError("The bf16 configuration requires a BF16-capable GPU.")
+        raise RuntimeError("BF16 training requires a BF16-capable CUDA GPU.")
     world = int(os.environ.get("WORLD_SIZE", "1"))
     if world > 1:
         dist.init_process_group("nccl", timeout=timedelta(hours=2), device_id=device)
@@ -53,7 +52,9 @@ def synchronize():
 def atomic_file(path, mode):
     path.parent.mkdir(parents=True, exist_ok=True)
     kwargs = {} if "b" in mode else {"encoding": "utf-8"}
-    with NamedTemporaryFile(mode, prefix=".cir-partial-", dir=path.parent, delete=False, **kwargs) as handle:
+    with NamedTemporaryFile(
+        mode, prefix=".cir-partial-", dir=path.parent, delete=False, **kwargs
+    ) as handle:
         tmp = Path(handle.name)
         try:
             yield handle
@@ -84,7 +85,7 @@ def digest_file(path):
 
 
 def inputs_signature(args, bench):
-    """Detect changed inputs before reusing checkpoints and embedding shards."""
+    """Hash queries, gallery ordering, and source image stats to detect mismatched resumes."""
     h = hashlib.sha256()
 
     def record(value):
@@ -102,12 +103,15 @@ def inputs_signature(args, bench):
 
 
 def model_signature(directory):
-    """Hash the checkpoint files that exist; a wrong path fails loudly."""
     directory = Path(directory)
     if not directory.is_dir():
         raise FileNotFoundError(f"Missing model directory: {directory}")
-    files = sorted(p for p in directory.iterdir() if p.is_file()
-                   and p.suffix in {".safetensors", ".bin", ".json", ".jinja", ".txt", ".model"})
+    files = sorted(
+        p
+        for p in directory.iterdir()
+        if p.is_file()
+        and p.suffix in {".safetensors", ".bin", ".json", ".jinja", ".txt", ".model"}
+    )
     if not files:
         raise FileNotFoundError(f"No weight/config files in {directory}")
     return {p.name: digest_file(p) for p in files}
@@ -115,8 +119,8 @@ def model_signature(directory):
 
 @contextmanager
 def stage_directory(path, config, clean, rank):
-    """Only the owning stage may clean this directory. Lock concurrent launches."""
-    import fcntl  # Training servers use Linux.
+    """Lock stage directory against concurrent runs and enforce config parity on resume."""
+    import fcntl  # Linux training servers.
 
     lock = None
     try:
@@ -132,13 +136,14 @@ def stage_directory(path, config, clean, rank):
                 raise ValueError(f"Refusing a symlinked stage directory: {path}")
             if clean and manifest.is_file():
                 shutil.rmtree(path)
-            # A hard interruption can leave only unpublished temporary files.
             for partial in path.rglob(".cir-partial-*"):
                 if partial.is_file():
                     partial.unlink()
             if manifest.exists():
                 if read_json(manifest) != config:
-                    raise ValueError(f"Settings or inputs changed in {path}. Choose another --run or use --clean.")
+                    raise ValueError(
+                        f"Settings or inputs changed in {path}. Choose another --run or use --clean."
+                    )
             else:
                 if path.exists() and any(path.iterdir()):
                     raise ValueError(f"Unrecognized output directory: {path}")
@@ -152,14 +157,15 @@ def stage_directory(path, config, clean, rank):
 
 
 def run_config(args, bench, rank, sources, model_dir):
-    config = {key: str(value) if isinstance(value, Path) else value
-              for key, value in vars(args).items() if key not in {"clean", "output_root"}}
+    config = {
+        key: str(value) if isinstance(value, Path) else value
+        for key, value in vars(args).items()
+        if key not in {"clean", "output_root"}
+    }
     if rank == 0:
-        print("Hashing inputs and the frozen model directory ...", flush=True)
         config["inputs"] = inputs_signature(args, bench)
         config["model_files"] = model_signature(model_dir)
         config["source"] = {name: digest_file(Path(__file__).with_name(name)) for name in sources}
         config["torch"] = str(torch.__version__)
-        config["packages"] = {name: version(name) for name in ("transformers", "peft")}
-        config["seed"] = 42
+        config["transformers"] = version("transformers")
     return config
