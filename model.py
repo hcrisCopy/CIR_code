@@ -15,7 +15,7 @@ mechanisms targeting local-neighborhood conditional ambiguity:
   2. Local-Neighborhood Symmetric Gibbs Energy (`bi_gibbs=True`):
      * Symmetric bidirectional [targets | refs] Gibbs contrastive energy L_BiGibbs on
        spherical Voronoi visual-neighborhood batches + target-basis local relational KL L_rel.
-     * Paired with Scale-Invariant Local-Neighborhood Minimax in `train.py` and exact
+     * Paired with Step-Metric Local-Neighborhood Minimax in `train.py` and exact
        zero-free-parameter dual log-partition scoring (beta=0.5, tau=tau_train) in `eval.py`.
 
 Four clean 2x2 ablation variants (`VARIANTS`):

@@ -3,8 +3,8 @@
 Features:
   * Four clean 2x2 ablation variants: `plain`, `local_only`, `gibbs_only`, `ours`.
   * Spherical Voronoi visual-neighborhood batching (`--neighborhood-size 8`) for Gibbs variants.
-  * Scale-Invariant Local-Neighborhood Minimax (`--minimax-rho`, `--minimax-eta`) targeting
-    the high-curvature local-neighborhood Gibbs energy with rescaling invariance.
+  * Step-Metric Local-Neighborhood Minimax (`--minimax-rho`) aligning the worst-case
+    Gibbs energy trust region with the optimizer's heterogeneous LLRD/head step geometry.
   * Resumable `last.pt`, per-epoch validation saving `best.pt`, `--clean` reset, and `curves.png`.
 
 Run from CIR_code/:
@@ -89,14 +89,8 @@ def parse_args():
     parser.add_argument(
         "--minimax-rho",
         type=float,
-        default=0.80,
-        help="Scale-invariant local-neighborhood minimax radius (active on bi-Gibbs variants after warmup).",
-    )
-    parser.add_argument(
-        "--minimax-eta",
-        type=float,
-        default=0.01,
-        help="Stability floor eta in scale-invariant metric T_w = diag(|w| + eta).",
+        default=0.035,
+        help="Step-metric local-neighborhood minimax radius (active on bi-Gibbs variants after warmup).",
     )
     parser.add_argument("--grad-checkpoint", action="store_true")
     parser.add_argument("--no-dict", action="store_true", help="Disable FashionIQ spelling dictionary.")
@@ -181,15 +175,30 @@ def build_scheduler(optimizer, total_steps, warmup_steps):
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
-def _scale_metric_tensor(param, eta):
-    """Rescaling-invariant diagonal metric T_w: |w| + eta for >=2D weight matrices, eta for 1D."""
-    if param.ndim >= 2:
-        return param.detach().float().abs().add_(eta)
-    return torch.full_like(param.detach(), float(eta), dtype=torch.float32)
+def _step_metric_pairs(optimizer):
+    """Return [(param, m_p)] with step-aligned diagonal metric M_p = sqrt(lr_p / lr_vis)."""
+    ref_lr = None
+    for grp in optimizer.param_groups:
+        if grp.get("name") == "clip_vision":
+            ref_lr = float(grp["lr"])
+            break
+    if ref_lr is None or ref_lr <= 0.0:
+        lrs = [float(g["lr"]) for g in optimizer.param_groups if float(g["lr"]) > 0.0]
+        if not lrs:
+            return []
+        ref_lr = max(lrs) / 5.0 if len(lrs) > 1 else lrs[0]
+    pairs = []
+    for grp in optimizer.param_groups:
+        lr = float(grp["lr"])
+        m_val = math.sqrt(max(lr, 0.0) / ref_lr) if ref_lr > 0.0 else 1.0
+        for p in grp["params"]:
+            if p.requires_grad and p.grad is not None:
+                pairs.append((p, m_val))
+    return pairs
 
 
-def step_train(ddp_model, batch, optimizer, grad_clip, minimax_rho, minimax_eta, active_minimax):
-    """Run one optimization step with optional Scale-Invariant Local-Neighborhood Minimax."""
+def step_train(ddp_model, batch, optimizer, grad_clip, minimax_rho, active_minimax):
+    """Run one optimization step with optional Step-Metric Local-Neighborhood Minimax."""
     optimizer.zero_grad(set_to_none=True)
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         total_loss, energy_loss, metrics = ddp_model(batch)
@@ -197,21 +206,20 @@ def step_train(ddp_model, batch, optimizer, grad_clip, minimax_rho, minimax_eta,
     if active_minimax and minimax_rho > 0.0:
         # Free the unused decorrelation branch before the second forward pass to save VRAM.
         del total_loss
-        # Ascent step strictly on the local-neighborhood Gibbs energy under metric ||T_w^{-1} eps||_2 <= rho.
+        # Ascent strictly on local-neighborhood Gibbs energy under ||M^{-1/2} eps||_2 <= rho.
         energy_loss.backward()
         del energy_loss
-        trainable = [p for p in ddp_model.parameters() if p.requires_grad and p.grad is not None]
-        scales = [_scale_metric_tensor(p, minimax_eta) for p in trainable]
+        pairs = _step_metric_pairs(optimizer)
         weighted_norm = torch.norm(
-            torch.stack([(s * p.grad.detach().float()).norm(2) for p, s in zip(trainable, scales)]),
+            torch.stack([math.sqrt(m) * p.grad.detach().float().norm(2) for p, m in pairs]),
             2,
         )
         coeff = float(minimax_rho) / (weighted_norm + 1e-12)
         eps_list = []
         eps_sq_sum = 0.0
         with torch.no_grad():
-            for p, s in zip(trainable, scales):
-                e_w = (coeff * (s * s) * p.grad.detach().float()).to(p.dtype)
+            for p, m in pairs:
+                e_w = (coeff * m * p.grad.detach().float()).to(p.dtype)
                 eps_sq_sum += float(e_w.float().square().sum().item())
                 p.add_(e_w)
                 eps_list.append(e_w)
@@ -222,7 +230,7 @@ def step_train(ddp_model, batch, optimizer, grad_clip, minimax_rho, minimax_eta,
         total_adv.backward()
         del total_adv
         with torch.no_grad():
-            for p, e_w in zip(trainable, eps_list):
+            for (p, _), e_w in zip(pairs, eps_list):
                 p.sub_(e_w)
         metrics["eps_l2"] = math.sqrt(eps_sq_sum)
     else:
@@ -336,7 +344,6 @@ def build_meta(args, epoch, best_score, eff_neighborhood, eff_minimax_rho):
         "decorr_margin": float(args.decorr_margin),
         "neighborhood_size": int(eff_neighborhood),
         "minimax_rho": float(eff_minimax_rho),
-        "minimax_eta": float(args.minimax_eta),
         "llrd": float(args.llrd),
         "ema_decay": float(args.ema_decay),
         "use_dict": not bool(args.no_dict),
@@ -502,7 +509,6 @@ def main():
                         optimizer,
                         args.grad_clip,
                         eff_minimax_rho,
-                        args.minimax_eta,
                         active_minimax,
                     )
                     if ema is not None:

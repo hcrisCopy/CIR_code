@@ -4,7 +4,7 @@ Verifies all 4 variants (`plain`, `local_only`, `gibbs_only`, `ours`) on real CL
 weights with synthetic batches:
   1. Forward & backward pass produces finite losses and gradients on 100% of trainable params
      (strict DDP `find_unused_parameters=False` safety).
-  2. Scale-Invariant Local-Neighborhood Minimax step runs cleanly and reports exact actual
+  2. Step-Metric Local-Neighborhood Minimax step runs cleanly and reports exact actual
      Euclidean perturbation norm `eps_l2` for calibration.
   3. Checkpoint export/reload parity (max abs diff == 0.0).
 """
@@ -30,8 +30,7 @@ def parse_args():
         type=Path,
         default=Path("../CIR_data/pretrained/CLIP-ViT-H-14-laion2B-s32B-b79K"),
     )
-    parser.add_argument("--minimax-rho", type=float, default=0.80)
-    parser.add_argument("--minimax-eta", type=float, default=0.01)
+    parser.add_argument("--minimax-rho", type=float, default=0.035)
     return parser.parse_args()
 
 
@@ -64,11 +63,11 @@ def main():
         if no_grad:
             raise AssertionError(f"[{variant}] Trainable params missing energy_loss grad: {no_grad[:5]}")
 
-        # Verify full train step (including Scale-Invariant Local-Neighborhood Minimax on Gibbs variants).
+        # Verify full train step (including Step-Metric Local-Neighborhood Minimax on Gibbs variants).
         active_mm = bool(VARIANTS[variant]["bi_gibbs"])
         m1 = step_train(
             model, batch, opt, grad_clip=1.0,
-            minimax_rho=args.minimax_rho, minimax_eta=args.minimax_eta, active_minimax=active_mm,
+            minimax_rho=args.minimax_rho, active_minimax=active_mm,
         )
 
         # Verify checkpoint export/reload parity and inference encoding.

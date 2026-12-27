@@ -10,7 +10,7 @@
 2. **Local-Neighborhood Symmetric Gibbs Framework**（`bi_gibbs=True`）：
    - 训练集球面 Voronoi 视觉邻域分批（`--neighborhood-size 8`）
    - 双向 `[targets | refs]` Gibbs 对比能量 + 局部目标关系一致性 KL
-   - 尺度不变局部邻域 Minimax 优化（`--minimax-rho`, `--minimax-eta`，按对角尺度度量 $T_w = \mathrm{diag}(|w|+\eta)$ 沿 Gibbs 能量做最坏扰动）
+   - 步长度量局部邻域 Minimax 优化（`--minimax-rho 0.035`，按优化器步长度量 $M_p = \sqrt{\eta_p / \eta_{\text{vis}}}$ 沿 Gibbs 能量做最坏扰动）
    - 零自由参数对偶配分打分（推理期用 `best.pt` 学到的 $\tau_{\text{train}}$ 和训练集离线对数配分偏置做 $\beta=0.5$ 校准）
 
 四种 `2x2` 变体（`--variant`）：
@@ -75,7 +75,7 @@ python train.py --dataset shoes --variant ours --run shoes-ours --seed 42 \
   --unfreeze-vision-layers 16 --text-lr 4e-6 --vision-lr 1e-5 --head-lr 5e-5 --llrd 0.90 \
   --weight-decay 0.05 --ema-decay 0.995 --grad-clip 1.0 --dropout 0.45 --patch-drop 0.20 \
   --label-smoothing 0.05 --rel-weight 1.0 --rel-temp 0.1 --decorr-weight 0.05 --decorr-margin 0.30 \
-  --minimax-rho 0.80 --minimax-eta 0.01 --grad-checkpoint \
+  --minimax-rho 0.035 --grad-checkpoint \
   --num-workers 8 --val-batch-size 256 --limit 0 --val-limit 0 && \
 python eval.py --dataset shoes --split val --run shoes-ours --tag dual \
   --bank-size 4096 --batch-size 256 --num-workers 8 --limit 0
@@ -86,7 +86,7 @@ python train.py --dataset fashioniq --variant ours --run fiq-ours --no-dict --se
   --unfreeze-vision-layers 16 --text-lr 4e-6 --vision-lr 1e-5 --head-lr 5e-5 --llrd 0.90 \
   --weight-decay 0.05 --ema-decay 0.995 --grad-clip 1.0 --dropout 0.45 --patch-drop 0.20 \
   --label-smoothing 0.05 --rel-weight 1.0 --rel-temp 0.1 --decorr-weight 0.05 --decorr-margin 0.30 \
-  --minimax-rho 0.80 --minimax-eta 0.01 --grad-checkpoint \
+  --minimax-rho 0.035 --grad-checkpoint \
   --num-workers 8 --val-batch-size 256 --limit 0 --val-limit 0 && \
 python eval.py --dataset fashioniq --split val --run fiq-ours --tag dual --protocol both \
   --bank-size 4096 --batch-size 256 --num-workers 8 --limit 0
@@ -97,7 +97,7 @@ python train.py --dataset cirr --variant ours --run cirr-ours --seed 42 \
   --unfreeze-vision-layers 16 --text-lr 4e-6 --vision-lr 1e-5 --head-lr 5e-5 --llrd 0.90 \
   --weight-decay 0.05 --ema-decay 0.995 --grad-clip 1.0 --dropout 0.45 --patch-drop 0.20 \
   --label-smoothing 0.05 --rel-weight 1.0 --rel-temp 0.1 --decorr-weight 0.05 --decorr-margin 0.30 \
-  --minimax-rho 0.80 --minimax-eta 0.01 --grad-checkpoint \
+  --minimax-rho 0.035 --grad-checkpoint \
   --num-workers 8 --val-batch-size 256 --limit 0 --val-limit 0 && \
 python eval.py --dataset cirr --split val --run cirr-ours --tag dual \
   --bank-size 4096 --batch-size 256 --num-workers 8 --limit 0 && \
@@ -121,7 +121,7 @@ torchrun --standalone --nproc_per_node=8 train.py \
   --unfreeze-vision-layers 16 --text-lr 4e-6 --vision-lr 1e-5 --head-lr 5e-5 --llrd 0.90 \
   --weight-decay 0.05 --ema-decay 0.995 --grad-clip 1.0 --dropout 0.45 --patch-drop 0.20 \
   --label-smoothing 0.05 --rel-weight 1.0 --rel-temp 0.1 --decorr-weight 0.05 --decorr-margin 0.30 \
-  --minimax-rho 0.80 --minimax-eta 0.01 \
+  --minimax-rho 0.035 \
   --num-workers 8 --val-batch-size 256 --limit 0 --val-limit 0 && \
 torchrun --standalone --nproc_per_node=8 eval.py \
   --dataset cirr --split val --run cirr-ours --tag dual \
