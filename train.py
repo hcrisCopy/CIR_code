@@ -69,7 +69,23 @@ def parse_args():
         "--neighborhood-size",
         type=int,
         default=8,
-        help="Visual-neighborhood chunk size for bi-Gibbs variants (ignored when bi_gibbs=False).",
+        help="Visual-neighborhood chunk size for bi-Gibbs variants (0 = random batching).",
+    )
+    parser.add_argument(
+        "--neighborhood-by",
+        choices=["target", "reference"],
+        default="target",
+        help="Image side used to build spherical Voronoi visual-neighborhood chunks.",
+    )
+    parser.add_argument(
+        "--no-ref-neg",
+        action="store_true",
+        help="Ablation: disable explicit unmodified reference negatives in q->t contrastive loss.",
+    )
+    parser.add_argument(
+        "--no-reverse-contrast",
+        action="store_true",
+        help="Ablation: disable reverse t->q contrastive loss (one-way q->t only).",
     )
     parser.add_argument("--unfreeze-vision-layers", type=int, default=16)
     parser.add_argument("--text-lr", type=float, default=4e-6)
@@ -90,7 +106,13 @@ def parse_args():
         "--minimax-rho",
         type=float,
         default=0.035,
-        help="Step-metric local-neighborhood minimax radius (active on bi-Gibbs variants after warmup).",
+        help="Local-neighborhood minimax radius (active on bi-Gibbs variants after warmup; 0 disables).",
+    )
+    parser.add_argument(
+        "--minimax-metric",
+        choices=["step", "euclidean"],
+        default="step",
+        help="Trust-region metric for minimax perturbation (`step` = LLRD/head aligned, `euclidean` = isotropic).",
     )
     parser.add_argument("--grad-checkpoint", action="store_true")
     parser.add_argument("--no-dict", action="store_true", help="Disable FashionIQ spelling dictionary.")
@@ -175,8 +197,17 @@ def build_scheduler(optimizer, total_steps, warmup_steps):
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
-def _step_metric_pairs(optimizer):
-    """Return [(param, m_p)] with step-aligned diagonal metric M_p = sqrt(lr_p / lr_vis)."""
+def _step_metric_pairs(optimizer, metric="step"):
+    """Return [(param, m_p)] with step-aligned M_p = sqrt(lr_p / lr_vis) or isotropic M_p = 1."""
+    if metric == "euclidean":
+        return [
+            (p, 1.0)
+            for grp in optimizer.param_groups
+            for p in grp["params"]
+            if p.requires_grad and p.grad is not None
+        ]
+    if metric != "step":
+        raise ValueError(f"Unsupported minimax metric {metric!r}; choose 'step' or 'euclidean'.")
     ref_lr = None
     for grp in optimizer.param_groups:
         if grp.get("name") == "clip_vision":
@@ -197,8 +228,9 @@ def _step_metric_pairs(optimizer):
     return pairs
 
 
-def step_train(ddp_model, batch, optimizer, grad_clip, minimax_rho, active_minimax):
-    """Run one optimization step with optional Step-Metric Local-Neighborhood Minimax."""
+def step_train(ddp_model, batch, optimizer, grad_clip, minimax_rho, active_minimax,
+               minimax_metric="step"):
+    """Run one optimization step with optional Local-Neighborhood Minimax."""
     optimizer.zero_grad(set_to_none=True)
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         total_loss, energy_loss, metrics = ddp_model(batch)
@@ -206,10 +238,10 @@ def step_train(ddp_model, batch, optimizer, grad_clip, minimax_rho, active_minim
     if active_minimax and minimax_rho > 0.0:
         # Free the unused decorrelation branch before the second forward pass to save VRAM.
         del total_loss
-        # Ascent strictly on local-neighborhood Gibbs energy under ||M^{-1/2} eps||_2 <= rho.
+        # Ascent strictly on local-neighborhood supervision energy under ||M^{-1/2} eps||_2 <= rho.
         energy_loss.backward()
         del energy_loss
-        pairs = _step_metric_pairs(optimizer)
+        pairs = _step_metric_pairs(optimizer, metric=minimax_metric)
         weighted_norm = torch.norm(
             torch.stack([math.sqrt(m) * p.grad.detach().float().norm(2) for p, m in pairs]),
             2,
@@ -326,11 +358,15 @@ def reduce_epoch_metrics(sums, count, device):
 
 def build_meta(args, epoch, best_score, eff_neighborhood, eff_minimax_rho):
     cfg = VARIANTS[args.variant]
+    use_ref_neg = bool(cfg["bi_gibbs"]) and (not bool(args.no_ref_neg))
+    use_rev = bool(cfg["bi_gibbs"]) and (not bool(args.no_reverse_contrast))
     return {
         "dataset": args.dataset,
         "variant": args.variant,
         "local_basis": cfg["local_basis"],
         "bi_gibbs": cfg["bi_gibbs"],
+        "use_ref_neg": use_ref_neg,
+        "use_reverse_contrast": use_rev,
         "epoch": epoch,
         "best_score": best_score,
         "unfreeze_vision_layers": int(args.unfreeze_vision_layers),
@@ -343,7 +379,9 @@ def build_meta(args, epoch, best_score, eff_neighborhood, eff_minimax_rho):
         "decorr_weight": float(args.decorr_weight) if cfg["local_basis"] else 0.0,
         "decorr_margin": float(args.decorr_margin),
         "neighborhood_size": int(eff_neighborhood),
+        "neighborhood_by": str(args.neighborhood_by) if eff_neighborhood > 0 else "none",
         "minimax_rho": float(eff_minimax_rho),
+        "minimax_metric": str(args.minimax_metric) if eff_minimax_rho > 0.0 else "none",
         "llrd": float(args.llrd),
         "ema_decay": float(args.ema_decay),
         "use_dict": not bool(args.no_dict),
@@ -388,9 +426,10 @@ def main():
         with stage_directory(train_dir, cfg, args.clean, rank):
             train_ds = OnlineTripletDataset(train_bench)
             if eff_neighborhood > 0:
-                tgt_feats = load_train_clip_globals(args.assets_root, args.dataset, train_ds.tgt_ids)
+                nb_ids = train_ds.tgt_ids if args.neighborhood_by == "target" else train_ds.ref_ids
+                nb_feats = load_train_clip_globals(args.assets_root, args.dataset, nb_ids)
                 sampler = VisualNeighborhoodBatchSampler(
-                    tgt_feats,
+                    nb_feats,
                     batch_size=args.batch_size,
                     neighborhood_size=eff_neighborhood,
                     world=world,
@@ -431,7 +470,12 @@ def main():
                 )
 
             clip = ClipTower(args.clip_path, need_text=True, need_vision=True).to(device)
-            raw_model = build_model(clip, args.variant, vars(args)).to(device)
+            model_meta = dict(vars(args))
+            model_meta["use_ref_neg"] = bool(v_cfg["bi_gibbs"]) and (not bool(args.no_ref_neg))
+            model_meta["use_reverse_contrast"] = (
+                bool(v_cfg["bi_gibbs"]) and (not bool(args.no_reverse_contrast))
+            )
+            raw_model = build_model(clip, args.variant, model_meta).to(device)
             ddp_model = (
                 DDP(raw_model, device_ids=[device.index], find_unused_parameters=False)
                 if world > 1
@@ -478,7 +522,11 @@ def main():
                 print(
                     f"训练启动 | {args.dataset} | variant={args.variant} | seed={args.seed} | "
                     f"queries={len(train_ds)} | bs={args.batch_size}x{world} | epochs={args.epochs} | "
-                    f"nb={eff_neighborhood} | minimax_rho={eff_minimax_rho:g} | dict={int(use_dict)}",
+                    f"nb={eff_neighborhood}({args.neighborhood_by if eff_neighborhood > 0 else 'rand'}) | "
+                    f"ref_neg={int(raw_model.use_ref_neg)} rev={int(raw_model.use_reverse_contrast)} "
+                    f"rel={raw_model.rel_weight:g} | "
+                    f"minimax={eff_minimax_rho:g}({args.minimax_metric if eff_minimax_rho > 0 else 'off'}) | "
+                    f"dict={int(use_dict)}",
                     flush=True,
                 )
                 print(
@@ -510,6 +558,7 @@ def main():
                         args.grad_clip,
                         eff_minimax_rho,
                         active_minimax,
+                        minimax_metric=args.minimax_metric,
                     )
                     if ema is not None:
                         ema.update(raw_model)

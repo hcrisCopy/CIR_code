@@ -365,6 +365,8 @@ class CIRModel(nn.Module):
         rel_temp=0.1,
         decorr_weight=0.05,
         decorr_margin=0.30,
+        use_ref_neg=None,
+        use_reverse_contrast=None,
     ):
         super().__init__()
         if variant not in VARIANTS:
@@ -373,6 +375,12 @@ class CIRModel(nn.Module):
         cfg = VARIANTS[variant]
         self.local_basis = bool(cfg["local_basis"])
         self.bi_gibbs = bool(cfg["bi_gibbs"])
+        self.use_ref_neg = self.bi_gibbs if use_ref_neg is None else (self.bi_gibbs and bool(use_ref_neg))
+        self.use_reverse_contrast = (
+            self.bi_gibbs
+            if use_reverse_contrast is None
+            else (self.bi_gibbs and bool(use_reverse_contrast))
+        )
 
         self.label_smoothing = float(label_smoothing)
         self.rel_weight = float(rel_weight) if self.bi_gibbs else 0.0
@@ -526,11 +534,11 @@ class CIRModel(nn.Module):
                 f_ref, r_g, r_sp256, r_pmask, f_mod, text_words, text_mask, text_eos
             )
             v_tgt, tgt_bases = self.composer.encode_gallery(f_tgt, t_g)
-            v_ref, _ = self.composer.encode_gallery(f_ref, r_g)
+            v_ref = self.composer.encode_gallery(f_ref, r_g)[0] if self.use_ref_neg else None
         else:
             q_vec, fused_bases, _ = self.composer.compose_query(ref_global, text_eos)
             v_tgt, tgt_bases = self.composer.encode_gallery(tgt_global)
-            v_ref, _ = self.composer.encode_gallery(ref_global)
+            v_ref = self.composer.encode_gallery(ref_global)[0] if self.use_ref_neg else None
 
         labels = torch.arange(b, device=device)
         eye = torch.eye(b, dtype=torch.bool, device=device)
@@ -542,24 +550,28 @@ class CIRModel(nn.Module):
         sim_qt = q_vec.float() @ v_tgt.float().t()
         scale = self.scale.float()
 
-        if self.bi_gibbs:
+        if self.use_ref_neg:
             sim_qr = q_vec.float() @ v_ref.float().t()
             valid_q2t = torch.cat([~dup_t, ~dup_r], dim=1)
-            valid_t2q = ~dup_t.t()
             loss_q2t = masked_smooth_ce(
                 torch.cat([sim_qt, sim_qr], dim=1) * scale,
                 labels,
                 valid_q2t,
                 self.label_smoothing,
             )
+        else:
+            loss_q2t = masked_smooth_ce(
+                sim_qt * scale, labels, ~dup_t, self.label_smoothing
+            )
+
+        if self.use_reverse_contrast:
+            valid_t2q = ~dup_t.t()
             loss_t2q = masked_smooth_ce(
                 sim_qt.t() * scale, labels, valid_t2q, self.label_smoothing
             )
             loss_gibbs = 0.5 * (loss_q2t + loss_t2q)
         else:
-            loss_gibbs = masked_smooth_ce(
-                sim_qt * scale, labels, ~dup_t, self.label_smoothing
-            )
+            loss_gibbs = loss_q2t
 
         if self.rel_weight > 0.0:
             loss_rel = self._relational_kl(q_vec, v_tgt, tgt_bases)

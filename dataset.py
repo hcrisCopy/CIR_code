@@ -90,6 +90,7 @@ class OnlineTripletDataset(Dataset):
         self.tgt_rows = []
         self.ref_paths = []
         self.tgt_paths = []
+        self.ref_ids = []
         self.tgt_ids = []
         for q in bench.queries:
             if q.target is None:
@@ -101,6 +102,7 @@ class OnlineTripletDataset(Dataset):
             self.tgt_rows.append(self.id_to_row[q.target])
             self.ref_paths.append(bench.image_paths[q.reference])
             self.tgt_paths.append(bench.image_paths[q.target])
+            self.ref_ids.append(q.reference)
             self.tgt_ids.append(q.target)
 
     def __len__(self):

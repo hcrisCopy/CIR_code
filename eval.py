@@ -107,6 +107,8 @@ def build_model(clip, variant, meta):
         rel_temp=meta.get("rel_temp", 0.1),
         decorr_weight=meta.get("decorr_weight", 0.05),
         decorr_margin=meta.get("decorr_margin", 0.30),
+        use_ref_neg=meta.get("use_ref_neg", None),
+        use_reverse_contrast=meta.get("use_reverse_contrast", None),
     )
 
 

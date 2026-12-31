@@ -89,7 +89,45 @@ def main():
         del model, opt
         torch.cuda.empty_cache()
 
-    print("All 4 single-tower variants passed unit & DDP-grad checks!", flush=True)
+    # Also verify fine-grained LNSG component ablation switches on `ours` (DDP-safe & finite).
+    ablation_cases = [
+        ("ours_no_refneg", dict(use_ref_neg=False, use_reverse_contrast=True, rel_weight=1.0), "step", True),
+        ("ours_no_rev", dict(use_ref_neg=True, use_reverse_contrast=False, rel_weight=1.0), "step", True),
+        ("ours_no_rel", dict(use_ref_neg=True, use_reverse_contrast=True, rel_weight=0.0), "step", True),
+        ("ours_euc_mm", dict(use_ref_neg=True, use_reverse_contrast=True, rel_weight=1.0), "euclidean", True),
+        ("ours_no_mm", dict(use_ref_neg=True, use_reverse_contrast=True, rel_weight=1.0), "step", False),
+    ]
+    for label, kw, mm_metric, active_mm in ablation_cases:
+        model = CIRModel(
+            clip, variant="ours", unfreeze_vision_layers=16, grad_checkpoint=True, **kw
+        ).to(device)
+        model.train()
+        opt = torch.optim.AdamW(model.parameter_groups(4e-6, 1e-5, 5e-5, 0.05, llrd=0.90))
+        opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            _, energy, _ = model(batch)
+        energy.backward()
+        no_grad = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+        if no_grad:
+            raise AssertionError(f"[{label}] Trainable params missing energy_loss grad: {no_grad[:5]}")
+        m_ab = step_train(
+            model,
+            batch,
+            opt,
+            grad_clip=1.0,
+            minimax_rho=(args.minimax_rho if active_mm else 0.0),
+            active_minimax=active_mm,
+            minimax_metric=mm_metric,
+        )
+        print(
+            f"[PASS] {label:14s} | loss={m_ab['total']:.3f} gibbs={m_ab['gibbs']:.3f} "
+            f"rel={m_ab['rel']:.3f} eps_l2={m_ab['eps_l2']:.4f} ({mm_metric})",
+            flush=True,
+        )
+        del model, opt
+        torch.cuda.empty_cache()
+
+    print("All 4 single-tower variants and 5 LNSG ablation switches passed unit & DDP-grad checks!", flush=True)
 
 
 if __name__ == "__main__":
